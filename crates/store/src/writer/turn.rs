@@ -179,8 +179,9 @@ impl Turn {
     }
 
     /// Takes `first` and, when it brings rows, the rows ready after it, up
-    /// to `most_rows`. The open transaction already combines overlapping
-    /// work across turns.
+    /// to `most_rows`. A completed background fold can also share the
+    /// transaction of rows already waiting immediately behind it. The
+    /// writer checks its token after writing those rows in either order.
     pub(super) fn fill(
         &mut self,
         first: IndexWriterMessage,
@@ -189,7 +190,17 @@ impl Turn {
         held_back: &mut HeldBack,
     ) {
         if !self.take(first, held_back) {
-            return;
+            // Keep the order of every barrier, including a request for the
+            // first step's commit. Never wait for another message here.
+            if self.hold != Hold::Nothing
+                || self.follow
+                || !matches!(
+                    self.waiting.summary_writes.as_slice(),
+                    [(write,false,_)] if write.finishes() && !write.is_waited_for()
+                )
+            {
+                return;
+            }
         }
         while self.rows < most_rows && self.bytes < BYTES_PER_TRANSACTION {
             let next = (self.hold == Hold::Nothing)
@@ -200,6 +211,10 @@ impl Turn {
                 self.drained = true;
                 break;
             };
+            if self.group.is_empty() && !matches!(next, IndexWriterMessage::Batch(_)) {
+                held_back.push_front(next);
+                break;
+            }
             if !self.take(next, held_back) {
                 break;
             }
