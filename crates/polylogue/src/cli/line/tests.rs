@@ -207,7 +207,7 @@ pub(crate) fn shell_arguments(command: &str) -> (Vec<String>, Vec<u8>) {
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{command}: {output:?}");
     let boundary = output
         .stdout
         .windows(2)

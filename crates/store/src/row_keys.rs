@@ -302,11 +302,14 @@ fn blocks(
         // Row numbers can have gaps. Require a chain from the merge
         // position and validate each end before skipping any source rows.
         let end: i64 = row.get(0)?;
-        let id_of = |pair: &[u8]| i64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
+        let (pairs, remainder) = pairs.as_chunks::<16>();
+        let id_of =
+            |pair: &[u8; 16]| i64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
         let mut last = through;
         if row.get::<_, i64>(2)? != through
-            || pairs.len() != BLOCK * 16
-            || !pairs.chunks_exact(16).all(|pair| {
+            || !remainder.is_empty()
+            || pairs.len() != BLOCK
+            || !pairs.iter().all(|pair| {
                 let id = id_of(pair);
                 let ordered = id > last;
                 last = id;
@@ -316,7 +319,7 @@ fn blocks(
         {
             break;
         }
-        for pair in pairs.chunks_exact(16) {
+        for pair in pairs {
             let id = id_of(pair);
             let key = i64::from_le_bytes(pair[8..].try_into().expect("eight bytes"));
             visit(id, key);
