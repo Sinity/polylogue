@@ -474,6 +474,8 @@ A terminal measure uses the sessions left by the preceding pipeline, including a
 
 `sessions where since:2026-06-01 | measure facets:models` compares the models in the selection with those in the default session listing. Each row gives the number of sessions with that value in each population. If a model appears in 6 of 20 selected sessions and 10 of 100 default sessions, its **lift** is 3. Its **IDF** is ln(100 / 10), about 2.30. Lift compares the two shares. IDF measures how rare the value is in the default population.
 
+Even a narrow date filter compares against the full default population. To identify logical sessions with transcripts, the reader combines indexed transcript keys with session IDs and resolves pending ancestry from the current links.
+
 A logical session counts once per distinct value across its parts. Two children using the same model contribute one session. A session using two models counts toward both, so shares can add up to more than 100%. A physical session selected with `physical:true` counts for itself. When several families are requested together, they share the same mapping from each physical session to its selected and default session IDs. Model names count on messages written by a model, including user turns authored by another model. A name on a human turn or harness notice does not count.
 
 Repository facets use the session start time for each directory the session recorded. For work in a directory they use the first recorded call time there, falling back to the session start if no call time is known. A checkout that moves can therefore count for different sessions at different times.

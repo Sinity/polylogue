@@ -639,6 +639,28 @@ fn measured_session_windows_read_keys_before_wide_rows() {
         assert!(program.measure.unwrap().activity_roots.is_none(), "{other}");
     }
 
+    // Facets also need the whole default population even for a narrow
+    // selection. Compare with the ordinary logical session listing.
+    let facets = crate::query::compile(
+        "sessions where since:1970-01-01T19:59:30Z | measure facets",
+        &opts,
+    )
+    .unwrap();
+    let defaults = facets.measure.unwrap().population_sql.unwrap();
+    let ordinary = crate::query::compile("sessions | measure outcomes", &opts).unwrap();
+    // Sort after the read. An ORDER BY rowid would change the scan plan.
+    let sorted = |sql: &str| {
+        let (mut rows, pages) = read(&format!("SELECT _pk FROM ({sql})"), &[]);
+        rows.sort_unstable_by_key(|row| row["_pk"].as_i64().unwrap());
+        (rows, pages)
+    };
+    let (keys, fast) = sorted(&defaults);
+    let (reference, slow) = sorted(&ordinary.population_sql());
+    assert_eq!(keys.len(), 1200);
+    assert_eq!(keys, reference);
+    eprintln!("facet defaults: {fast} vs {slow} pages");
+    assert!(fast < slow, "facet defaults: {fast} vs {slow}");
+
     // The same exact threshold applies when there is no upper bound.
     // Compare the selected keys and the daily series with ordinary
     // membership, including a partial second and its exclusive end.

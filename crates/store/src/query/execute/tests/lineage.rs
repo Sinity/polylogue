@@ -292,6 +292,24 @@ fn measured_activity_keeps_partial_families_and_reaches_each_descendant_once() {
             reader.query("SELECT s.id FROM temp.measure_member m JOIN session s ON s.pk=m.pk ORDER BY s.id",&[])
         }).unwrap().into_iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
+        let facets = crate::query::compile(
+            "sessions where since:1970-01-01T00:00:02Z | measure facets",
+            &opts,
+        )
+        .unwrap();
+        let defaults = facets.measure.unwrap().population_sql.unwrap();
+        let ordinary = crate::query::compile("sessions | measure outcomes", &opts).unwrap();
+        let keys = |sql: &str| {
+            reader
+                .query(&format!("SELECT _pk FROM ({sql}) ORDER BY _pk"), &[])
+                .unwrap()
+        };
+        assert_eq!(
+            keys(&defaults),
+            keys(&ordinary.population_sql()),
+            "pending={pending}"
+        );
+
         let roots = read(&program, Grain::Sessions);
         let closure = read(&program, Grain::Messages);
         assert_eq!(roots, ["test:conflict", "test:orphan", "test:root"]);
