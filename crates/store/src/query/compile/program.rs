@@ -127,7 +127,7 @@ fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option
     let [
         Filter::Field(FieldTest {
             field: FieldId::ToolCallsCommand | FieldId::ToolCallsPath,
-            test: Test::Special(test),
+            test: Test::Special(_),
             ..
         }),
     ] = filters.as_slice()
@@ -153,20 +153,8 @@ fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option
     let visible = fields::visible_session_key(&session);
     let unmarked = crate::session_sql::unmarked(&session);
     let own = crate::session_sql::own_messages("m", None);
-    // A set can name the same call via multiple terms. Keep the
-    // membership test for that case, so a call still counts only once.
-    let (from, matches) = match test {
-        SpecialCondition::One { .. } | SpecialCondition::Parameter(_) => (
-            format!("({named}) hit CROSS JOIN tool_call {t} ON {t}.pk=hit.rowid"),
-            matches.clone(),
-        ),
-        _ => (
-            format!("tool_call {t}"),
-            format!("{t}.pk IN ({named}) AND ({matches})"),
-        ),
-    };
     Some(format!(
-        "SELECT count(*), 0 FROM {from}
+        "SELECT count(*), 0 FROM ({named}) hit CROSS JOIN tool_call {t} ON {t}.pk=hit.rowid
          WHERE ({visible}) AND ({action}) AND ({matches})
            AND ({unmarked} OR EXISTS (
              SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk

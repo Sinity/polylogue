@@ -290,7 +290,17 @@ fn the_embedding_fill_shows_its_spending_and_what_it_assumes() {
         tokens_sent: 426_000_000,
         requests: 4_100,
     });
-    let text = plain(&status, &[]);
+    let summary = plain(&status, &[]);
+    assert!(summary.contains("embedding paused:") && summary.contains("embedding spending"));
+    assert!(!summary.contains("embedding free tokens"));
+    let text = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
     for line in [
         "embedding with voyage voyage-4-large: paused · 1.35M vectors stored since the start\n",
         "embedding paused: the embedding limit of $2.00 is reached\n",
@@ -354,15 +364,25 @@ ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 docu
 FILES      147,391 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 112,592 files parsed
            1 partly read, waiting for a trailing record
-           34,100 side files, kept beside their sessions (30,402 linked to one):
-             claude-code 31,240: tool outputs 18,410 · file history 9,102 · todos and tasks 2,215
-               · shell snapshots 1,020 · debug logs 493
-             codex 2,860: memories 1,904 · attachments 956
+           34,100 side files, kept beside their sessions (30,402 linked to one)
            698 stored, no reader yet: pi 600 · llm 98; kept until a reader exists
 
 SOURCES    checked 13:58:04 · 0 of 4,120 files changed
+
+MORE       polylogue status --details
 "
     );
+    let full = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    for kind in ["tool outputs 18,410", "debug logs 493", "attachments 956"] {
+        assert!(full.contains(kind), "{full}");
+    }
     assert_eq!(line(&status, &[], NOW), "up to date");
 }
 
@@ -1096,4 +1116,38 @@ fn the_reason_survives_narrow_and_redirected_status_once() {
         },
     );
     assert!(full.contains("example-01"));
+}
+
+#[test]
+fn unavailable_measurements_have_one_owner() {
+    let mut status = answer();
+    status.totals_error = Some("missing totals".into());
+    status.vectors_error = Some("missing vectors".into());
+    status.notices = Some(Notices::Unavailable {
+        error: "missing notices".into(),
+    });
+    status.running = Some(RunningSessions::Unavailable {
+        error: "missing sessions".into(),
+    });
+    let problems = [
+        "archive totals: missing totals",
+        "vector counts: missing vectors",
+        "notices: missing notices",
+        "running sessions: missing sessions",
+    ]
+    .map(String::from);
+    for details in [false, true] {
+        let text = render(
+            &status,
+            &problems,
+            &View {
+                details,
+                ..view(TextStyle::Plain)
+            },
+        );
+        for problem in &problems {
+            let (_, reason) = problem.split_once(": ").unwrap();
+            assert_eq!(text.matches(reason).count(), 1, "{text}");
+        }
+    }
 }

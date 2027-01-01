@@ -186,7 +186,10 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 && view.whole_log
             {
                 line.clone()
-            } else if matches!(label, "PROBLEMS" | "WRITES" | "FAULTS" | "SOURCES") {
+            } else if matches!(
+                label,
+                "PROBLEMS" | "WRITES" | "FAULTS" | "SOURCES" | "ARCHIVE" | "FILES"
+            ) {
                 polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", ""))
             } else {
                 polylogue_render::cut(line, room, true)
@@ -546,8 +549,6 @@ fn archive(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
                 log.held_seconds
             ));
         }
-    } else if let Some(error) = &status.totals_error {
-        lines.push(view.error(&format!("totals unavailable: {error}")));
     }
     let unpriced = &status.prices.unpriced_models;
     if !unpriced.is_empty() {
@@ -594,23 +595,26 @@ fn archive(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
             lines.push(line);
         }
     }
-    if let Some(error) = &status.vectors_error {
-        lines.push(view.error(&format!("vector counts unavailable: {error}")));
-    }
+    // The daemon already puts failed measurements and stopped fills in
+    // headline.problems. Keep the structured fields for machine readers.
     if let Some(embedding) = &status.embedding {
-        let mut line = format!(
-            "embedding with {} {}: {}",
-            clean(&embedding.provider),
-            clean(&embedding.model),
-            clean(&embedding.state),
-        );
-        if embedding.vectors_stored > 0 {
-            line.push_str(&format!(
-                " · {} vectors stored since the start",
-                count_words(embedding.vectors_stored)
-            ));
+        if embedding.stopped() && !view.details {
+            *more = true;
+        } else {
+            let mut line = format!(
+                "embedding with {} {}: {}",
+                clean(&embedding.provider),
+                clean(&embedding.model),
+                clean(&embedding.state),
+            );
+            if embedding.vectors_stored > 0 {
+                line.push_str(&format!(
+                    " · {} vectors stored since the start",
+                    count_words(embedding.vectors_stored)
+                ));
+            }
+            lines.push(line);
         }
-        lines.push(line);
         if !embedding.stopped()
             && let Some(reason) = &embedding.reason
         {
@@ -627,6 +631,10 @@ fn archive(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
                 polylogue_model::money::usd_display(spending.spent.nusd()),
                 polylogue_model::money::usd_display(spending.limit.nusd()),
             ));
+            if !view.details {
+                *more |= !spending.models.is_empty();
+                return lines;
+            }
             // The allowance is account state the daemon cannot see: each
             // line says whether it is stated or only assumed.
             for model in &spending.models {
@@ -709,18 +717,17 @@ fn files(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     let side = total(FileState::Side);
     if side > 0 {
         let linked: u64 = status.side_files.iter().map(|side| side.in_sessions).sum();
-        lines.push(if linked > 0 {
-            format!(
-                "{} side files, kept beside their sessions ({} linked to one):",
-                count_words(side),
-                count_words(linked)
-            )
-        } else {
-            format!(
-                "{} side files, kept beside their sessions:",
-                count_words(side)
-            )
-        });
+        let mut total_line = format!(
+            "{} side files, kept beside their sessions",
+            count_words(side)
+        );
+        if linked > 0 {
+            total_line.push_str(&format!(" ({} linked to one)", count_words(linked)));
+        }
+        lines.push(total_line);
+        *more |= !view.details;
+    }
+    if side > 0 && view.details {
         let mut origins: Vec<(&str, u64, Vec<String>)> = Vec::new();
         for kind in &status.side_files {
             let part = format!("{} {}", clean(&kind.kind), count_words(kind.count));
@@ -745,22 +752,12 @@ fn files(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
             }
         }
         origins.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
-        if !view.details && origins.len() > 3 {
-            *more = true;
-            lines.push(format!("  {} origins · largest three below", origins.len()));
-            origins.truncate(3);
-        }
         for (origin, n, kinds) in origins {
             let first = format!("  {} {}", clean(origin), count_words(n));
             if kinds.is_empty() {
                 lines.push(first);
             } else {
-                lines.extend(wrap(
-                    &format!("{first}: "),
-                    "    · ",
-                    &kinds,
-                    view.columns(),
-                ));
+                lines.push(format!("{first}: {}", kinds.join(" · ")));
             }
         }
     }
@@ -782,30 +779,6 @@ fn files(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     if failed > 0 {
         lines.push(view.warning_text(&format!("{} could not be parsed", count_words(failed))));
     }
-    lines
-}
-
-/// `parts` joined by ` · ` after `first`, starting a line with `more`
-/// before a part would pass `columns`.
-fn wrap(first: &str, more: &str, parts: &[String], columns: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = first.to_owned();
-    let mut empty = true;
-    for part in parts {
-        let joined = if empty {
-            part.clone()
-        } else {
-            format!(" · {part}")
-        };
-        if !empty && line.chars().count() + joined.chars().count() > columns {
-            lines.push(line);
-            line = format!("{more}{part}");
-        } else {
-            line.push_str(&joined);
-        }
-        empty = false;
-    }
-    lines.push(line);
     lines
 }
 
@@ -930,10 +903,7 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
             }
             lines
         }
-        RunningSessions::Unavailable { error } => {
-            vec![view.error(&format!("unavailable: {error}"))]
-        }
-        RunningSessions::Measured { .. } => Vec::new(),
+        RunningSessions::Unavailable { .. } | RunningSessions::Measured { .. } => Vec::new(),
     }
 }
 
@@ -953,8 +923,7 @@ fn notices(status: &Answer, view: &View<'_>) -> Vec<String> {
             }
             vec![line]
         }
-        Notices::Unavailable { error } => vec![view.error(&format!("unavailable: {error}"))],
-        Notices::Measured { .. } => Vec::new(),
+        Notices::Unavailable { .. } | Notices::Measured { .. } => Vec::new(),
     }
 }
 

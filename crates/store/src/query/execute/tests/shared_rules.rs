@@ -1242,6 +1242,7 @@ fn a_path_is_found_by_the_rule_of_its_unit() {
     };
     let both = ["/synthetic/Résumé.md", "/synthetic/resume.md"];
     assert_eq!(paths("files where path:resume"), both);
+    assert_eq!(paths("files where path:(resume|résumé)"), both);
     assert_eq!(paths("files where path:RÉSUMÉ"), both);
     assert_eq!(paths("tool_calls where path:RÉSUMÉ"), both[..1]);
     assert_eq!(paths("tool_calls where path:resume"), both[1..]);

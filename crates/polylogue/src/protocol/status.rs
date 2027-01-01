@@ -29,10 +29,10 @@ pub struct Arguments {
     /// Write the checked revisions to this manifest
     #[schemars(extend("unlisted" = true))]
     pub manifest: Option<PathBuf>,
-    /// Every log record the daemon keeps (200), not only the last 20
+    /// Show all retained log records (up to 200) instead of the warning count
     #[serde(default)]
     pub log: bool,
-    /// Include the source inventory, all price gaps, running sessions, readers, threads, stage timings and progress logs
+    /// Show source and side-file inventories, all price gaps, token allowances, sessions, readers, threads, timings and logs
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)

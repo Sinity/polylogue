@@ -347,8 +347,13 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
     }
     // An explicit count has no page boundary. It can use the same
     // unordered population as a page's optional exact total.
-    for (phrase, expected) in [("cargo test", 4995), ("cargo bench", 5), ("test cargo", 0)] {
-        let selection = format!(r#"tool_calls where command:"{phrase}""#);
+    for (phrase, expected) in [
+        (r#""cargo test""#, 4995),
+        (r#""cargo bench""#, 5),
+        (r#""test cargo""#, 0),
+        ("(cargo|test|bench)", 5000),
+    ] {
+        let selection = format!("tool_calls where command:{phrase}");
         let program = crate::query::compile(&selection, &options).unwrap();
         let measure = |sql: &str| {
             let pool = crate::ReadPool::open(&fixture.archive).unwrap();
@@ -2729,11 +2734,23 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
     let mut opts = options_for_search();
     opts.fields = vec!["command".into()];
     opts.page_size = Some(2);
+    // More alternatives than SQLite allows compound SELECTs or nested
+    // SQL expressions. Both matching terms hit every visible call.
+    let mut alternatives = (0..1200).map(|i| format!("missing{i}")).collect::<Vec<_>>();
+    alternatives.extend(["git".into(), "status".into()]);
+    let query = format!("tool_calls where command:({})", alternatives.join("|"));
+    let many = crate::query::compile(&query, &opts).unwrap();
+    assert_eq!(r.query_count(&many).unwrap(), Some((6, 0)));
+    assert_eq!(pages(&r, &many).len(), 6);
+
     for (condition, expected) in [
         (r#"command:"git status""#, 6),
         (r#"path:"git status""#, 6),
         ("command:(git|status)", 6),
         ("path:(git|status)", 6),
+        ("command:(short|demo)", 4),
+        ("command:(git|it)", 6),
+        ("path:(short|missing)", 0),
         (r#"command:"git status" session:claude-code:marked"#, 2),
         (r#"command:"git status" command:short"#, 4),
         (r#"command:"status --short""#, 4),
