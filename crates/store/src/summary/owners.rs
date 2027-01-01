@@ -86,10 +86,12 @@ pub(super) fn calls_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> 
 
 /// Cap the estimate at the first item over the allowance. Charge at
 /// least a KiB per row and account for the decoded payload of wide rows.
-/// Messages, calls and events are counted in their indexes first, so a
-/// session with more of them than the allowance opens none of their rows.
+/// If the row counts alone already need over half the allowance, two
+/// such folds cannot run together. Reserve the worker's entire share
+/// instead of opening the old payloads just to see if a smaller job fits.
 pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
     let mut kib = 0;
+    let shared = budget / 2;
     for sql in [
         "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
         CALLS,
@@ -97,8 +99,8 @@ pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u6
     ] {
         kib += read
             .prepare_cached(sql)?
-            .query_row(params![pk, budget - kib + 1], |row| row.get::<_, u64>(0))?;
-        if kib > budget {
+            .query_row(params![pk, shared - kib + 1], |row| row.get::<_, u64>(0))?;
+        if kib > shared {
             return Ok(budget + 1);
         }
     }
