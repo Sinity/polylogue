@@ -819,6 +819,7 @@ fn similar_scores_only_the_selected_rows_vectors() {
             let f = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
             let similarity = loaded_similarity(&f, &unit(&[1.0, 0.0]));
             let ids = ranked_ids(&f, text, &similarity);
+            assert!(similarity.allocated_scores() <= 512);
             // Rows without a vector follow the ranked ones, so a messages
             // answer lists all of session 3's messages, its vectored one first.
             if text.starts_with("sessions") {
@@ -1690,6 +1691,7 @@ fn counting_a_ranked_selection_scores_nothing() {
     // 90 messages; the answers have vectors (one text shared by three).
     assert_eq!(counted, (90, 60));
     assert_eq!(similarity.vectors_scored(), 0);
+    assert_eq!(similarity.allocated_scores(), 0);
 }
 
 /// More records than one thread takes at a time: each is scored once, the
@@ -1722,6 +1724,7 @@ fn records_scored_on_several_threads_are_each_scored_once() {
     )
     .unwrap();
     let similarity = Arc::new(loaded).similarity(&[1.0, 0.0]).unwrap();
+    assert_eq!(similarity.allocated_scores(), 0);
     let left = std::cell::Cell::new(1);
     let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
         0 => Err(StoreError::ReadDeadlineExceeded),
@@ -1732,6 +1735,7 @@ fn records_scored_on_several_threads_are_each_scored_once() {
         let best = similarity.best_texts(1, &|| Ok(())).unwrap();
         assert_eq!(*best.texts[0].0, nearest.to_be_bytes());
         assert_eq!(similarity.vectors_scored(), records as usize);
+        assert_eq!(similarity.allocated_scores(), records as usize);
     }
 }
 
