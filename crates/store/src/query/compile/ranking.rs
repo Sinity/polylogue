@@ -113,12 +113,8 @@ pub(crate) struct TopLevel {
     /// are the answer's own, not measured and not ranked by `similar:`.
     pub plans: bool,
     pub ranking: RefCell<Option<TextRank>>,
-}
-
-impl TopLevel {
-    pub fn take(self) -> Option<TextRank> {
-        self.ranking.into_inner()
-    }
+    /// Call postings for this selection alone, one per top-level conjunct.
+    pub call_postings: RefCell<Vec<String>>,
 }
 
 /// Full-text relevance: the rank expression, lower first, and the hit

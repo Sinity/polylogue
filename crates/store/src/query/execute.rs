@@ -598,17 +598,21 @@ impl Reader<'_> {
                     .row_at(&program.order, program.params.len())
             })
             .flatten();
-        let page = program.statements.page(
-            &program.order,
-            program.params.len(),
-            after.map(|after| super::compile::in_second_part(&program.order, after)),
-            reverse,
-            if row_at.is_some() {
-                PageColumns::Order
-            } else {
-                PageColumns::All
-            },
-        );
+        let second = after.map(|after| super::compile::in_second_part(&program.order, after));
+        let columns = if row_at.is_some() {
+            PageColumns::Order
+        } else {
+            PageColumns::All
+        };
+        let page = || {
+            program.statements.page(
+                &program.order,
+                program.params.len(),
+                second,
+                reverse,
+                columns,
+            )
+        };
         let result = match program.statements.hydrate(program.params.len()) {
             Some(hydrate) => {
                 let search = program.statements.search.as_ref().filter(|_| plans);
@@ -695,19 +699,25 @@ impl Reader<'_> {
                         }
                     }
                 } else {
-                    let page = match (driver, search.and_then(|search| search.scope.as_ref())) {
-                        (SearchDriver::Scope, Some(scope)) => page_of(
-                            &scope.by_scope,
+                    let source = match (driver, search.and_then(|search| search.scope.as_ref())) {
+                        (SearchDriver::Scope, Some(scope)) => {
+                            Some(std::borrow::Cow::Borrowed(scope.by_scope.as_str()))
+                        }
+                        _ => self
+                            .few_candidates(program)
+                            .map_err(E::from)?
+                            .map(std::borrow::Cow::Owned),
+                    };
+                    let page = match source {
+                        Some(source) => page_of(
+                            &source,
                             &program.order,
                             program.params.len(),
-                            after
-                                .map(|after| super::compile::in_second_part(&program.order, after)),
+                            second,
                             reverse,
                             PageColumns::All,
                         ),
-                        _ => self
-                            .start_from_few_candidates(program, page)
-                            .map_err(E::from)?,
+                        None => page(),
                     };
                     let mut keys = Vec::new();
                     // An open-ended visit reads its first rows in batches
@@ -748,8 +758,8 @@ impl Reader<'_> {
                 }
             }
             None => match row_at {
-                None => self.query_each(&page, &params, |row| flow(visit(row))),
-                Some(row_at) => self.query_each(&page, &params, |order| {
+                None => self.query_each(&page(), &params, |row| flow(visit(row))),
+                Some(row_at) => self.query_each(&page(), &params, |order| {
                     let mut row_params = program.params.clone();
                     row_params.extend(
                         program
@@ -774,13 +784,9 @@ impl Reader<'_> {
         }
     }
 
-    /// `page` starting from the rows an index names for a condition when
-    /// they are few; otherwise it reads in its order until it is full.
-    fn start_from_few_candidates(
-        &self,
-        program: &Program,
-        mut page: String,
-    ) -> Result<String, StoreError> {
+    /// One small posting set suffices: the selected keys still have to
+    /// pass all the exact predicates, including the other indexed fields.
+    fn few_candidates(&self, program: &Program) -> Result<Option<String>, StoreError> {
         for candidates in &program.statements.candidates {
             let probe = format!(
                 "SELECT 1, ?{} FROM ({}) LIMIT 1 OFFSET {}",
@@ -790,10 +796,10 @@ impl Reader<'_> {
                 FEW_CANDIDATES
             );
             if self.query(&probe, &program.params)?.is_empty() {
-                page = candidates.drive(&page);
+                return Ok(Some(candidates.keys(&program.order, program.window)));
             }
         }
-        Ok(page)
+        Ok(None)
     }
 
     /// One candidate cursor stays open while bounded batches of row keys are tested.
