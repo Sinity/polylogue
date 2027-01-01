@@ -261,7 +261,22 @@ fn message_counts_mix_whole_sessions_with_unsettled_and_partial_ones() {
     undated.at = None;
     undated.at_precision = None;
     undated.at_quality = polylogue_model::TimeQuality::Unknown;
-    f.write("uncertain", vec![coarse, undated]);
+    let mut missing = answer("missing", "no-clock", 0, Some("no-clock"));
+    missing.at = None;
+    missing.at_precision = None;
+    missing.at_quality = polylogue_model::TimeQuality::Unknown;
+    f.write("no-clock", vec![missing]);
+    let dated = answer("dated", "uncertain", recent, Some("undated"));
+    f.write("uncertain", vec![coarse, undated, dated]);
+    let mut crossing = answer("period", "period", 0, Some("interval"));
+    crossing.at_precision = Some(polylogue_model::Precision::Bounded);
+    crossing.at_until =
+        Some(polylogue_model::Timestamp::parse_rfc3339("2026-08-03T00:00:00Z").unwrap());
+    f.write("period", vec![crossing]);
+    assert_eq!(
+        f.rows("SELECT count(*) AS n FROM session_field_count WHERE field='own_window'")[0]["n"],
+        2
+    );
     f.write("earlier", vec![answer("a", "earlier", 1, None)]);
     f.write(
         "mixed",

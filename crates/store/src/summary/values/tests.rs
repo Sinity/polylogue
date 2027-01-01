@@ -28,14 +28,16 @@ fn stored_and_recounted(archive: &WriterArchive) -> (Vec<Json>, Vec<Json>) {
          WHERE m.model IS NOT NULL AND m.model <> '' GROUP BY s.id, m.model
          UNION ALL SELECT s.id, 'tool', t.tool, count(*) FROM tool_call t JOIN session s ON s.pk = t.session_pk
          WHERE t.tool IS NOT NULL GROUP BY s.id, t.tool
-         UNION ALL SELECT s.id, 'own', json_array(m.role,m.model), count(*)
+         UNION ALL SELECT s.id, iif(m.at IS NULL,'own_undated','own'), json_array(m.role,m.model), count(*)
          FROM message m JOIN session s ON s.pk=m.session_pk
          WHERE m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1
-         GROUP BY s.id,m.role,m.model
-         UNION ALL SELECT s.id, 'own_span', json_array(min(m.at),max(m.at)),1
+         GROUP BY s.id,m.role,m.model,m.at IS NULL
+         UNION ALL SELECT s.id,
+            iif(count(*)=count(*) FILTER(WHERE m.at IS NOT NULL AND m.at_precision='instant' AND m.at_until IS NULL),'own_span','own_window'),
+            json_array(min(m.at),max(coalesce(m.at_until-1,m.at))),1
          FROM message m JOIN session s ON s.pk=m.session_pk
          WHERE m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1
-         GROUP BY s.id HAVING count(*)=count(*) FILTER(WHERE m.at IS NOT NULL AND m.at_precision='instant' AND m.at_until IS NULL)
+         GROUP BY s.id HAVING count(m.at)>0
          ORDER BY 1, 2, 3",
     );
     (stored, recounted)

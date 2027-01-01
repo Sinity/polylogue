@@ -626,8 +626,8 @@ impl<'a> Compiler<'a> {
                   WITH eligible AS MATERIALIZED ({eligible})
                   SELECT m._count, {fields} FROM (
                     SELECT json_extract(v.value,'$[0]') AS role,json_extract(v.value,'$[1]') AS model,
-                           s.lo AS at,NULL AS at_until,'instant' AS at_precision,v.count AS _count
-                    FROM eligible s CROSS JOIN session_field_count v ON v.session_pk=s.pk AND v.field='own'
+                           CASE WHEN v.field='own' THEN s.lo END AS at,NULL AS at_until,'instant' AS at_precision,v.count AS _count
+                    FROM eligible s CROSS JOIN session_field_count v ON v.session_pk=s.pk AND v.field IN ('own','own_undated')
                     WHERE s.ready
                   ) m WHERE {filters}
                   UNION ALL

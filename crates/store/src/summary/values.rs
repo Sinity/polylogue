@@ -16,8 +16,9 @@ pub(crate) struct Value {
     pub(super) counts: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
-/// Only instant times prove a whole session lies on one side of a
-/// window boundary. A coarse or missing clock leaves it to the row query.
+/// A time filter excludes undated messages. For the rest, keep the
+/// outer bounds of all possible times. Only exact extrema can also
+/// establish which days contained activity.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     values: Value,
@@ -32,18 +33,19 @@ impl State {
             *self
                 .values
                 .counts
-                .entry("own".into())
+                .entry(if m.at.is_some() { "own" } else { "own_undated" }.into())
                 .or_default()
                 .entry(key)
                 .or_default() += 1;
-            if let (Some(at), Some("instant"), None) = (m.at, m.at_precision.as_deref(), m.at_until)
-            {
-                let (lo, hi) = self.range.get_or_insert((at, at));
+            if let Some(at) = m.at {
+                let last = m.at_until.map_or(at, |until| until - 1);
+                let (lo, hi) = self.range.get_or_insert((at, last));
                 *lo = (*lo).min(at);
-                *hi = (*hi).max(at);
-            } else {
-                self.uncertain = true;
+                *hi = (*hi).max(last);
             }
+            self.uncertain |= m.at.is_none()
+                || m.at_precision.as_deref() != Some("instant")
+                || m.at_until.is_some();
         }
         let model = m.model.as_deref().filter(|m| !m.is_empty());
         // A call whose tool the source does not name counts under no name.
@@ -65,9 +67,14 @@ impl State {
     }
 
     pub(super) fn finish(mut self) -> Result<Value> {
-        if let Some(range) = self.range.filter(|_| !self.uncertain) {
+        if let Some(range) = self.range {
             self.values.counts.insert(
-                "own_span".into(),
+                if self.uncertain {
+                    "own_window"
+                } else {
+                    "own_span"
+                }
+                .into(),
                 BTreeMap::from([(serde_json::to_string(&range)?, 1)]),
             );
         }
@@ -78,7 +85,7 @@ impl State {
 impl OrderedSummary for Values {
     type State = State;
     const NAME: &'static str = "values";
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
 
     fn step(
         state: &mut State,
