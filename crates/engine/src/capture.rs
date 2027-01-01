@@ -50,10 +50,34 @@ const COMPARED_GROWTH: u64 = 16;
 /// every stored blob, and its files are the longest.
 const PROVIDER_COMPARED_GROWTH: u64 = 4;
 
-/// A long file is compared whole at the latest this long after the first
-/// append that only its end was compared for. Later appends do not move
-/// the time, and no event is needed.
-const COMPARED_WITHIN: Duration = Duration::from_secs(5 * 60);
+const COMPARE_IDLE: Duration = Duration::from_secs(5 * 60);
+const ROLLOUT_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Only a continuously growing Codex rollout may defer its first timer.
+/// All other long files keep the original five-minute deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComparisonDeadline {
+    due: Instant,
+    limit: Instant,
+}
+
+impl ComparisonDeadline {
+    fn first(at: Instant, rollout: bool) -> Self {
+        let due = at + COMPARE_IDLE;
+        Self {
+            due,
+            limit: if rollout { at + ROLLOUT_LIMIT } else { due },
+        }
+    }
+
+    fn appended(&mut self, at: Instant) {
+        // Replies are collected before the timer queue is drained. An
+        // append at or after expiry cannot withdraw an owed comparison.
+        if at < self.due {
+            self.due = self.limit.min(at + COMPARE_IDLE);
+        }
+    }
+}
 
 const SOURCE_WALK: &str = "source walk";
 
@@ -324,7 +348,7 @@ pub(crate) struct Capture {
     last_walk: Option<Instant>,
     /// When each long file with bytes appended after a look at its end alone
     /// is compared whole.
-    to_compare: BTreeMap<PathBuf, Instant>,
+    to_compare: BTreeMap<PathBuf, ComparisonDeadline>,
     /// Files found and not yet compared with the archive.
     found: VecDeque<Found>,
     walk: Walk,
@@ -580,7 +604,7 @@ impl Capture {
         let again = self.again.as_ref().map(|(at, _)| *at);
         let retries = self.retries.next();
         let watch = self.watcher.as_ref().and_then(|roots| roots.missing.next());
-        let to_compare = self.to_compare.values().min().copied();
+        let to_compare = self.to_compare.values().map(|check| check.due).min();
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
@@ -636,7 +660,7 @@ impl Capture {
     /// Queue files whose whole comparison is due, even without a watch event.
     fn compare_due_files(&mut self) {
         let now = Instant::now();
-        for (path, _) in self.to_compare.extract_if(.., |_, at| *at <= now) {
+        for (path, _) in self.to_compare.extract_if(.., |_, check| check.due <= now) {
             if let Some(known) = self.locations.get_mut(&path) {
                 known.due = true;
                 self.changed.insert(path);
@@ -1760,6 +1784,7 @@ impl Capture {
             stored,
             times,
             reached,
+            provisional_at,
             result,
             ..
         } = captured;
@@ -1824,15 +1849,25 @@ impl Capture {
                     .growth
                     .committed(&file.path, length, self.config.clock.now().into());
             }
-            known.stored = reached.length;
-            known.chain = Some(reached.chain);
             match file.end_only {
                 Some(EndOnly {
                     compared: Some(_), ..
                 }) => {
-                    if !known.due && !self.to_compare.contains_key(&file.path) {
-                        let at = Instant::now() + COMPARED_WITHIN;
-                        self.to_compare.insert(file.path.clone(), at);
+                    if !known.due {
+                        let rollout = matches!(file.named, Named::Provider(_))
+                            && file.origin.name == "codex"
+                            && !file.compressed;
+                        let append =
+                            provisional_at.filter(|_| rollout && reached.length > known.stored);
+                        if let Some(check) = self.to_compare.get_mut(&file.path) {
+                            if let Some(at) = append {
+                                check.appended(at);
+                            }
+                        } else {
+                            let at = append.unwrap_or_else(Instant::now);
+                            self.to_compare
+                                .insert(file.path.clone(), ComparisonDeadline::first(at, rollout));
+                        }
                     }
                 }
                 _ => {
@@ -1841,6 +1876,8 @@ impl Capture {
                     self.to_compare.remove(&file.path);
                 }
             }
+            known.stored = reached.length;
+            known.chain = Some(reached.chain);
         }
         let error = match result {
             Ok(()) => {

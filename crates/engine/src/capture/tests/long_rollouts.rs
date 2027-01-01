@@ -1,5 +1,5 @@
 //! Appends to a rollout over 4 MiB: the end alone is compared at each, and
-//! all of the file and of what is stored at the latest five minutes after.
+//! both sides are checked whole on growth, idle or the fixed time limit.
 
 use super::*;
 use polylogue_testkit::ClaudeHome;
@@ -104,16 +104,21 @@ impl Long {
         let path = self.path.clone();
         let capture = &mut self.engine().capture;
         let due = Instant::now();
-        *capture
+        capture
             .to_compare
             .get_mut(&path)
-            .expect("a pending comparison") = due;
+            .expect("a pending comparison")
+            .due = due;
         assert!(capture.wakes_at().is_some_and(|wake| wake <= due));
     }
 
     fn due_at(&mut self) -> Option<Instant> {
         let path = self.path.clone();
-        self.engine().capture.to_compare.get(&path).copied()
+        self.engine()
+            .capture
+            .to_compare
+            .get(&path)
+            .map(|check| check.due)
     }
 
     fn chains(&self) -> i64 {
@@ -182,7 +187,7 @@ fn an_append_is_routed_once_but_only_its_header_can_name_the_input() {
     assert_eq!(captured.times.prefix_bytes, 0);
     assert!(captured.reached.is_none());
     engine.capture.stored_file(captured, &mut report);
-    assert_eq!(engine.capture.to_compare[&path], due);
+    assert_eq!(engine.capture.to_compare[&path].due, due);
     let (redirected, _) = offer_one(&mut engine.capture);
     let next = "codex:rollout:next@test-machine";
     assert_eq!(redirected.input.id, next);
@@ -224,7 +229,7 @@ fn an_incomplete_or_rotated_header_cannot_clear_a_pending_comparison() {
         assert_eq!(captured.result.is_err(), rotate);
         assert!(captured.reached.is_none());
         engine.capture.stored_file(captured, &mut report);
-        assert_eq!(engine.capture.to_compare[&path], due);
+        assert_eq!(engine.capture.to_compare[&path].due, due);
         assert_eq!(engine.capture.locations[&path].input_id, INPUT);
         assert!(engine.capture.waiting.by_key.is_empty());
     }
@@ -254,7 +259,54 @@ fn a_changed_tail_reopens_the_rollout_for_a_whole_comparison() {
 }
 
 #[test]
-fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
+fn the_first_provisional_append_bounds_a_stream_of_new_commits() {
+    let first = Instant::now();
+    let mut rollout = ComparisonDeadline::first(first, true);
+    let mut location = ComparisonDeadline::first(first, false);
+    for minute in 1..=61 {
+        let at = first + Duration::from_secs(minute * 60);
+        rollout.appended(at);
+        location.appended(at);
+        assert_eq!(
+            rollout.due,
+            first + Duration::from_secs((minute + 5).min(60) * 60)
+        );
+        assert_eq!(location.due, first + Duration::from_secs(300));
+    }
+    for elapsed in [300, 301] {
+        let mut idle = ComparisonDeadline::first(first, true);
+        idle.appended(first + Duration::from_secs(elapsed));
+        assert_eq!(idle.due, first + Duration::from_secs(300));
+    }
+}
+
+#[test]
+fn an_already_observed_length_cannot_buy_more_idle_time() {
+    use super::scheduling::{admit, offer_one};
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    long.pass();
+    long.append(&answer("a1", "two"));
+    let path = long.path.clone();
+    let mut report = Report::default();
+    let engine = long.engine();
+    let before = engine.capture.to_compare[&path];
+    admit(&mut engine.capture, &path, "codex", true, &mut report);
+    let (work, _) = offer_one(&mut engine.capture);
+    let captured = work.run(&engine.worker_context(), engine.pool.shared());
+    assert!(captured.provisional_at.is_some());
+    // Simulate the same committed length reaching discovery before the
+    // worker's reply. The notification cannot count as another append.
+    let length = captured.reached.unwrap().length;
+    engine.capture.locations.get_mut(&path).unwrap().stored = length;
+    engine.capture.stored_file(captured, &mut report);
+    assert_eq!(engine.capture.to_compare[&path], before);
+    assert!(report.errors.is_empty());
+    assert!(long.end_only());
+}
+
+#[test]
+fn continuous_appends_extend_idle_but_never_the_first_rollouts_limit() {
     let mut long = Long::stored();
     long.append(&answer("a0", "one"));
     let mut total = long.pass();
@@ -263,8 +315,11 @@ fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
     assert_eq!(work.provider_prefix_bytes, END);
     assert_eq!(work.prefix_encoded_bytes, 0);
     assert!(long.end_only());
-    let due = long.due_at().unwrap();
-    assert!(due <= Instant::now() + COMPARED_WITHIN);
+    let path = long.path.clone();
+    let mut due = long.due_at().unwrap();
+    let limit = long.engine().capture.to_compare[&path].limit;
+    assert_eq!(limit, due + (ROLLOUT_LIMIT - COMPARE_IDLE));
+    assert!(due <= Instant::now() + COMPARE_IDLE);
     assert!(long.engine().capture.wakes_at().unwrap() <= due);
     for n in 1..5 {
         long.append(&answer(&format!("a{n}"), "more"));
@@ -273,7 +328,14 @@ fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
         assert_eq!(report.file_capture.prefix_stored_bytes, END);
         total.add(report);
         assert_eq!(total.prefix_bytes_by_origin["codex"], (n + 1) * END);
-        assert_eq!(long.due_at(), Some(due), "a later append moves no deadline");
+        let next = long.engine().capture.to_compare[&path];
+        assert!(next.due > due);
+        assert_eq!(next.limit, limit);
+        due = next.due;
+        // A watcher echo and a scan of unchanged facts add no time.
+        long.engine().capture.changed.insert(path.clone());
+        long.pass();
+        assert_eq!(long.engine().capture.to_compare[&path], next);
     }
 
     // One more append arrives as the time comes.
