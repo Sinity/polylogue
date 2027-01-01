@@ -56,7 +56,7 @@ const ROLLOUT_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// Only a continuously growing Codex rollout may defer its first timer.
 /// All other long files keep the original five-minute deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ComparisonDeadline {
+pub(crate) struct ComparisonDeadline {
     due: Instant,
     limit: Instant,
 }
@@ -120,6 +120,33 @@ enum Known {
     Loaded,
 }
 
+/// A proof belongs to one location, including its input and chain. Only
+/// files with a provisional suffix need storage for a clock.
+#[derive(Default)]
+pub(crate) enum PrefixProof {
+    #[default]
+    Unknown,
+    Whole(u64),
+    Provisional(u64, Box<ComparisonDeadline>),
+    Due,
+}
+
+impl PrefixProof {
+    fn through(&self) -> Option<u64> {
+        match self {
+            Self::Unknown | Self::Due => None,
+            Self::Whole(n) | Self::Provisional(n, _) => Some(*n),
+        }
+    }
+
+    fn deadline(&self) -> Option<ComparisonDeadline> {
+        match self {
+            Self::Provisional(_, check) => Some(**check),
+            _ => None,
+        }
+    }
+}
+
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
     pub(crate) input_id: String,
@@ -129,12 +156,7 @@ pub(crate) struct Location {
     /// The chain the location's bytes are stored in, and how many.
     pub(crate) chain: Option<i64>,
     pub(crate) stored: u64,
-    /// How far the file was read and agreed with the archive the last time
-    /// all of it was compared, and `None` when this run has not compared it.
-    pub(crate) compared: Option<u64>,
-    /// All of it is to be compared at the next look, even one that finds it
-    /// unchanged: its time has come, or an earlier run left that to do.
-    pub(crate) due: bool,
+    pub(crate) comparison: PrefixProof,
     /// The facts a read failed at: the file is tried again only when its
     /// bytes change or the daemon restarts.
     pub(crate) unread: Option<FileFacts>,
@@ -148,21 +170,20 @@ impl Location {
             facts: None,
             chain: None,
             stored: 0,
-            compared: None,
-            due: false,
+            comparison: PrefixProof::Unknown,
             unread: None,
         }
     }
 
-    /// Whether a provisional append can wait for a whole comparison.
-    /// A matching end does not prove that earlier bytes stayed intact.
-    /// Round growth up to the first byte that reaches the threshold.
-    fn compared_enough(&self, size: u64, growth: u64) -> bool {
-        size > LONG_READ_BYTES
-            && !self.due
-            && self
-                .compared
-                .is_some_and(|compared| size.saturating_sub(compared) < compared.div_ceil(growth))
+    /// The prefix a provisional append may rely on until the next whole
+    /// comparison. Round growth up to the first byte reaching the limit.
+    fn provisional(&self, size: u64, growth: u64) -> Option<EndOnly> {
+        let compared = self.comparison.through()?;
+        (size > LONG_READ_BYTES && size.saturating_sub(compared) < compared.div_ceil(growth))
+            .then_some(EndOnly {
+                chain: self.chain?,
+                compared: Some(compared),
+            })
     }
 
     /// Whether the file found with the facts `now` is the one last seen, and
@@ -346,9 +367,8 @@ pub(crate) struct Capture {
     again: Option<(Instant, BTreeSet<PathBuf>)>,
     walk_wanted: bool,
     last_walk: Option<Instant>,
-    /// When each long file with bytes appended after a look at its end alone
-    /// is compared whole.
-    to_compare: BTreeMap<PathBuf, ComparisonDeadline>,
+    /// Sparse wake list only. A replacement at the same path inherits no timer.
+    to_compare: BTreeSet<PathBuf>,
     /// Files found and not yet compared with the archive.
     found: VecDeque<Found>,
     walk: Walk,
@@ -438,7 +458,7 @@ impl Capture {
             again: None,
             walk_wanted: true,
             last_walk: None,
-            to_compare: BTreeMap::new(),
+            to_compare: BTreeSet::new(),
             found: VecDeque::new(),
             walk: Walk::None,
             walk_stage: None,
@@ -604,7 +624,12 @@ impl Capture {
         let again = self.again.as_ref().map(|(at, _)| *at);
         let retries = self.retries.next();
         let watch = self.watcher.as_ref().and_then(|roots| roots.missing.next());
-        let to_compare = self.to_compare.values().map(|check| check.due).min();
+        let to_compare = self
+            .to_compare
+            .iter()
+            .filter_map(|path| self.locations.get(path)?.comparison.deadline())
+            .map(|check| check.due)
+            .min();
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
@@ -660,12 +685,20 @@ impl Capture {
     /// Queue files whose whole comparison is due, even without a watch event.
     fn compare_due_files(&mut self) {
         let now = Instant::now();
-        for (path, _) in self.to_compare.extract_if(.., |_, check| check.due <= now) {
-            if let Some(known) = self.locations.get_mut(&path) {
-                known.due = true;
-                self.changed.insert(path);
+        self.to_compare.retain(|path| {
+            let Some(known) = self.locations.get_mut(path) else {
+                return false;
+            };
+            let Some(check) = known.comparison.deadline() else {
+                return false;
+            };
+            if check.due > now {
+                return true;
             }
-        }
+            known.comparison = PrefixProof::Due;
+            self.changed.insert(path.clone());
+            false
+        });
     }
 
     /// Takes the captures that ended and starts nothing: capture is held
@@ -818,7 +851,11 @@ impl Capture {
                 facts: known.facts,
                 chain: known.chain,
                 stored: known.stored,
-                due,
+                comparison: if due {
+                    PrefixProof::Due
+                } else {
+                    PrefixProof::Unknown
+                },
                 ..Location::new(known.input_id, origin)
             },
         );
@@ -1404,7 +1441,7 @@ impl Capture {
                 if known.unread == Some(now) {
                     return Ok(None);
                 }
-                if known.facts == Some(now) && !known.due {
+                if known.facts == Some(now) && !matches!(known.comparison, PrefixProof::Due) {
                     self.works(file.path.as_path());
                     return Ok(None);
                 }
@@ -1413,13 +1450,8 @@ impl Capture {
                 // old ID so discovery need not open and parse that header too.
                 if !compressed
                     && known.grown(now)
-                    && known.compared_enough(now.size, PROVIDER_COMPARED_GROWTH)
-                    && let Some(chain) = known.chain
+                    && let Some(end) = known.provisional(now.size, PROVIDER_COMPARED_GROWTH)
                 {
-                    let end = EndOnly {
-                        chain,
-                        compared: known.compared,
-                    };
                     return Ok(Some(self.capture_of(
                         file,
                         now,
@@ -1463,7 +1495,10 @@ impl Capture {
         if let Some(known) = known {
             // Bytes the archive holds are catch-up's to parse. An earlier
             // capture can have stored only part of the file.
-            if known.facts == Some(now) && known.stored >= now.size && !known.due {
+            if known.facts == Some(now)
+                && known.stored >= now.size
+                && !matches!(known.comparison, PrefixProof::Due)
+            {
                 self.works(file.path.as_path());
                 return Ok(None);
             }
@@ -1493,6 +1528,7 @@ impl Capture {
                     .locations
                     .get_mut(&file.path)
                     .expect("a tracked location");
+                known.comparison = PrefixProof::Unknown;
                 known.stored = point.length;
                 known.chain = Some(point.chain);
                 self.observe(&file.path, now, point)?;
@@ -1509,14 +1545,16 @@ impl Capture {
             seen: known.facts.is_some(),
             document,
         };
-        let enough = own || known.compared_enough(now.size, COMPARED_GROWTH);
-        let end_only = known
-            .chain
-            .filter(|_| grown && !document && enough)
-            .map(|chain| EndOnly {
+        let end_only = if !grown || document {
+            None
+        } else if own {
+            known.chain.map(|chain| EndOnly {
                 chain,
-                compared: known.compared.filter(|_| !own),
-            });
+                compared: None,
+            })
+        } else {
+            known.provisional(now.size, COMPARED_GROWTH)
+        };
         let input = known.input_id.clone();
         Ok(Some(
             self.capture_of(file, now, at_once, input, named, end_only),
@@ -1849,32 +1887,41 @@ impl Capture {
                     .growth
                     .committed(&file.path, length, self.config.clock.now().into());
             }
-            match file.end_only {
-                Some(EndOnly {
-                    compared: Some(_), ..
-                }) => {
-                    if !known.due {
-                        let rollout = matches!(file.named, Named::Provider(_))
-                            && file.origin.name == "codex"
-                            && !file.compressed;
-                        let append =
-                            provisional_at.filter(|_| rollout && reached.length > known.stored);
-                        if let Some(check) = self.to_compare.get_mut(&file.path) {
-                            if let Some(at) = append {
-                                check.appended(at);
-                            }
-                        } else {
-                            let at = append.unwrap_or_else(Instant::now);
-                            self.to_compare
-                                .insert(file.path.clone(), ComparisonDeadline::first(at, rollout));
+            if let Some(EndOnly {
+                compared: Some(through),
+                chain,
+            }) = file.end_only
+            {
+                // A reply may arrive after expiry or after the location was
+                // reloaded. It cannot grant a new proof of the old prefix.
+                if known.chain != Some(chain)
+                    || reached.chain != chain
+                    || known.comparison.through() != Some(through)
+                {
+                    known.comparison = PrefixProof::Due;
+                    self.changed.insert(file.path.clone());
+                } else {
+                    let rollout = matches!(file.named, Named::Provider(_))
+                        && file.origin.name == "codex"
+                        && !file.compressed;
+                    let append =
+                        provisional_at.filter(|_| rollout && reached.length > known.stored);
+                    if let PrefixProof::Provisional(_, check) = &mut known.comparison {
+                        if let Some(at) = append {
+                            check.appended(at);
                         }
+                    } else {
+                        let at = append.unwrap_or_else(Instant::now);
+                        known.comparison = PrefixProof::Provisional(
+                            through,
+                            Box::new(ComparisonDeadline::first(at, rollout)),
+                        );
+                        self.to_compare.insert(file.path.clone());
                     }
                 }
-                _ => {
-                    known.compared = Some(reached.length);
-                    known.due = false;
-                    self.to_compare.remove(&file.path);
-                }
+            } else {
+                known.comparison = PrefixProof::Whole(reached.length);
+                self.to_compare.remove(&file.path);
             }
             known.stored = reached.length;
             known.chain = Some(reached.chain);
