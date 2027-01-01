@@ -1667,3 +1667,57 @@ fn a_rewrite_back_shows_the_earlier_chain_of_a_file_without_session_facts() {
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
 }
+
+#[test]
+fn replacing_a_message_keeps_links_after_combining_all_their_observations() {
+    fn reading(text: &str, version: &str, evidence: &[&str]) -> Batch {
+        let mut b = batch("main", Route::Live, 0, vec![], &[]);
+        b.parse = parts(&[("a", text), ("b", "two")], version);
+        for (part, &field) in b.parse.iter_mut().zip(evidence) {
+            part.output
+                .links
+                .push(Link::new(LinkKind::Spawn, sid("main"), sid("child"), field));
+        }
+        b
+    }
+    let w = test_archive();
+    write(&w, [reading("one", "synthetic=1", &["first", "last"])]);
+    let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE link_changes(action TEXT NOT NULL);
+         CREATE TRIGGER link_added AFTER INSERT ON link_parse
+           BEGIN INSERT INTO link_changes VALUES ('insert'); END;
+         CREATE TRIGGER link_removed AFTER DELETE ON link_parse
+           BEGIN INSERT INTO link_changes VALUES ('delete'); END;
+         CREATE TRIGGER link_updated AFTER UPDATE ON link_parse
+           BEGIN INSERT INTO link_changes VALUES ('update'); END;",
+    )
+    .unwrap();
+    for (version, fields, change) in [
+        ("synthetic=2", &["last", "first"][..], ""),
+        ("synthetic=3", &["last"][..], "update"),
+        ("synthetic=4", &[][..], "delete"),
+        ("synthetic=5", &["first"][..], "insert"),
+    ] {
+        let mut b = reading("ONE", version, fields);
+        let (mut replacement, committed) = planned(&w, &b);
+        for part in b.parse.drain(..) {
+            replacement.push(part).unwrap();
+        }
+        replacement.end().unwrap();
+        committed.recv().unwrap().unwrap();
+        write(&w, []);
+        let actions: String = db
+            .query_row(
+                "SELECT coalesce(group_concat(action),'') FROM link_changes",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actions, change, "{version}");
+        db.execute("DELETE FROM link_changes", []).unwrap();
+        let fresh = test_archive();
+        write(&fresh, [reading("ONE", version, fields)]);
+        assert_eq!(natural_rows(&w), natural_rows(&fresh), "{version}");
+    }
+}

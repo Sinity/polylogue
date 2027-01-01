@@ -5,8 +5,8 @@
 //! ([`TABLES`]): what its rows are, which columns name the input, the
 //! chain and the sessions a row is about, and whether a replaced parse's
 //! rows are removed. A [`ReplacedChain`] keeps the previous message, alias and
-//! event keys for withdrawal. The writer handles changes to these rows
-//! as they arrive, just as for an append. Old keys and changes of ownership
+//! event keys for withdrawal. It combines links across parts before comparing
+//! them with their prior statements. Old keys and changes of ownership
 //! feed the same affected names as new statements.
 //! Readers asking which sessions an input states use the same declaration
 //! ([`sessions_of_selected_inputs`]). A
@@ -72,8 +72,8 @@ pub(crate) struct ChainTable {
     /// kinds that say they have one: an expression over the table as `t`.
     pub item: Option<&'static str>,
     /// Its rows of a chain are removed when the chain's replacement
-    /// starts, and written again by the new parse. Messages and events
-    /// stay: the new parse's statements are compared with them.
+    /// starts, and written again by the new parse. Otherwise the new
+    /// parse's statements are compared with the stored rows.
     pub replaced_whole: bool,
 }
 
@@ -150,7 +150,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         StatementKind::Link,
         &["t.parent_id", "t.child_id"],
         Some("t.statement"),
-        true,
+        false,
     ),
     statements(
         "document_parse",
@@ -347,6 +347,7 @@ pub(crate) struct ReplacedChain {
     pub(super) rows: Restated,
     pub(super) missing_aliases: BTreeSet<String>,
     pub(super) aliases_written: bool,
+    pub(super) links: BTreeMap<Vec<u8>, super::parses::StatedLink>,
     owners: Owners,
 }
 
@@ -385,6 +386,7 @@ impl ReplacedChain {
                 rows,
                 missing_aliases,
                 aliases_written: false,
+                links: BTreeMap::new(),
                 owners,
             },
         );
@@ -404,6 +406,29 @@ impl ReplacedChain {
                 "DELETE FROM message_alias WHERE input_pk=?1 AND chain=?2 AND name=?3",
             )?
             .execute(params![input_pk, chain, name])?;
+        }
+        // A later part can supply stronger evidence for the same statement.
+        // Compare once, after all parts, and withdraw only the missing keys.
+        let mut missing = tx
+            .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
+            .query_map(params![input_pk, chain], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        for (statement, link) in self.links {
+            let present = missing.remove(&statement);
+            if link.write(tx, input_pk, chain, &statement)? {
+                if present {
+                    touched.links.insert(statement);
+                } else {
+                    touch_link(tx, input_pk, chain, &statement, touched)?;
+                }
+            }
+        }
+        for statement in missing {
+            tx.prepare_cached(
+                "DELETE FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
+            )?
+            .execute(params![input_pk, chain, statement])?;
+            touch_link(tx, input_pk, chain, &statement, touched)?;
         }
         let mut before = self.owners;
         let after = Owners::read(tx, input_pk, chain)?;
@@ -428,18 +453,6 @@ impl ReplacedChain {
         for id in before.sessions.keys() {
             touched.compose_whole(tx, id)?;
             touched.sessions.insert(id.clone());
-        }
-        for (statement, facts) in &after.links {
-            match before.links.remove(statement) {
-                Some(prior) if prior == *facts => {}
-                Some(_) => {
-                    touched.links.insert(statement.clone());
-                }
-                None => touch_link(tx, input_pk, chain, statement, touched)?,
-            }
-        }
-        for statement in before.links.keys() {
-            touch_link(tx, input_pk, chain, statement, touched)?;
         }
         for (session, call, ..) in before.outcomes.symmetric_difference(&after.outcomes) {
             touched.calls.insert((session.clone(), call.clone()));
@@ -488,7 +501,6 @@ struct Owners {
     sessions: BTreeMap<String, (Rank, StatedFacts)>,
     aliases: BTreeSet<(String, String)>,
     copies: BTreeSet<(String, String, String)>,
-    links: BTreeMap<Vec<u8>, (String, Vec<u8>, Option<i64>)>,
     /// Session, call, turn, position and body of each background outcome.
     outcomes: BTreeSet<(String, String, String, i64, String)>,
     prefixes: BTreeSet<Prefix>,
@@ -536,16 +548,6 @@ impl Owners {
                 owners.aliases.insert((id.clone(), alias.to_string()));
             }
             owners.sessions.insert(id, (rank(&session), facts));
-        }
-        for link in tx
-            .prepare_cached(
-                "SELECT statement,route,hash,commit_number FROM link_parse
-                 WHERE input_pk=?1 AND chain=?2",
-            )?
-            .query_map(params![input, chain], |row| <(_, _, _, _)>::try_from(row))?
-        {
-            let (statement, route, hash, committed) = link?;
-            owners.links.insert(statement, (route, hash, committed));
         }
         owners.outcomes = tx
             .prepare_cached(

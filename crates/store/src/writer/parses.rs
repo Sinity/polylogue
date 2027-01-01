@@ -230,12 +230,10 @@ pub(super) fn position(value: u64) -> Result<i64> {
     )
 }
 
-/// Starts the replacement of a chain's parse: what it states is read
-/// ([`super::statements::Named`]), and its rows in the tables that are
-/// replaced whole are removed ([`super::statements::TABLES`]). Its message,
-/// alias and event statements stay where they are: the steps that follow compare
-/// what they state with them, and those not stated again are withdrawn
-/// when the transaction's rows are finished ([`finish_replacement`]).
+/// Start a replacement by removing only rows in the tables replaced
+/// whole ([`super::statements::TABLES`]). Compare the chain's messages,
+/// aliases, links and events with their stored statements. Withdraw any
+/// that the completed parse no longer states ([`finish_replacement`]).
 /// `compared` is what the chain states, when a worker has read it already
 /// ([`super::compare`]).
 pub(crate) fn start_replacement(
@@ -798,58 +796,84 @@ fn write_documents(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct StatedLink {
+    link: Link,
+    route: Route,
+    committed: Option<i64>,
+}
+
+impl StatedLink {
+    pub(super) fn write(
+        &self,
+        tx: &Connection,
+        input_pk: i64,
+        chain: i64,
+        statement: &[u8],
+    ) -> Result<bool> {
+        let link = &self.link;
+        let written = tx.prepare_cached(
+            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,reason,route,hash,link_json,commit_number)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(input_pk,chain,statement) DO UPDATE SET route=excluded.route,hash=excluded.hash,
+                 link_json=excluded.link_json,commit_number=excluded.commit_number
+             WHERE (route,hash,commit_number) IS NOT (excluded.route,excluded.hash,excluded.commit_number)",
+        )?
+        .execute(params![
+            input_pk,
+            chain,
+            statement,
+            link.parent.to_string(),
+            link.child.to_string(),
+            link.kind.as_str(),
+            link.reason.map(|reason| reason.as_str()),
+            self.route.as_str(),
+            crate::encoding::value_hash(link)?.as_slice(),
+            serde_json::to_vec(link)?,
+            self.committed,
+        ])?;
+        Ok(written != 0)
+    }
+}
+
 fn write_links(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    // A replacement compares its links when it ends ([`finish_replacement`]).
-    let replacing = touched
-        .replaced
-        .contains_key(&(chain.input_pk, chain.chain));
     for link in &step.rows.links {
         let statement = link_statement(link)?;
-        let stored: Option<Vec<u8>> = tx.scalar_optional(
-            "SELECT link_json FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
-            params![chain.input_pk, chain.chain, statement],
-        )?;
-        let mut merged = link.clone();
-        // Only the first statement of a link anywhere can change an origin:
-        // another input stating the same link already decided it.
-        if !replacing
-            && stored.is_none()
-            && !tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
-                [&statement],
-            )?
-        {
+        let mut stated = StatedLink {
+            link: link.clone(),
+            route: chain.route,
+            committed: chain.committed,
+        };
+        // A replacement combines only its own observations. Stored
+        // evidence can be withdrawn even when the coordinates survive.
+        if let Some(prior) = touched.replaced.get_mut(&(chain.input_pk, chain.chain)) {
+            if let Some(earlier) = prior.links.remove(&statement) {
+                stated.link = merge_link(stated.link, earlier.link);
+                stated.committed = stated.committed.max(earlier.committed);
+            }
+            prior.links.insert(statement, stated);
+            continue;
+        }
+        let stored = tx.prepare_cached(
+            "SELECT link_json,commit_number FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
+        )?.query_row(params![chain.input_pk, chain.chain, statement], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+        }).optional()?;
+        if let Some((bytes, committed)) = stored {
+            stated.link = merge_link(stated.link, serde_json::from_slice(&bytes)?);
+            stated.committed = stated.committed.max(committed);
+        } else if !tx.exists(
+            "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
+            [&statement],
+        )? {
             touched.origin_links.insert(statement.clone());
         }
-        if let Some(stored) = stored {
-            let stored: Link = serde_json::from_slice(&stored)?;
-            merged = merge_link(merged, stored);
-        }
-        tx.prepare_cached(
-            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,reason,route,hash,link_json,commit_number)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-             ON CONFLICT(input_pk,chain,statement) DO UPDATE SET route=excluded.route,hash=excluded.hash,
-                 link_json=excluded.link_json,commit_number=coalesce(max(link_parse.commit_number,excluded.commit_number),link_parse.commit_number,excluded.commit_number)",
-        )?
-        .execute(params![
-            chain.input_pk,
-            chain.chain,
-            statement,
-            link.parent.to_string(),
-            link.child.to_string(),
-            link.kind.as_str(),
-            link.reason.map(|reason| reason.as_str()),
-            chain.route.as_str(),
-            crate::encoding::value_hash(&merged)?.as_slice(),
-            serde_json::to_vec(&merged)?,
-            chain.committed,
-        ])?;
-        if !replacing {
+        if stated.write(tx, chain.input_pk, chain.chain, &statement)? {
             touched.links.insert(statement);
         }
     }

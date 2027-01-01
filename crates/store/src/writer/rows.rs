@@ -259,8 +259,8 @@ fn recompose_shared_chatgpt(
 }
 
 /// A unit collects only its own changes. Once it succeeds
-/// they join the work of the enclosing transaction. All statement bytes
-/// stay in the ordinary index tables.
+/// they join the work of the enclosing transaction. Complete the links
+/// combined across parts before handing the changes to composition.
 #[derive(Default)]
 pub(super) struct Pending {
     pub names: ChangedNames,
