@@ -45,6 +45,16 @@ pub struct WriteStarts {
     pub failed: u64,
 }
 
+pub(crate) fn all_held(elapsed: Duration) {
+    if WRITER.get().is_some() {
+        RECORD.with(|record| {
+            if let Some(detail) = &mut record.state.locked().writer_statements.by_sql {
+                detail.max_all_held_us = detail.max_all_held_us.max(micros(elapsed));
+            }
+        });
+    }
+}
+
 pub(crate) fn profile_start<T>(begin: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
     if WRITER.get().is_none() {
         return begin();
@@ -73,6 +83,8 @@ pub(crate) fn profile_start<T>(begin: impl FnOnce() -> crate::Result<T>) -> crat
 #[derive(Default, Debug, Serialize)]
 pub struct WriterProfile {
     pub write_starts: WriteStarts,
+    /// Longest interval when a log copy stopped admission of even waited writes.
+    pub max_all_held_us: u64,
     pub vm_steps: u64,
     pub full_scan_steps: u64,
     pub busy_wait_us: u64,
@@ -91,6 +103,7 @@ pub(super) struct WriterStatements {
 #[derive(Default)]
 struct BySql {
     write_starts: WriteStarts,
+    max_all_held_us: u64,
     statements: HashMap<Key, WriterStatement>,
     /// Each SQL text's plan, or why it has none, once it was asked for.
     plans: HashMap<Arc<str>, Result<Vec<String>, String>>,
@@ -156,6 +169,7 @@ pub fn writer_profile() -> WriterProfile {
         .collect();
     let vm_steps = writer.totals.vm_steps;
     let write_starts = detail.write_starts;
+    let max_all_held_us = detail.max_all_held_us;
     let (busy_wait_us, busy_retries) = (detail.busy_wait_us, detail.busy_retries);
     let (wal_frames, pages_read) = (detail.wal_frames, detail.pages_read);
     drop(state);
@@ -166,6 +180,7 @@ pub fn writer_profile() -> WriterProfile {
     });
     WriterProfile {
         write_starts,
+        max_all_held_us,
         vm_steps,
         full_scan_steps: statements.iter().map(|s| s.full_scan_steps).sum(),
         busy_wait_us,

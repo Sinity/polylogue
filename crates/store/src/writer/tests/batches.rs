@@ -976,6 +976,7 @@ fn a_copy_overtaken_after_the_background_hold_still_gets_one_retry() {
 }
 
 fn waited_write_during_retry(hold: Duration) {
+    crate::activity::enable_writer_profile();
     let w = archive_with_log_limit(LIMIT, hold);
     let mut stored = 0;
     let copied = overtake_copy(&w, LIMIT, &mut stored);
@@ -988,6 +989,8 @@ fn waited_write_during_retry(hold: Duration) {
         .unwrap();
     let waited = overtaken.elapsed();
     assert!(waited >= log_copy::ALL_HELD, "held only {waited:?}");
+    let pause = crate::activity::writer_profile().max_all_held_us;
+    assert!(pause > 0 && Duration::from_micros(pause) <= waited);
     assert_eq!(messages_seen(&w), stored + 1);
 
     retry.release();
