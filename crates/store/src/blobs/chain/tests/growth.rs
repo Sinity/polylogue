@@ -394,7 +394,15 @@ fn checking_a_tail_skips_blob_lookups_for_old_extents() {
     let count = 16384;
     let length = count * PIECE as u64;
     let w = Fixture::new(length);
-    let bytes = store(&w, 1, &(0..count).map(piece).collect::<Vec<_>>());
+    // Each small append owns a blob. Keep the catalog larger than the
+    // normal 2 MiB page cache so an old lookup can displace a newer one.
+    let bytes: Vec<_> = (0..count).flat_map(piece).collect();
+    w.add_group(
+        bytes
+            .chunks_exact(PIECE)
+            .enumerate()
+            .map(|(i, part)| ((i * PIECE) as u64, PIECE as u64, 0, part)),
+    );
     let measure = |start| {
         let conn = extents::open(&w.catalog()).unwrap();
         conn.execute_batch("BEGIN").unwrap();
