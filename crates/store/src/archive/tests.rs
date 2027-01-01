@@ -690,7 +690,13 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
 
     let (archive, lock) = Archive::open_or_create(&root).unwrap();
     let mut writer = open_archive_writer(&archive, ArchiveSchema::Inputs).unwrap();
-    assert!(restart_full_log(&mut writer, "inputs", &path, 0, std::time::Duration::ZERO).unwrap());
+    // Exercise the idle writer's byte limit at and just past the boundary
+    // without padding the fixture to the production log size.
+    let bytes = pending.len() as i64;
+    let wait = std::time::Duration::ZERO;
+    assert!(!restart_log_over(&mut writer, "inputs", &path, bytes, wait).unwrap());
+    assert_eq!(fs::read(&log).unwrap(), pending);
+    assert!(restart_log_over(&mut writer, "inputs", &path, bytes - 1, wait).unwrap());
     assert_eq!(fs::metadata(&log).unwrap().len(), 0);
     assert_eq!(read(&path).as_deref(), Some("committed"));
 

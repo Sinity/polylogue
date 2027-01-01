@@ -881,25 +881,40 @@ fn after_vacuum_the_known_inputs_and_the_import_members_read_the_same() {
     assert_eq!(before.1.len(), 1);
 }
 
-/// An archive writer with nothing to do truncates its write-ahead log once.
 #[test]
-fn an_idle_archive_writer_truncates_its_log() {
+fn idle_capture_and_authored_writers_keep_small_logs_across_reopen_and_later_writes() {
     let archive = crate::fixture::writer::WriterArchive::new();
-    archive
-        .writer
-        .archive()
-        .submit(setting("before-idle", "on"), None)
-        .unwrap();
-    let log = crate::index::file::with_suffix(&archive.archive.paths.authored_db(), "-wal");
-    assert!(std::fs::metadata(&log).unwrap().len() > 0);
-    let deadline =
-        std::time::Instant::now() + crate::archive::IDLE_AFTER + std::time::Duration::from_secs(10);
-    while std::fs::metadata(&log).unwrap().len() > 0 {
+    let write = |archive: &crate::fixture::writer::WriterArchive, id: &str| {
+        archive
+            .writer
+            .archive()
+            .submit(setting(id, "on"), None)
+            .unwrap();
+        capture(&archive.archive, &archive.writer, id, id.as_bytes())
+    };
+    let first = write(&archive, "before-idle");
+    let logs = [ArchiveSchema::Inputs, ArchiveSchema::Authored].map(|schema| {
+        crate::index::file::with_suffix(&schema.path(&archive.archive.paths), "-wal")
+    });
+    let frames = logs.each_ref().map(|log| std::fs::read(log).unwrap());
+    assert!(frames.iter().all(|bytes| !bytes.is_empty()));
+    std::thread::sleep(crate::archive::IDLE_AFTER + std::time::Duration::from_millis(500));
+    for (log, before) in logs.iter().zip(frames) {
+        assert!(std::fs::read(log).unwrap() == before);
+    }
+    let archive = archive.reopen_after(|_| {});
+    let second = write(&archive, "after-idle");
+    let archive = archive.reopen_after(|_| {});
+    for (entry, id) in [(first, "before-idle"), (second, "after-idle")] {
+        assert_eq!(stored(&archive.archive, &entry), id.as_bytes());
         assert!(
-            std::time::Instant::now() < deadline,
-            "the idle writer kept its log"
+            archive
+                .writer
+                .archive()
+                .committed_for(id)
+                .unwrap()
+                .is_some()
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
