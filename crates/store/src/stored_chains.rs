@@ -224,20 +224,35 @@ fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
     Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
 }
 
-/// Visit every imported input, possibly more than once. During a refill
-/// or a large backlog, visit none and let discovery use archive history.
-pub(crate) fn visit_imports(conn: &Connection, mut visit: impl FnMut(String)) -> Result<bool> {
+/// Visit imported inputs, possibly more than once. For a point lookup,
+/// restrict the chain scan to the path's inputs. The bounded tail can also
+/// name imports elsewhere. During a refill or a large backlog, visit none
+/// and let discovery use archive history.
+pub(crate) fn visit_imports(
+    conn: &Connection,
+    at: Option<(&str, &[u8])>,
+    mut visit: impl FnMut(String),
+) -> Result<bool> {
     let Some((after, last)) = unfollowed(conn)? else {
         return Ok(false);
     };
-    let mut statement = conn.prepare_cached(
-        "SELECT input FROM stored_chain WHERE finished
+    let filter = if at.is_some() {
+        "AND input IN (SELECT input FROM inputs.observation WHERE machine=?3 AND path_bytes=?4)"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT input FROM stored_chain WHERE finished {filter}
          UNION ALL
          SELECT input FROM inputs.revision
          WHERE commit_number > ?1 AND commit_number <= ?2 AND kind = 'imported'",
-    )?;
-    for input in statement.query_map([after, last], |row| row.get(0))? {
-        visit(input?);
+    ))?;
+    let mut rows = match at {
+        Some((machine, path)) => statement.query(rusqlite::params![after, last, machine, path])?,
+        None => statement.query([after, last])?,
+    };
+    while let Some(row) = rows.next()? {
+        visit(row.get(0)?);
     }
     Ok(true)
 }

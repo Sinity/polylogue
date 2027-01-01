@@ -276,6 +276,47 @@ fn startup_skips_past_appends_without_observations() {
 }
 
 #[test]
+fn active_path_lookup_skips_its_own_unobserved_appends() {
+    fn lookup(count: u64) -> (u64, u64) {
+        let fixture = WriterArchive::new();
+        let mut steps = vec![rollout(
+            "active",
+            Change::First,
+            observed("m", SESSION, 1, Some((1, 1, 1, 1, 1))),
+            b"r",
+            1,
+        )];
+        for from in 1..count {
+            steps.push(rollout(
+                "active",
+                Change::Appended { from },
+                None,
+                b"r",
+                from + 1,
+            ));
+        }
+        fixture.store_steps(steps);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader
+                .known_watched_input_at("m", SESSION.as_bytes())
+                .unwrap()
+                .unwrap()
+        });
+        let pages = reader.take_page_reads().unwrap();
+        assert_eq!(found.stored, count);
+        assert_eq!(reader.known_watched_inputs("m").unwrap(), [found]);
+        (steps, pages)
+    }
+    let small = lookup(32);
+    let large = lookup(8192);
+    eprintln!("active file at 32 and 8192 revisions (VM steps, pages): {small:?} and {large:?}");
+    assert!(large.0 <= small.0 + 100 && large.1 <= small.1 + 8);
+}
+
+#[test]
 fn known_point_lookup_only_visits_its_paths_revision_histories() {
     let small = lookup_work(64, true, 0);
     let large = lookup_work(256, true, 0);
