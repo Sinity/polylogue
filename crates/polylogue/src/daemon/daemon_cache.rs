@@ -158,23 +158,6 @@ impl DaemonCache {
         }
     }
 
-    /// The loaded vectors of the space `similar:` ranks by, and the last
-    /// row of the reader's snapshot, which limits what it reads of them.
-    /// `None`: no vectors for this provider.
-    pub fn vectors(
-        &self,
-        reader: &Reader<'_>,
-        provider: &Provider,
-    ) -> Result<Option<(Arc<LoadedVectors>, i64)>, String> {
-        let space = reader
-            .vectors()
-            .and_then(|store| provider.space(&store))
-            .map_err(|e| e.to_string())?;
-        space
-            .map(|space| self.vectors_of(reader, &space))
-            .transpose()
-    }
-
     /// The held set when it answers the reader's snapshot. Otherwise a newer
     /// snapshot brings the set, or the search file, to its own revision, and
     /// an older one reads the older snapshots' set.
@@ -271,17 +254,28 @@ impl DaemonCache {
         text: &str,
     ) -> polylogue_store::Result<Arc<Similarity>> {
         use polylogue_model::Reason;
-        let loaded = self.vectors(reader, provider);
         reader.check()?;
-        let loaded = loaded.map_err(|problem| Reason::EmbeddingStore { problem })?;
-        let Some((loaded, through)) = loaded else {
+        let Some(space) = reader
+            .vectors()
+            .and_then(|store| provider.space(&store))
+            .map_err(|e| Reason::EmbeddingStore {
+                problem: e.to_string(),
+            })?
+        else {
             return Err(Reason::NoVectors {
                 model: provider.model.clone(),
             }
             .into());
         };
+        let load = || {
+            self.vectors_of(reader, &space)
+                .map_err(|problem| Reason::EmbeddingStore { problem })
+        };
         if let Some(seed) = polylogue_query::selection::stored_seed(text) {
-            return loaded.similar_to_item(reader, &seed, through).map(Arc::new);
+            let through = reader.vectors()?.last_row()?;
+            let query = space.stored_seed(reader, &seed, through)?;
+            let (loaded, _) = load()?;
+            return query.rank(&loaded).map(Arc::new);
         }
         let query = self.query_vector(provider, text);
         reader.check()?;
@@ -296,6 +290,7 @@ impl DaemonCache {
                 Reason::EmbeddingProvider { problem }
             }
         })?;
+        let (loaded, through) = load()?;
         loaded.similarity_through(&query, through).map(Arc::new)
     }
 

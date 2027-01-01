@@ -343,7 +343,12 @@ impl Similarity {
         // A later fill can add chunks to the seed itself. Pin both sides
         // of the dot product before comparing against the cursor's score.
         if let Some(seed) = &self.seed {
-            return self.loaded.similar_to_item(reader, seed, through).map(Some);
+            return self
+                .loaded
+                .space
+                .stored_seed(reader, seed, through)?
+                .rank(&self.loaded)
+                .map(Some);
         }
         self.loaded
             .similarity_through(&self.query, through)
@@ -678,32 +683,56 @@ impl Reader<'_> {
     }
 }
 
-impl LoadedVectors {
-    /// Seed with the normalized sum of the item's distinct stored text chunks.
-    /// Read exact components from this reader's snapshot, never the bounds.
-    pub fn similar_to_item(
-        self: &Arc<Self>,
+/// A stored seed resolved before a request needs the search file.
+pub struct StoredSeed<'a> {
+    space: &'a Space,
+    item: &'a polylogue_model::Reference,
+    through: i64,
+    query: Vec<f32>,
+}
+
+impl StoredSeed<'_> {
+    pub fn rank(self, loaded: &Arc<LoadedVectors>) -> Result<Similarity> {
+        if &loaded.space != self.space {
+            return Err(StoreError::internal(
+                "the seed and candidates use different spaces",
+            ));
+        }
+        let mut ranking = loaded.similarity_through(&self.query, self.through)?;
+        ranking.seed = Some(self.item.clone());
+        Ok(ranking)
+    }
+}
+
+impl Space {
+    /// Normalize the sum of distinct text chunks in the same order as the
+    /// search file (hash ascending, newest chunk first). An unavailable
+    /// seed must not require loading unrelated vectors.
+    pub fn stored_seed<'a>(
+        &'a self,
         reader: &Reader<'_>,
-        seed: &polylogue_model::Reference,
+        seed: &'a polylogue_model::Reference,
         through: i64,
-    ) -> Result<Similarity> {
+    ) -> Result<StoredSeed<'a>> {
         use polylogue_model::Reference;
         let conn = reader.conn()?;
         let vectors = reader.vectors()?;
-        let mut sum = vec![0.0f64; self.dims];
-        let mut components = vectors
-            .conn
-            .prepare_cached("SELECT vector FROM vectors.vector WHERE id=?1 AND text_hash=?2")?;
+        let mut sum = Vec::<f64>::new();
+        let keys = self.keys_json()?;
+        let mut components = vectors.conn.prepare_cached(
+            "SELECT vector FROM vectors.vector WHERE text_hash=?1
+             AND embedding_key IN (SELECT value FROM json_each(?2))
+             AND id<=?3 ORDER BY id DESC",
+        )?;
         let mut include = |hash: &[u8]| -> Result<()> {
-            for at in self.records_of(hash) {
-                let id = self.id(at);
-                if id > through {
-                    continue;
+            reader.check()?;
+            let mut chunks = components.query(rusqlite::params![hash, keys, through])?;
+            while let Some(row) = chunks.next()? {
+                let bytes: Vec<u8> = row.get(0)?;
+                if sum.is_empty() {
+                    sum.resize(bytes.len() / 4, 0.0);
                 }
-                reader.check()?;
-                let bytes: Vec<u8> =
-                    components.query_row(rusqlite::params![id, hash], |row| row.get(0))?;
-                if bytes.len() != self.dims * 4 {
+                if bytes.is_empty() || bytes.len() != sum.len() * 4 {
                     return Err(StoreError::stored_data(
                         "stored vector has the wrong length",
                     ));
@@ -759,8 +788,11 @@ impl LoadedVectors {
             .into_iter()
             .map(|v| (v / norm) as f32)
             .collect::<Vec<_>>();
-        let mut ranking = self.similarity_through(&query, through)?;
-        ranking.seed = Some(seed.clone());
-        Ok(ranking)
+        Ok(StoredSeed {
+            space: self,
+            item: seed,
+            through,
+            query,
+        })
     }
 }

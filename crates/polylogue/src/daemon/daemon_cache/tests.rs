@@ -923,3 +923,25 @@ fn stored_vectors_are_read_once_when_first_asked_for() {
         .unwrap();
     assert!(Arc::ptr_eq(&loaded, &repeated));
 }
+
+#[test]
+fn unavailable_seeds_leave_the_search_file_cold() {
+    let daemon = crate::test_daemon::start("parser text");
+    drop(daemon.embedding_endpoint());
+    daemon.set("embed.calls", "off");
+    let d = &daemon.daemon;
+    let reader = d.reads.reader().unwrap();
+    let settings = reader.settings_snapshot(&daemon.config.machine).unwrap();
+    let provider =
+        crate::embeddings::Provider::from_settings(&settings, &d.config.embedding_credentials)
+            .unwrap()
+            .unwrap();
+    for seed in ["session:claude-code:absent", "uncached text"] {
+        assert!(d.warm.similarity(&reader, &provider, seed).is_err());
+        assert_eq!(d.warm.summary().vector_loads, 0);
+    }
+    d.warm
+        .similarity(&reader, &provider, "session:claude-code:s1")
+        .unwrap();
+    assert_eq!(d.warm.summary().vector_loads, 1);
+}

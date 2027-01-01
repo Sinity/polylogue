@@ -2020,7 +2020,9 @@ fn stored_seeds_rank_each_grain_without_a_provider() {
         let near = |text: &str| {
             let item = polylogue_query::selection::stored_seed(text).unwrap();
             loaded
-                .similar_to_item(&reader, &item, loaded.through())
+                .space
+                .stored_seed(&reader, &item, loaded.through())?
+                .rank(&loaded)
                 .map(Arc::new)
         };
         program.ranking(&reader, Some(&near)).unwrap();
@@ -2096,7 +2098,10 @@ fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
     let seed = Reference::Session(sid("root"));
     let (near, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
         loaded
-            .similar_to_item(&reader, &seed, loaded.through())
+            .space
+            .stored_seed(&reader, &seed, loaded.through())
+            .unwrap()
+            .rank(&loaded)
             .unwrap()
     });
     let store = reader.vectors().unwrap();
@@ -2123,7 +2128,10 @@ fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
     let reader = pool.reader().unwrap();
     let newer = Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let changed = newer
-        .similar_to_item(&reader, &seed, newer.through())
+        .space
+        .stored_seed(&reader, &seed, newer.through())
+        .unwrap()
+        .rank(&newer)
         .unwrap();
     let continued = changed.pinned(&reader, &pin).unwrap().unwrap();
     let store = reader.vectors().unwrap();
