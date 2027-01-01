@@ -5,6 +5,8 @@
 //! when it refuses a turn); a window nothing reported is inferred and
 //! labelled so. A figure no source gives is `None`.
 
+pub(crate) mod resume;
+
 use super::{Selection, UsageMeasure, usage};
 use crate::{Reader, Result};
 use polylogue_model::{QuotaLimit, QuotaSample, Timestamp};
@@ -598,6 +600,7 @@ pub struct CurrentQuotaSamples {
     index: String,
     sessions: HashMap<i64, SessionQuotaSamples>,
     reports: Option<NewestReports>,
+    offered: Option<std::time::Instant>,
 }
 
 struct SessionQuotaSamples {
@@ -660,6 +663,7 @@ struct NewestReports {
 /// it does not depend on the order they were read in.
 #[derive(Clone)]
 struct Report {
+    event: i64,
     place: (i64, i64, String),
     sample: Observation,
 }
@@ -680,6 +684,7 @@ impl NewestReports {
         position: i64,
         since: i64,
         held: Option<&Self>,
+        rows: Option<&resume::Rows>,
     ) -> crate::Result<Self> {
         let conn = reader.conn()?;
         let (revision, last): (i64, i64) = conn
@@ -689,13 +694,19 @@ impl NewestReports {
             )?
             .query_row([REPORTS_REVISION], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let held = held.filter(|held| held.continues(position, revision, since));
-        let through = held.map_or(0, |held| held.through);
+        let rows = rows.filter(|rows| rows.covers(revision, since));
+        let through = held.map_or_else(|| rows.map_or(0, |rows| rows.through), |held| held.through);
         let mut newest = held.map_or_else(BTreeMap::new, |held| held.newest.clone());
         if held.is_none() || last > through {
             // The time index also supplies the ID tie-break, but walks every
             // recent event to find the quota reports.
             let (events, after) = if held.is_some() {
                 ("event m NOT INDEXED", "m.pk > ?3")
+            } else if rows.is_some() {
+                (
+                    "event m NOT INDEXED",
+                    "(m.pk > ?3 OR m.pk IN (SELECT value FROM json_each(?4)))",
+                )
             } else {
                 ("event m INDEXED BY event_kind", "?3 = 0")
             };
@@ -705,18 +716,23 @@ impl NewestReports {
             let mut content = crate::content::Reader::default();
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT s.origin, m.at, m.id, p.content_group,
-                        p.content_start + p.content_length, p.data_length
+                        p.content_start + p.content_length, p.data_length, m.pk
                  FROM {events}
                  CROSS JOIN event_parse p ON p.pk=m.statement_pk
                  CROSS JOIN session s ON s.pk=m.session_pk
                  WHERE m.kind=?1 AND m.at>=?2 AND {after}
                  ORDER BY p.content_group",
             ))?;
-            let mut rows = stmt.query(rusqlite::params![
-                polylogue_model::reports::QUOTA_REPORT,
-                since,
-                through
-            ])?;
+            let kind = polylogue_model::reports::QUOTA_REPORT;
+            let mut rows = match rows {
+                Some(rows) => stmt.query(rusqlite::params![
+                    kind,
+                    since,
+                    through,
+                    serde_json::to_string(&rows.events)?
+                ])?,
+                None => stmt.query(rusqlite::params![kind, since, through])?,
+            };
             while let Some(row) = rows.next()? {
                 let tool: String = row.get(0)?;
                 let at: i64 = row.get(1)?;
@@ -737,7 +753,14 @@ impl NewestReports {
                     let place = (measured, at, id.clone());
                     let key = key(&sample);
                     if newest.get(&key).is_none_or(|held| held.place < place) {
-                        newest.insert(key, Report { place, sample });
+                        newest.insert(
+                            key,
+                            Report {
+                                event: row.get(6)?,
+                                place,
+                                sample,
+                            },
+                        );
                     }
                 }
             }
@@ -779,7 +802,12 @@ pub fn current_cached(
     let since = now.saturating_sub(longest.saturating_mul(MINUTE));
     let conn = reader.conn()?;
     let held = cache.reports.as_ref().filter(|_| cache.index == index);
-    let reports = NewestReports::read(reader, position.index, since, held)?;
+    let restart = if held.is_none() {
+        resume::Rows::load(reader, &index, position.index, since)?
+    } else {
+        None
+    };
+    let reports = NewestReports::read(reader, position.index, since, held, restart.as_ref())?;
     let mut newest: BTreeMap<Key, Observation> = reports
         .newest
         .iter()
@@ -834,6 +862,11 @@ pub fn current_cached(
             });
             let (latest, read_since) = if let Some(held) = held {
                 (Arc::clone(&held.latest), held.since)
+            } else if restart
+                .as_ref()
+                .is_some_and(|rows| rows.empty.get(&session) == Some(&changed))
+            {
+                (Arc::from([]), since)
             } else {
                 let mut latest = BTreeMap::new();
                 let rows = samples.query_map(rusqlite::params![session, since], |row| {
@@ -864,6 +897,13 @@ pub fn current_cached(
     reader.check()?;
     cache.index = index;
     cache.sessions = sessions_seen;
+    if cache
+        .offered
+        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
+    {
+        resume::Rows::offer(reader, cache, &reports)?;
+        cache.offered = Some(std::time::Instant::now());
+    }
     cache.reports = Some(reports);
     let mut windows: Vec<CurrentWindow> = Vec::new();
     for (tool, limits) in known {
