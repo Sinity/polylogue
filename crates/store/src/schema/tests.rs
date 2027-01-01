@@ -158,6 +158,42 @@ const TWO: ArchiveFile = ArchiveFile {
 };
 
 #[test]
+fn the_sparse_extent_index_can_come_and_go_without_changing_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inputs.db");
+    let conn = open(&path, &INPUTS, false).unwrap();
+    let before = schema_rows(&conn, "main").unwrap();
+    let reader = Connection::open_in_memory().unwrap();
+    reader
+        .execute("ATTACH ?1 AS inputs", [path.to_str().unwrap()])
+        .unwrap();
+    let accepts = || {
+        assert!(!inspect(&path, &INPUTS, true, &id()).unwrap().is_older());
+        assert_eq!(archive_file::check(&reader, &INPUTS).unwrap(), None);
+        assert_eq!(user_version(&conn, "main").unwrap(), INPUTS.version());
+    };
+    accepts();
+    conn.execute_batch(include_str!("long_extent.sql")).unwrap();
+    accepts();
+    conn.execute_batch("DROP INDEX extent_long_end").unwrap();
+    accepts();
+    assert_eq!(schema_rows(&conn, "main").unwrap(), before);
+    for other in [
+        "CREATE INDEX extent_long_end ON extent(input, chain, chain_offset + length) WHERE length > 262145",
+        "CREATE UNIQUE INDEX extent_long_end ON extent(input, chain, chain_offset + length) WHERE length > 262144",
+        "CREATE INDEX extent_long_end ON extent(blob)",
+    ] {
+        conn.execute_batch(other).unwrap();
+        assert!(matches!(
+            inspect(&path, &INPUTS, true, &id()),
+            Err(StoreError::SchemaDiffers { .. })
+        ));
+        assert!(archive_file::check(&reader, &INPUTS).unwrap().is_some());
+        conn.execute_batch("DROP INDEX extent_long_end").unwrap();
+    }
+}
+
+#[test]
 fn a_quoted_column_cannot_stand_in_for_two_declared_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queries.db");

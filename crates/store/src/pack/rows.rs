@@ -42,9 +42,10 @@ row! {
         blob_offset: i64,
     }
     statements {
-        const OVER_RANGE = "SELECT chain_offset, length, blob, blob_offset FROM inputs.extent
-            WHERE input = ?1 AND chain = ?2 AND chain_offset < ?4 AND chain_offset + length > ?3
-            ORDER BY chain_offset";
+        const OVER_RANGE = concat!(
+            "SELECT chain_offset, length, blob, blob_offset FROM inputs.extent e ",
+            include_str!("../blobs/chain/overlap.sql")
+        );
     }
 }
 
@@ -101,7 +102,7 @@ fn extents(
     }
     let rows = conn.all(
         &ExtentRow::OVER_RANGE,
-        params![input, chain, number_in_range(start)?, number_in_range(end)?],
+        params![input, chain, number_in_range(end)?, number_in_range(start)?],
     )?;
     let mut at = start;
     let mut found = Vec::with_capacity(rows.len());

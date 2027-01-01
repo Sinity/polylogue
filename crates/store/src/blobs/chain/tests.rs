@@ -580,6 +580,48 @@ fn reverse_windows_share_a_snapshot_only_until_the_scan_ends() {
 }
 
 #[test]
+fn a_sparse_seek_keeps_long_extents_exact_boundaries_and_distant_overlaps() {
+    const K: u64 = 262_144;
+    let w = Fixture::new(2 * K + 5);
+    let bytes = vec![b'x'; K as usize + 2];
+    let load = |start, end| StoredChain::load_on(&w.conn, &w.catalog(), "input", 1, start..end);
+    w.add(0, K + 2, 0, &bytes);
+    w.add(K + 2, K, 0, &bytes);
+    w.add(2 * K + 2, 3, 0, b"end");
+    let verify = || {
+        for start in [0, K, K + 1, K + 2, 2 * K + 1, 2 * K + 2] {
+            let chain = load(start, start + 1).unwrap();
+            let expected = if start == 2 * K + 2 { b'e' } else { b'x' };
+            assert_eq!(
+                chain.read_range(&w.store, start, start + 1).unwrap(),
+                [expected]
+            );
+        }
+    };
+    verify();
+    w.conn
+        .execute_batch(
+            &include_str!("../../schema/long_extent.sql")
+                .replace("INDEX extent_long_end", "INDEX inputs.extent_long_end"),
+        )
+        .unwrap();
+    verify();
+    // The distant first extent now covers the tail. Looking at just
+    // the predecessor or trusting an observed maximum would miss it.
+    w.conn
+        .execute(
+            "UPDATE inputs.extent SET length=?1 WHERE chain_offset=0",
+            [2 * K + 5],
+        )
+        .unwrap();
+    assert!(load(2 * K + 3, 2 * K + 5).is_err());
+    w.conn
+        .execute_batch("DROP INDEX inputs.extent_long_end")
+        .unwrap();
+    assert!(load(2 * K + 3, 2 * K + 5).is_err());
+}
+
+#[test]
 fn a_suffix_cannot_hide_an_overlap_behind_its_predecessor() {
     let w = Fixture::new(9);
     w.add(0, 8, 0, b"abcdefgh");
