@@ -205,3 +205,41 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn an_output_prefix_can_skip_lengths_only_after_stronger_hits_fill_it() {
+    let texts = (0..4096)
+        .map(|i| match i {
+            40..=149 => "amber amber amber".to_owned(),
+            4080.. => "amber amber amber amber".to_owned(),
+            _ => format!("amber {}", "birch ".repeat(i % 36)),
+        })
+        .collect::<Vec<_>>();
+    let conn = index(&texts, &["amber amber".into()]);
+    let all = ranked(&conn, "amber", None);
+    for n in [1, 101, 102, 126, 127, 4096] {
+        assert_eq!(ranked(&conn, "amber", Some(n)), &all[..n as usize]);
+    }
+    let costs = |sql: String| {
+        let start = std::time::Instant::now();
+        let (found, steps) = crate::fixture::steps(&conn, |_| {
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map(["amber"], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        });
+        assert_eq!(found, &all[..102]);
+        eprintln!("Output prefix {steps} steps {:?}", start.elapsed());
+        steps
+    };
+    let direct = costs(format!(
+        "{} ORDER BY rank,text_id LIMIT 102",
+        ranked_texts("?1", "amber", None, None)
+    ));
+    let bounded = costs(ranked_texts("?1", "amber", None, Some("102")));
+    assert!(bounded < direct, "{bounded} vs {direct}");
+}
