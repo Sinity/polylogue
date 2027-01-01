@@ -910,34 +910,25 @@ fn a_routine_checkpoint_does_not_stop_catch_up() {
     assert_eq!(visible, 2, "catch-up stalled behind the passive checkpoint");
 }
 
-/// Stops the log's copy before it begins and writes until the log is past
-/// `LIMIT`; how many inputs that took.
-fn grow_past_the_limit(w: &TestArchive) -> usize {
-    fault::arm("index.log_copy", "", Action::Hold, 0, 1);
-    let mut stored = 0;
-    while log_size(w) <= LIMIT {
-        store_waited(w, &format!("small{stored}"))
-            .recv_timeout(Duration::from_secs(60))
+/// Delay a real checkpoint result until later commits have overtaken
+/// its frame count and crossed the pressure threshold.
+fn overtake_copy(w: &TestArchive, limit: u64, stored: &mut usize) -> fault::Pause {
+    let copied = fault::pause("index.log_copy", "synced");
+    let mut commit = || {
+        store_waited(w, &format!("arrival{stored}"))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        stored += 1;
-        assert!(stored < 1_000, "the log grows while its copy is held");
+        *stored += 1;
+        assert!(*stored < 1_000, "the log grows while its copy is held");
+    };
+    commit();
+    copied.wait().unwrap();
+    // At least one later commit, even if the first already crossed the limit.
+    commit();
+    while log_size(w) <= limit {
+        commit();
     }
-    fault::wait_held();
-    stored
-}
-
-/// Tells the writer that a copy ended which a commit had overtaken.
-fn report_overtaken_copy(w: &TestArchive) {
-    w.writer
-        .index
-        .queue
-        .send(IndexWriterMessage::LogCopied(log_copy::Copied {
-            busy: false,
-            waited_for_progress: false,
-            log: 1,
-            frames: 1,
-        }))
-        .unwrap();
+    copied
 }
 
 /// Small files captured one after another are each waited for, so their
@@ -960,19 +951,20 @@ fn a_copy_overtaken_after_the_background_hold_still_gets_one_retry() {
 
 fn waited_write_during_retry(hold: Duration) {
     let w = archive_with_log_limit(LIMIT, hold);
-    let _release = fault::ReleaseOnDrop;
-    let stored = grow_past_the_limit(&w);
+    let mut stored = 0;
+    let copied = overtake_copy(&w, LIMIT, &mut stored);
+    let retry = fault::pause("index.log_copy", "");
     let overtaken = std::time::Instant::now();
-    report_overtaken_copy(&w);
+    copied.release();
+    retry.wait().unwrap();
     store_waited(&w, "waited")
         .recv_timeout(Duration::from_secs(60))
         .unwrap();
     let waited = overtaken.elapsed();
-    assert!(fault::held(), "the copy is still running");
     assert!(waited >= log_copy::ALL_HELD, "held only {waited:?}");
     assert_eq!(messages_seen(&w), stored + 1);
 
-    fault::release();
+    retry.release();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while log_size(&w) > LIMIT {
         assert!(
@@ -983,13 +975,58 @@ fn waited_write_during_retry(hold: Duration) {
     }
 }
 
+/// Keep committing through a real checkpoint, after the background hold
+/// has expired. On each crossing the protected retry has to make room
+/// before the next waiting capture, even if the earlier copy lost the race.
+#[test]
+fn continuous_waited_captures_restart_the_log_more_than_once() {
+    const PRESSURE: u64 = 2 << 20;
+    let w = archive_with_log_limit(PRESSURE, Duration::ZERO);
+    let mut stored = 0;
+    for _ in 0..3 {
+        let copied = overtake_copy(&w, PRESSURE, &mut stored);
+        // Keep the first copy outstanding for longer than ALL_HELD.
+        // Writes during it belong to the much smaller follow-up copy.
+        let mut peak = log_size(&w);
+        for _ in 0..6 {
+            std::thread::sleep(log_copy::ALL_HELD / 5);
+            store_waited(&w, &format!("arrival{stored}"))
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            stored += 1;
+            peak = peak.max(log_size(&w));
+        }
+        assert!(peak < 2 * PRESSURE, "log grew to {peak}");
+        let retry = fault::pause("index.log_copy", "");
+        copied.release();
+        retry.wait().unwrap();
+        let start = std::time::Instant::now();
+        let pending = store_waited(&w, &format!("arrival{stored}"));
+        assert!(matches!(
+            pending.recv_timeout(Duration::from_millis(75)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        retry.release();
+        pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        stored += 1;
+        let elapsed = start.elapsed();
+        let bytes = log_size(&w);
+        assert!(
+            bytes < PRESSURE,
+            "log still at {bytes} after {stored} captures"
+        );
+        assert_eq!(messages_seen(&w), stored);
+        eprintln!("after {stored} captures, log {peak} -> {bytes} bytes, last capture {elapsed:?}");
+    }
+}
+
 /// Rows held for the log go on after their moment also when copies end and
 /// begin meanwhile, here because a reader keeps each of them short.
 #[test]
 fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
     let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
-    let _release = fault::ReleaseOnDrop;
-    let stored = grow_past_the_limit(&w);
+    let mut stored = 0;
+    let copied = overtake_copy(&w, LIMIT, &mut stored);
     let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM message;")
@@ -997,9 +1034,8 @@ fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
     store_waited(&w, "after the reader")
         .recv_timeout(Duration::from_secs(60))
         .unwrap();
-    report_overtaken_copy(&w);
+    copied.release();
     let waited = store_waited(&w, "waited");
-    fault::release();
     waited
         .recv_timeout(Duration::from_secs(20))
         .expect("the rows were written while the reader stayed");
