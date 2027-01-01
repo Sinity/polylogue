@@ -217,3 +217,63 @@ fn complete_lists_keep_the_direct_order_and_spend_less_work() {
         assert_eq!(ranked(&brief, prefix), fused(&brief, prefix), "{end} lists");
     }
 }
+
+#[test]
+fn output_passages_reuse_the_ranked_block_after_fusion() {
+    use polylogue_store::read::limit::ReadLimit;
+    let mut archive = WriterArchive::new();
+    archive.write_session(
+        session_of("test:away", None, Some("/work/sunset"), Some(T0)),
+        (0..48)
+            .map(|i| {
+                let id = format!("test:item-{i}");
+                let other = format!("test:other-{i}");
+                let blocks = vec![
+                    text("needle thread"),
+                    shell_block(&id, "true"),
+                    result_block(
+                        &id,
+                        ToolOutcome::Ok,
+                        &format!("needle thread id{i} {}", "more ".repeat(60)),
+                    ),
+                    shell_block(&other, "true"),
+                    result_block(
+                        &other,
+                        ToolOutcome::Ok,
+                        &format!("needle thread short id{i}"),
+                    ),
+                ];
+                said("test:away", &id, Role::Assistant, Some(T0 + i), blocks)
+            })
+            .collect(),
+    );
+    let pool = archive.reads().unwrap();
+    let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
+    let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
+    limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let brief = context_of(&reader, &context);
+        let mut ranking = Ranking::default();
+        let lists = lists_of("needle thread", Some("/work/sunset"));
+        assert!(ranking.read(&brief, &lists, None).unwrap().is_empty());
+        let hits = ranking.ranked();
+        assert_eq!(hits.len(), 48);
+        let words = ["needle".into(), "thread".into()];
+        let read = |reuse: bool| {
+            let messages: Vec<_> = hits
+                .iter()
+                .take(20)
+                .map(|h| (h.message.as_str(), reuse.then(|| h.output_block.unwrap())))
+                .collect();
+            let before = limit.statement_steps();
+            let cut = reader.output_snippets(&words, &messages).unwrap();
+            (cut, limit.statement_steps() - before)
+        };
+        let (expected, old) = read(false);
+        let (actual, new) = read(true);
+        assert_eq!(actual.len(), 20);
+        assert_eq!(actual, expected);
+        eprintln!("Output excerpt steps {old} -> {new}");
+        assert!(new < old);
+    });
+}

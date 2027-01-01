@@ -12,6 +12,31 @@ pub struct QueryPage {
     pub rows: Vec<Value>,
     pub more: bool,
 }
+
+/// A chosen output block, valid only within the reader's snapshot.
+#[derive(Clone, Copy)]
+pub struct OutputBlock(pub(crate) i64);
+
+impl QueryPage {
+    /// Keep the source for each row so a fused list can defer cutting
+    /// excerpts. Only a ranking of the identical expression is evidence.
+    pub fn output_blocks(&self, program: &Program) -> Vec<Option<OutputBlock>> {
+        let reuse = program.ranks_for(&SnippetQuery {
+            index: SnippetIndex::Output,
+            terms: &program.snippet_terms,
+        });
+        self.rows
+            .iter()
+            .map(|row| {
+                row["_hit_block"]
+                    .as_i64()
+                    .filter(|_| reuse)
+                    .map(OutputBlock)
+            })
+            .collect()
+    }
+}
+
 /// Exact counts keyed by the compiled query and the revisions it reads.
 #[derive(Default)]
 pub(crate) struct CountCache {
@@ -19,6 +44,14 @@ pub(crate) struct CountCache {
 }
 
 impl Program {
+    /// Whether a row's chosen block can supply a snippet without a second ranking.
+    fn ranks_for(&self, query: &SnippetQuery<'_>) -> bool {
+        self.statements.search.as_ref().is_some_and(|search| {
+            query.index == search.index
+                && query.fts().as_deref() == Some(search.expression.as_str())
+        })
+    }
+
     /// A composable membership subquery. Bind this program's parameters and
     /// execute in its selection context. A ranked window keeps the ranking
     /// that chose its members even if the consumer does not need their order.
@@ -1229,10 +1262,7 @@ pub fn snippets(
     if queries.is_empty() {
         return Ok(hits);
     }
-    let reuse = program.statements.search.as_ref().is_some_and(|search| {
-        queries[0].index == search.index
-            && queries[0].fts().as_deref() == Some(search.expression.as_str())
-    });
+    let reuse = program.ranks_for(&queries[0]);
     let mut supply = |row: &mut Value, index: usize, snippet: crate::search::Snippet| {
         if let Ok(message) = polylogue_model::MessageId::parse(&snippet.message) {
             let n = snippet.block;

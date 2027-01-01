@@ -23,6 +23,7 @@ use std::time::Instant;
 pub(in crate::brief) struct Hit {
     session: String,
     pub message: String,
+    pub(in crate::brief) output_block: Option<polylogue_store::query::execute::OutputBlock>,
     /// The lists that rank it, by name.
     found_in: Vec<&'static str>,
 }
@@ -282,6 +283,7 @@ fn collect(
                 page.push(Hit {
                     session,
                     message,
+                    output_block: None,
                     found_in: vec![source],
                 });
             }
@@ -430,6 +432,7 @@ fn similar(
             hits.push(Hit {
                 session: session.to_owned(),
                 message: message.to_owned(),
+                output_block: None,
                 found_in: vec![SEMANTIC],
             });
         }
@@ -582,8 +585,8 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
     let mut known: HashSet<_> = page.iter().map(|h| h.message.clone()).collect();
     let output: Vec<_> = page
         .iter()
-        .filter(|h| h.found_in.contains(&"output"))
-        .map(|h| h.message.as_str())
+        .filter(|h| h.found_in.contains(&OUTPUT))
+        .map(|h| (h.message.as_str(), h.output_block))
         .collect();
     let mut snippets = reader.output_snippets(words, &output)?;
     for h in page {
