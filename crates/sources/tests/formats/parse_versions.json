@@ -60,8 +60,8 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "cloud-session": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-session=1",
-    "b8c53374c679c33fc17e54a30624bfc7d449bbbd140d36a574a4960aa8e9a82e"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-session=2",
+    "6f7b6076f7c64c2e3728e017d2b6adea4d97e7e1ffba47be16d7f2a39ae74706"
   ],
   "cloud-snapshot": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-snapshot=1",

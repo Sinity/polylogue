@@ -313,6 +313,90 @@ pub enum Counted {
     Conflicting { conflicts: Vec<Conflict> },
 }
 
+/// A session header's separate view of provider receipts. A transcript
+/// can describe the same work, so these numbers never enter its totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedUsage {
+    pub stores: usize,
+    pub turns: usize,
+    pub counted_receipts: usize,
+    pub session_total: bool,
+    pub uncovered_turns: usize,
+    pub conflicts: usize,
+    pub input_including_cache: Option<u64>,
+    pub output_including_reasoning: Option<u64>,
+    pub priced_turns: usize,
+    /// Just the priced turns. No total or unpriced receipt contributes.
+    pub api_equivalent_nusd: Option<i64>,
+    pub unpriced: BTreeSet<Unpriceable>,
+}
+
+impl CloudSession {
+    pub fn hosted_usage(&self, catalog: &Catalog) -> HostedUsage {
+        let mut counted_receipts = 0;
+        let mut priced_turns = 0;
+        let mut unpriced = BTreeSet::new();
+        let mut input = Some(0u64);
+        let mut output = Some(0u64);
+        let mut price = Some(0i64);
+        for (turn, receipt) in self.counted_receipts() {
+            counted_receipts += 1;
+            let measured = receipt.measured();
+            // The provider's named counter survives in Measured even if
+            // another counter may overlap it. Don't call it an inclusive sum.
+            let unsplit = |name: &str, total: &str| {
+                receipt.counters.get(name).is_some_and(|count| *count > 0)
+                    && receipt.relation(name, total) == Relation::Unknown
+            };
+            input = input
+                .filter(|_| {
+                    !CACHE_READ
+                        .iter()
+                        .chain(&CACHE_WRITE)
+                        .any(|&name| unsplit(name, INPUT))
+                })
+                .and_then(|total| total.checked_add(measured.usage.input_including_cache?));
+            output = output
+                .filter(|_| !unsplit(REASONING, OUTPUT))
+                .and_then(|total| total.checked_add(measured.output_including_reasoning?));
+            match turn.api_equivalent(receipt, catalog) {
+                Ok(amount) => {
+                    priced_turns += 1;
+                    price = price.and_then(|total| total.checked_add(amount));
+                }
+                Err(reason) => {
+                    unpriced.insert(reason);
+                }
+            }
+        }
+        let conflicts = match &self.counted {
+            Counted::Conflicting { conflicts } => conflicts.len(),
+            _ => 0,
+        };
+        let covered = match &self.counted {
+            Counted::SessionTotal { turn } => self
+                .turns
+                .iter()
+                .position(|t| t.id == *turn)
+                .map_or(0, |i| i + 1),
+            _ => counted_receipts,
+        };
+        HostedUsage {
+            stores: self.stores.len(),
+            turns: self.turns.len(),
+            counted_receipts,
+            session_total: matches!(self.counted, Counted::SessionTotal { .. }),
+            uncovered_turns: self.turns.len() - covered,
+            conflicts: conflicts + self.conflicts.len(),
+            input_including_cache: input.filter(|_| counted_receipts > 0),
+            output_including_reasoning: output.filter(|_| counted_receipts > 0),
+            priced_turns,
+            api_equivalent_nusd: price.filter(|_| priced_turns > 0),
+            unpriced,
+        }
+    }
+}
+
 /// Why a turn's use is in nothing counted, where its line gives no reason.
 mod uncounted {
     pub const CONFLICT: &str = "conflict";
@@ -328,11 +412,13 @@ impl CloudSession {
 
     /// The receipts that count.
     pub fn counted_receipts(&self) -> impl Iterator<Item = (&Turn, &Receipt)> {
-        self.receipts().filter(|(turn, _)| match &self.counted {
-            Counted::SessionTotal { turn: id } => turn.id == *id,
-            Counted::Turns { turns } => turns.contains(&turn.id),
-            Counted::Nothing | Counted::Conflicting { .. } => false,
-        })
+        self.receipts()
+            .filter(|(turn, receipt)| match &self.counted {
+                Counted::SessionTotal { turn: id } => turn.id == *id,
+                // In this case every single-turn receipt counts (see counted).
+                Counted::Turns { .. } => receipt.scope == Scope::Turn,
+                Counted::Nothing | Counted::Conflicting { .. } => false,
+            })
     }
 
     /// Why what the turn used is in no receipt that counts, or `None` when

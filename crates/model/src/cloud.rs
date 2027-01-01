@@ -28,7 +28,7 @@ pub use line::{
     Activity, Base, Change, Checks, CloudTime, Delivery, Gaps, LaunchedBy, Line, ProviderRef,
     PullRequest, Turn,
 };
-pub use receipt::{Counted, Measured, Receipt, ReportedAmount, Scope, Unpriceable};
+pub use receipt::{Counted, HostedUsage, Measured, Receipt, ReportedAmount, Scope, Unpriceable};
 pub use snapshot::{
     CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, Completeness, Extent, IN_PROGRESS, OpenTurn,
     RecordFile, Retrieval, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,

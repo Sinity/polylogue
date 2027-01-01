@@ -1730,6 +1730,45 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             .and_then(|value| Retrieval::deserialize(value).ok())
             .map(|retrieval| retrieval_line(&retrieval, &zone)),
     );
+    if let Some(usage) = known("hosted_usage")
+        .and_then(|value| polylogue_model::cloud::HostedUsage::deserialize(value).ok())
+    {
+        let mut parts = vec!["Hosted receipts (may overlap transcript)".to_owned()];
+        if usage.session_total {
+            parts.push("session total".into());
+        } else {
+            parts.push(format!(
+                "{} of {} submitted turns",
+                usage.counted_receipts, usage.turns
+            ));
+        }
+        if let Some(input) = usage.input_including_cache {
+            parts.push(format!("{input} input tokens including cache"));
+        }
+        if let Some(output) = usage.output_including_reasoning {
+            parts.push(format!("{output} output tokens including reasoning"));
+        }
+        if usage.uncovered_turns > 0 {
+            parts.push(format!(
+                "turns without known usage {}",
+                usage.uncovered_turns
+            ));
+        }
+        if usage.conflicts > 0 {
+            parts.push(format!("conflicts {}", usage.conflicts));
+        }
+        parts.push(match usage.api_equivalent_nusd {
+            Some(price) => format!(
+                "API equivalent {} for {} priced turn{}",
+                polylogue_model::money::usd_display(price),
+                usage.priced_turns,
+                if usage.priced_turns == 1 { "" } else { "s" }
+            ),
+            None => "API equivalent unknown".into(),
+        });
+        parts.extend(usage.unpriced.iter().map(|reason| reason.words()));
+        lines.push(parts.join(" · "));
+    }
     // As a listing's `count deferred`: what was left out, and the command
     // that computes it.
     if !deferred.is_empty() {

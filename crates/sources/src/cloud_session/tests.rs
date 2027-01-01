@@ -51,6 +51,27 @@ fn a_line_is_kept_whole_at_the_time_its_writer_gives() {
 }
 
 #[test]
+fn the_receipt_and_snapshot_share_the_thread_clock_without_dating_a_dump_as_work() {
+    let mut line: Json = serde_json::from_str(SHARED.lines().next().unwrap()).unwrap();
+    let read = |line: &Json| {
+        let bytes = format!("{line}\n");
+        let step = run(&CloudSessions, &mut (), bytes.as_bytes(), 0).unwrap();
+        step.output.sessions[0].source_time()
+    };
+    let expected = 0x019b8d996900_i64;
+    let time = read(&line).unwrap();
+    assert_eq!(time.unix_ms(), expected);
+    assert_eq!(time.accuracy().quality, TimeQuality::Intrinsic);
+    line["as_of"] = "2030-01-01T00:00:00Z".into();
+    assert_eq!(read(&line), Some(time));
+    line["session_id"] = "019b8d99-6900-4000-8000-000000000001".into();
+    assert_eq!(read(&line), None);
+    line["provider"] = "claude".into();
+    line["session_id"] = "session_example0001".into();
+    assert_eq!(read(&line), None);
+}
+
+#[test]
 fn only_a_named_local_session_is_linked_to_what_it_submitted() {
     let submitted = |kind: &str, harness: &str, id: &str| {
         let mut line: Json = serde_json::from_str(SHARED.lines().next().unwrap()).unwrap();

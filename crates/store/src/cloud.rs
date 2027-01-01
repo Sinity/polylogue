@@ -143,6 +143,33 @@ impl Reader<'_> {
         Ok(any.then_some(known))
     }
 
+    /// Reconcile the original exchange lines on the same snapshot as the
+    /// transcript. Check the few inputs declaring this session first, so a
+    /// local session never pays for a walk over its events.
+    pub fn hosted_usage(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<polylogue_model::cloud::HostedUsage>> {
+        if Provider::of(session).is_none() {
+            return Ok(None);
+        }
+        let Some(pk) = self.session_pk(session)? else {
+            return Ok(None);
+        };
+        let conn = self.conn()?;
+        if !conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM session_name n
+             CROSS JOIN session_parse p ON p.session_id = n.stated_id
+             CROSS JOIN input_key i ON i.pk = p.input_pk
+             WHERE n.session_pk = ?1 AND i.origin = ?2)",
+            params![pk.0, polylogue_sources::cloud_session::ORIGIN],
+        )? {
+            return Ok(None);
+        }
+        Ok(receipts(conn, pk.0)?
+            .map(|session| session.hosted_usage(self.archive().price_catalog())))
+    }
+
     /// Where a Claude session's copies lack something. No other session's
     /// records name the ones before them.
     pub fn cloud_gaps(&self, session: &SessionId) -> Result<Gaps> {

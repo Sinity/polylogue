@@ -25,7 +25,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "cloud-session";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("cloud-session", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("cloud-session", 2);
 
 /// Where the launching program writes: a setting of Polylogue's own, by
 /// default below its state directory.
@@ -238,8 +238,11 @@ impl Parser for CloudSessions {
             Ok(line) => line,
             Err(reason) => return RecordOutcome::unreadable(reason),
         };
-        out.sessions
-            .push(Session::new(line.session.clone(), SessionKind::Main));
+        // The thread ID has the same creation clock in every receipt and
+        // snapshot. An exchange dump's as_of only dates the observation.
+        let mut session = Session::new(line.session.clone(), SessionKind::Main);
+        session.set_time(polylogue_model::cloud::created(&line.session));
+        out.sessions.push(session);
         out.links
             .extend(line.turns.iter().filter_map(|turn| launched(&line, turn)));
         let as_of = value.get("as_of").and_then(rfc3339);

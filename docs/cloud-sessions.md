@@ -44,6 +44,10 @@ under any file name. Origin `cloud-session`.
 | Codex | the thread's UUID | `codex:UUID`, the session its rollouts and `codex exec` streams have |
 | Claude | `session_…`, or `cse_…` for the same session | `claude-code:session_…`, the session of the page `https://claude.ai/code/session_…` |
 
+- A Codex UUIDv7 dates the creation of the thread, including when a receipt
+  is the only evidence. A UUID without this clock and a Claude page ID give
+  no start date. The time the launcher exported the line (`as_of`) dates the
+  observation alone.
 - A `task_e_…` ID is a Codex cloud task from an account export or the
   extension, origin `codex-cloud`. No line connects the two, so neither does
   Polylogue.
@@ -81,6 +85,22 @@ A writer avoids this by giving a restored store a new random `store` ID and
 keeping the IDs of its turns. The histories then join as those of two stores
 do: the revisions no longer collide, and a turn both have counts once.
 Raising the revision above any exported before works too.
+
+## Usage on a session read
+
+The session header shows **Hosted receipts** (`hosted_usage` in JSON) when
+exchange lines exist. It gives the number of stores and submitted turns,
+coverage and conflicts. A cumulative receipt covers the session through
+its turn. Otherwise each distinct turn with a usable receipt counts once.
+Mixed scopes or contradictory totals give no sum. Unreported use and
+all-zero placeholders remain unknown.
+
+The API equivalent covers only individually priced turns. A requested
+model alone cannot establish what ran. The header gives reasons for missing
+prices and leaves the amount unknown when no turn can be priced. Neither
+this estimate nor the receipt counters enter transcript totals. The same
+work may appear in both sources. The original events retain the reported
+amounts, counter names and gaps.
 
 ## Reading several captures together
 

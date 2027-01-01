@@ -296,6 +296,10 @@ A cloud session can be in the archive more than once: the transcript copied out 
 - **What the rule covers.** Every token and cost figure: `measure usage`, `responses`, `daily` and `outlook`, the fields of sessions, turns and orders, and aggregates over messages. Each copy keeps its messages and is read whole, so a count of messages holds the rows of every copy.
 - It is decided when a figure is read, and nothing of it is stored. A session that shares its page is priced from its messages rather than from `session_tokens`.
 
+[Hosted receipts](cloud-sessions.md#usage-on-a-session-read) have their own
+coverage and API equivalent on the session header. These receipts can overlap
+transcript usage and are excluded from the measures above.
+
 ### The price catalog
 
 - One catalog ships with Polylogue: the providers' list prices, maintained by hand with a source note per row, as `prices.toml`. The user may override rows in `$XDG_CONFIG_HOME/polylogue/prices.toml`; an override replaces the built-in row with the same model and effective date.
