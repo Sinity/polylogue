@@ -602,6 +602,26 @@ fn annotations_are_filtered_by_the_channel_they_were_written_through() {
         ids.sort();
         ids
     };
+    for kind in AnnotationKind::NAMES {
+        assert_eq!(*kind, kind.to_lowercase());
+    }
+    assert_eq!(
+        ids("annotations where kind:(NoTe|not_a_kind)"),
+        ["by-cli", "by-mcp", "by-web"]
+    );
+    let rules = crate::query::compile("annotations where kind:notice_rule", &options).unwrap();
+    let sql = rules.statements.count(false);
+    let plan = reader
+        .query(&format!("EXPLAIN QUERY PLAN {sql}"), &rules.params)
+        .unwrap();
+    assert!(
+        plan.iter().any(|row| row["detail"]
+            .as_str()
+            .unwrap()
+            .contains("annotation_kind_key (kind=?)")),
+        "{plan:?}"
+    );
+    assert!(ids("annotations where kind:notice_rule").is_empty());
     assert_eq!(ids("annotations where via:mcp"), ["by-mcp"]);
     assert_eq!(ids("annotations where via:web"), ["by-web"]);
     assert_eq!(ids("annotations where via:hook"), Vec::<String>::new());

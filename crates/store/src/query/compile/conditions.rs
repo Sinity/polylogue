@@ -956,14 +956,9 @@ impl<'a> Compiler<'a> {
         // A structured value matches by its JSON scalar, so a string value
         // matches its text rather than its quoted JSON spelling.
         if def.column_kind() == ColKind::Json {
-            return self.typed(
-                def,
-                def.kind,
-                &format!("json_extract({expr}, '$')"),
-                &t.test,
-            );
+            return self.typed(t.field, &format!("json_extract({expr}, '$')"), &t.test);
         }
-        self.typed(def, def.kind, &expr, &t.test)
+        self.typed(t.field, &expr, &t.test)
     }
 
     /// A time predicate over the time's columns, in three-valued logic: a
@@ -1260,20 +1255,23 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// A bound test on `expr`, a value of `def` compared as `kind`.
+    /// A bound test on the stored expression for this field.
     pub(super) fn typed(
         &mut self,
-        def: &fields::Field,
-        kind: Kind,
+        field: fields::FieldId,
         expr: &str,
         test: &Test,
     ) -> Result<String, QueryError> {
-        // A closed set's values are stored in their declared spelling, so
-        // the column is compared as stored and its indexes can serve it.
-        let closed = kind == Kind::Match && def.values.is_some();
+        let def = field.declaration();
+        // Closed sets bind to their declared spelling. Annotation kinds
+        // accept unknown search words too, but the writer always stores
+        // lowercase names and the binder folds the search words. Leave
+        // the column bare so annotation_kind_key can drive rule discovery.
+        let as_stored = def.kind == Kind::Match
+            && (def.values.is_some() || field == fields::FieldId::AnnotationsKind);
         let known;
         let expr = match def.stored_unknown {
-            Some(word) if closed => {
+            Some(word) if as_stored => {
                 known = format!("NULLIF({expr}, '{word}')");
                 known.as_str()
             }
@@ -1289,7 +1287,7 @@ impl<'a> Compiler<'a> {
             Test::Known => format!("({expr}) IS NOT NULL"),
             Test::OneOf { values, unknown } => {
                 let ps: Vec<String> = values.iter().map(|x| self.text_param(x)).collect();
-                let listed = if closed {
+                let listed = if as_stored {
                     format!("{expr} IN ({})", ps.join(", "))
                 } else {
                     format!("pl_lower({expr}) IN ({})", ps.join(", "))
