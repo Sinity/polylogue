@@ -1925,7 +1925,7 @@ fn outcomes_skip_error_rows_only_when_the_whole_window_is_selected() {
             .unwrap();
         let selection = Selection {
             members: if stored {
-                super::Members::Stored
+                super::Members::Stored { with_ids: false }
             } else {
                 super::Members::Query("SELECT pk FROM temp.measure_member", &[])
             },

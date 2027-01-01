@@ -243,3 +243,78 @@ fn origin_page_finds_descendants_but_excludes_conflicting_and_hidden_matches() {
         }
     }
 }
+
+#[test]
+fn measured_activity_keeps_partial_families_and_reaches_each_descendant_once() {
+    use crate::measure::{Access, Grain, Page};
+    let mut f = WriterArchive::new();
+    for (parent, child) in [
+        ("test:root", "test:fork"),
+        ("test:fork", "test:leaf"),
+        ("test:root", "test:sibling"),
+        ("test:a", "test:conflict"),
+        ("test:b", "test:conflict"),
+        ("test:absent", "test:orphan"),
+    ] {
+        f.links.push(link(LinkKind::Fork, parent, child));
+    }
+    for id in ["test:root", "test:sibling", "test:a", "test:b"] {
+        write(&mut f, id, SessionKind::Main, true);
+    }
+    for id in ["test:fork", "test:leaf", "test:conflict", "test:orphan"] {
+        f.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            vec![prompt(id, &format!("{id}-row"), 3000)],
+        );
+    }
+    f.note("hidden", None, None, "session:test:root");
+    let mut opts = options();
+    opts.fields.clear();
+    let mut program = crate::query::compile(
+        "sessions where since:1970-01-01T00:00:02Z | measure outcomes",
+        &opts,
+    )
+    .unwrap();
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    for pending in [false, true] {
+        if pending {
+            db.execute_batch(
+                "INSERT INTO summary_pending(session_pk,from_order,lineage)
+            SELECT pk,X'FF',1 FROM session WHERE id LIKE 'test:%'
+            ON CONFLICT(session_pk) DO UPDATE SET lineage=1",
+            )
+            .unwrap();
+        }
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let read = |program: &Program, grain| {
+            reader.with_measure(program,grain,Access::Repeated,Page::default(),|_| {
+            reader.query("SELECT s.id FROM temp.measure_member m JOIN session s ON s.pk=m.pk ORDER BY s.id",&[])
+        }).unwrap().into_iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let roots = read(&program, Grain::Sessions);
+        let closure = read(&program, Grain::Messages);
+        assert_eq!(roots, ["test:conflict", "test:orphan", "test:root"]);
+        assert_eq!(
+            closure,
+            [
+                "test:conflict",
+                "test:fork",
+                "test:leaf",
+                "test:orphan",
+                "test:root",
+                "test:sibling"
+            ]
+        );
+        let source = program
+            .measure
+            .as_mut()
+            .unwrap()
+            .activity_roots
+            .take()
+            .unwrap();
+        assert_eq!(roots, read(&program, Grain::Sessions));
+        assert_eq!(closure, read(&program, Grain::Messages));
+        program.measure.as_mut().unwrap().activity_roots = Some(source);
+    }
+}

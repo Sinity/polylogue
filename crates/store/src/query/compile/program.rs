@@ -7,6 +7,27 @@ use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test};
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
 
+/// A start inside the window proves overlap even when the end is unknown.
+/// Only earlier starts need the period end from the session row. On broad
+/// ranges test transcript membership from the partial index. An ancestry
+/// walk steps only to parents with transcripts and otherwise keeps the
+/// starting session, so the resulting root also satisfies NotStub.
+fn activity_roots(scope: &RowContext, since: i64) -> Option<String> {
+    let longest = fields::time_window(Unit::Sessions, true, &scope.a)?.longest()?;
+    let root = fields::logical_root_id("s");
+    Some(format!(
+        "SELECT r.pk,r.id FROM session s INDEXED BY session_last_active
+         CROSS JOIN session r ON r.id={root}
+         WHERE s.last_active_at>={since}-{longest}
+           AND (s.last_active_at>={since} OR s.last_active_until>{since})
+           AND CASE WHEN EXISTS(
+             SELECT 1 FROM session INDEXED BY session_last_active
+             WHERE last_active_at>={since} LIMIT 1 OFFSET 1024)
+           THEN +s.pk IN (SELECT pk FROM session INDEXED BY session_origin_activity WHERE has_transcript=1)
+           ELSE s.has_transcript=1 END"
+    ))
+}
+
 /// The exact filter is always present. An unranked selection can also
 /// start at the keys named by one or more of its top-level conditions.
 enum Access {
@@ -506,12 +527,30 @@ impl<'a> Compiler<'a> {
                 TransformKind::Extension { name, arguments }
                     if name == polylogue_query::catalog::MEASURE =>
                 {
-                    parts.measure = Some(self.measure_transform_span(
+                    let mut measure = self.measure_transform_span(
                         selection,
                         arguments,
                         stage.span,
                         selection.written.is_empty(),
-                    )?);
+                    )?;
+                    if parts.purpose.within.is_none()
+                        && !matches!(self.methods, Methods::Condition(_))
+                        && selection.semantic.is_none()
+                        && selection.defaults.get(true)
+                            == [units::DefaultId::LogicalSessions, units::DefaultId::NotStub]
+                        && matches!(
+                            selection.conjuncts().as_slice(),
+                            [Filter::Field(FieldTest {
+                                field: polylogue_query::fields::FieldId::SessionsSince,
+                                test: Test::Time(polylogue_query::filter::TimeTest::Within(_)),
+                                ..
+                            })]
+                        )
+                        && let Some(since) = measure.since
+                    {
+                        measure.activity_roots = activity_roots(&parts.scope, since);
+                    }
+                    parts.measure = Some(measure);
                 }
                 TransformKind::Matches => {
                     self.matches_transform_span(stage.span, parts)?;
@@ -557,6 +596,7 @@ impl<'a> Compiler<'a> {
         Ok(Measure {
             what,
             population_sql,
+            activity_roots: None,
             everything,
             since: self.session_window.0,
             until: self.session_window.1,

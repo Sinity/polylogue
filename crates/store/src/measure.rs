@@ -64,7 +64,9 @@ enum Members<'a> {
     Archive,
     One(i64),
     Query(&'a str, &'a [SqlValue]),
-    Stored,
+    Stored {
+        with_ids: bool,
+    },
     Ordered {
         offset: u64,
         end: u64,
@@ -205,7 +207,7 @@ impl Selection<'_> {
                 params.to_mut().push(SqlValue::Int(pk));
                 clauses.push(format!("{column} = ?{}", params.len()));
             }
-            Members::Stored => {
+            Members::Stored { .. } => {
                 clauses.push(format!("{column} IN (SELECT pk FROM temp.measure_member)"))
             }
             Members::Query(sql, _) => clauses.push(format!("{column} IN ({sql})")),
@@ -334,12 +336,38 @@ impl Reader<'_> {
         }
         let conn = self.conn()?;
         let ordered = matches!(access, Access::Page(Paging::Sessions));
+        let activity = measure
+            .activity_roots
+            .as_ref()
+            .filter(|_| program.window.is_none());
+        // The daily series needs each selected ID again to resolve ancestry.
+        // Keep it in the existing temporary selection only for those readers.
+        let with_ids = activity.is_some()
+            && grain == Grain::Messages
+            && matches!(access, Access::Repeated)
+            && matches!(
+                measure.what.as_str(),
+                "daily:sessions" | "daily:physical_sessions"
+            );
         let sql = if ordered {
             let source = &program.statements.selected;
             format!(
                 "SELECT _pk FROM ({source}) ORDER BY {}",
                 crate::query::compile::order_by(&program.order)
             )
+        } else if let Some(roots) = activity {
+            if grain == Grain::Messages {
+                let columns = if with_ids { "pk,id" } else { "pk" };
+                format!(
+                    "WITH RECURSIVE logical(pk,id) AS ({roots}
+                     UNION SELECT lc.pk,lc.id FROM logical
+                     JOIN session_link l ON l.parent_id=logical.id
+                     JOIN session lc ON lc.id=l.child_id
+                     WHERE l.kind IN ({STRUCTURAL_KINDS})) SELECT {columns} FROM logical"
+                )
+            } else {
+                format!("SELECT DISTINCT pk FROM ({roots})")
+            }
         } else {
             let members = program.population_sql();
             let roots = format!("SELECT _pk FROM ({members})");
@@ -399,11 +427,12 @@ impl Reader<'_> {
                     single,
                 };
             } else {
-                conn.execute_batch(
-                    "CREATE TEMP TABLE measure_member(pk INTEGER PRIMARY KEY) STRICT",
-                )?;
-                fill("measure_member(pk)")?;
-                scope.members = Members::Stored;
+                let id = if with_ids { ",id TEXT NOT NULL" } else { "" };
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TABLE measure_member(pk INTEGER PRIMARY KEY{id}) STRICT"
+                ))?;
+                fill("measure_member")?;
+                scope.members = Members::Stored { with_ids };
                 if let Some(defaults) = &measure.population_sql {
                     conn.execute_batch(
                         "CREATE TEMP TABLE measure_default(pk INTEGER PRIMARY KEY) STRICT",

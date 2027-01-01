@@ -55,7 +55,7 @@ fn covers_window(
     }
     match selection.members {
         super::Members::Archive => return Ok(true),
-        super::Members::Stored if !selection.undated => {}
+        super::Members::Stored { .. } if !selection.undated => {}
         _ => return Ok(false),
     }
     let timed = format!("FROM tool_call m INDEXED BY tool_call_time WHERE {window}");
