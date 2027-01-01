@@ -156,12 +156,8 @@ pub(crate) struct Output {
     /// first changed ordinal and the suffix from a whole replay. Keep the
     /// emitted rows above for a rejected fold's earlier checkpoint.
     pub whole_intervals: Option<(Key, usize, Vec<polylogue_model::read::Interval>)>,
-    pub span: Option<
-        Box<(
-            crate::measure::time::Span,
-            Vec<crate::measure::time::PartyTime>,
-        )>,
-    >,
+    pub span: Option<std::sync::Arc<crate::measure::time::Timing>>,
+    pub previous_span: Option<std::sync::Arc<crate::measure::time::Timing>>,
     pub values: Option<values::Value>,
     pub title: Option<Option<String>>,
     pub links: Option<links::CallLinks>,
@@ -1645,7 +1641,7 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
         counts::apply(tx, pk, value)?;
     }
     if let Some(span) = &output.span {
-        crate::measure::time::write(tx, pk, &span.0, &span.1)?;
+        crate::measure::time::write(tx, pk, span, output.previous_span.as_deref())?;
         let (first, intervals, links) = match &output.whole_intervals {
             Some((_, first, changed)) => (*first, changed, &[][..]),
             None => (

@@ -460,20 +460,25 @@ impl Prefix {
     }
 
     fn add_parties(&mut self, parties: Vec<PartyTime>) {
-        let mut totals: BTreeMap<(Party, String), i64> = std::mem::take(&mut self.parties)
-            .into_iter()
-            .map(|l| ((l.party, l.key), l.ms))
-            .collect();
-        for l in parties {
-            *totals.entry((l.party, l.key)).or_default() += l.ms;
+        // split returns distinct keys in order. A whole replay can use
+        // them directly. A short tail usually updates existing totals.
+        if self.parties.is_empty() {
+            self.parties = parties;
+            return;
         }
-        self.parties = totals
-            .into_iter()
-            .map(|((party, key), ms)| PartyTime { party, key, ms })
-            .collect();
+        let sorted = self.parties.len();
+        for row in parties {
+            match self.parties[..sorted].binary_search_by(|prior| prior.key_cmp(&row)) {
+                Ok(i) => self.parties[i].ms += row.ms,
+                Err(_) => self.parties.push(row),
+            }
+        }
+        if self.parties.len() != sorted {
+            self.parties.sort_unstable_by(PartyTime::key_cmp);
+        }
     }
 
-    pub(crate) fn finish(&self) -> (Span, Vec<PartyTime>) {
+    pub(crate) fn finish(self) -> Timing {
         let time_source = if self.timed > 0 {
             "messages"
         } else if self.untimed == 0 && self.first.is_some() {
@@ -507,15 +512,15 @@ impl Prefix {
                 .map_or("unknown", |(ends, _)| ends.as_str())
                 .into(),
             ends_with_message: self.ends.as_ref().map(|(_, id)| id.clone()),
-            last_stop_reason: self.last_model_stop.clone().flatten(),
+            last_stop_reason: self.last_model_stop.flatten(),
             active: if self.timed >= 2 {
-                self.active.clone()
+                self.active
             } else {
                 Vec::new()
             },
         };
         let mut parties = if self.first.is_some() && self.last.is_some() {
-            self.parties.clone()
+            self.parties
         } else {
             Vec::new()
         };
@@ -638,32 +643,92 @@ fn split(
         .collect()
 }
 
-pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTime]) -> Result<()> {
-    conn.prepare_cached("DELETE FROM session_active WHERE session_pk=?1")?
-        .execute([pk])?;
-    let mut active = conn.prepare_cached(
-        "INSERT INTO session_active(session_pk,start_at,end_at) VALUES(?1,?2,?3)",
-    )?;
-    for (a, b) in &span.active {
-        active.execute(params![pk, a, b])?;
+pub(crate) type Timing = (Span, Vec<PartyTime>);
+
+impl PartyTime {
+    fn key_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.party, &self.key).cmp(&(other.party, &other.key))
     }
-    conn.prepare_cached(&format!(
-        "INSERT OR REPLACE INTO session_timing(session_pk,{}) VALUES(?{})",
-        SPAN_COLUMNS.join(","),
-        ",?".repeat(SPAN_COLUMNS.len())
-    ))?
-    .execute(params_from_iter(
-        [pk.into()].into_iter().chain(span.cells()),
-    ))?;
-    conn.prepare_cached("DELETE FROM session_party_time WHERE session_pk=?1")?
-        .execute([pk])?;
-    let mut statement = conn.prepare_cached(
-        "INSERT INTO session_party_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)",
-    )?;
-    for l in parties {
-        statement.execute(params![pk, l.party.as_str(), l.key, l.ms])?;
+}
+
+/// Both folds emit unique keys in order. Only removals need an old row.
+/// A changed value is one upsert, not a delete followed by an insert.
+fn reconcile<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    mut remove: impl FnMut(&T) -> rusqlite::Result<usize>,
+    mut put: impl FnMut(&T) -> rusqlite::Result<usize>,
+) -> Result<()> {
+    let mut prior = old.iter().peekable();
+    for row in new {
+        while let Some(gone) = prior.next_if(|item| compare(item, row).is_lt()) {
+            remove(gone)?;
+        }
+        if prior.next_if(|item| compare(item, row).is_eq()) != Some(row) {
+            put(row)?;
+        }
+    }
+    for gone in prior {
+        remove(gone)?;
     }
     Ok(())
+}
+
+pub(crate) fn write(
+    conn: &Connection,
+    pk: i64,
+    current: &Timing,
+    previous: Option<&Timing>,
+) -> Result<()> {
+    let (span, parties) = current;
+    // Without a matching publication the new fold is authoritative.
+    // Replace directly, without retrieving the old collection from disk.
+    if previous.is_none() {
+        for sql in [
+            "DELETE FROM session_active WHERE session_pk=?1",
+            "DELETE FROM session_party_time WHERE session_pk=?1",
+        ] {
+            conn.prepare_cached(sql)?.execute([pk])?;
+        }
+    }
+    let mut remove =
+        conn.prepare_cached("DELETE FROM session_active WHERE session_pk=?1 AND start_at=?2")?;
+    let mut active = conn.prepare_cached(
+        "INSERT INTO session_active(session_pk,start_at,end_at) VALUES(?1,?2,?3)
+         ON CONFLICT(session_pk,start_at) DO UPDATE SET end_at=excluded.end_at",
+    )?;
+    reconcile(
+        previous.map_or(&[][..], |v| &v.0.active),
+        &span.active,
+        |a, b| a.0.cmp(&b.0),
+        |(a, _)| remove.execute(params![pk, a]),
+        |(a, b)| active.execute(params![pk, a, b]),
+    )?;
+    if previous.is_none_or(|v| v.0.cells() != span.cells()) {
+        conn.prepare_cached(&format!(
+            "INSERT OR REPLACE INTO session_timing(session_pk,{}) VALUES(?{})",
+            SPAN_COLUMNS.join(","),
+            ",?".repeat(SPAN_COLUMNS.len())
+        ))?
+        .execute(params_from_iter(
+            [pk.into()].into_iter().chain(span.cells()),
+        ))?;
+    }
+    let mut remove = conn.prepare_cached(
+        "DELETE FROM session_party_time WHERE session_pk=?1 AND party=?2 AND key=?3",
+    )?;
+    let mut put = conn.prepare_cached(
+        "INSERT INTO session_party_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(session_pk,party,key) DO UPDATE SET ms=excluded.ms",
+    )?;
+    reconcile(
+        previous.map_or(&[][..], |v| &v.1),
+        parties,
+        PartyTime::key_cmp,
+        |l| remove.execute(params![pk, l.party.as_str(), l.key]),
+        |l| put.execute(params![pk, l.party.as_str(), l.key, l.ms]),
+    )
 }
 
 /// The columns of `session_timing` after its key, in the order of

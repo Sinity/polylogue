@@ -796,7 +796,7 @@ impl OrderedSummary for SessionSpan {
                 cx.timing.borrow_mut().as_mut(),
             )?;
             out.whole_intervals = Some((from.clone(), first, changed));
-            out.span = Some(Box::new(span));
+            out.span = Some(std::sync::Arc::new(span));
             return Ok(());
         }
         out.check_links.extend(
@@ -812,7 +812,7 @@ impl OrderedSummary for SessionSpan {
             Some((first, last)) if whole.is_empty() => Prefix::of_events(first, last),
             _ => whole,
         };
-        out.span = Some(Box::new(whole.finish()));
+        out.span = Some(std::sync::Arc::new(whole.finish()));
         Ok(())
     }
 }
