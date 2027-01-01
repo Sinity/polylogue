@@ -133,6 +133,20 @@ pub(crate) fn prose_hits(
     } else {
         ""
     };
+    let source = prose_source(kind, expression, "");
+    let limit = limit.map_or_else(String::new, |limit| {
+        format!(" ORDER BY {PROSE_ORDER} LIMIT {limit}")
+    });
+    format!(
+        "SELECT prose_hit.block,prose_hit.message,prose_hit.session,prose_hit.at,prose_hit.own{rank} {source}{narrowed}{limit}"
+    )
+}
+
+pub(crate) const PROSE_ORDER: &str = "prose_hit.rank,prose_hit.at DESC,prose_hit.block";
+
+/// The same pending-row checks apply when a caller selects message
+/// fields alongside a hit. Keep the ranked virtual table outermost.
+pub(crate) fn prose_source(kind: prose::Kind, expression: &str, joins: &str) -> String {
     let current = match kind {
         prose::Kind::Document => {
             // A document's changed text keeps its place, so nothing here
@@ -151,12 +165,8 @@ pub(crate) fn prose_hits(
             prose::queue::eligible("pm")
         ),
     };
-    let limit = limit.map_or_else(String::new, |limit| {
-        format!(" ORDER BY prose_hit.rank,prose_hit.at DESC,prose_hit.block LIMIT {limit}")
-    });
     format!(
-        "SELECT prose_hit.block,prose_hit.message,prose_hit.session,prose_hit.at,prose_hit.own{rank} \
-         FROM {}({expression}) AS prose_hit WHERE prose_hit.kind={} AND {current}{narrowed}{limit}",
+        "FROM {}({expression}) AS prose_hit {joins} WHERE prose_hit.kind={} AND {current}",
         prose::table::NAME,
         kind as i64
     )

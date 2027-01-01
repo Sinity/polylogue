@@ -933,3 +933,52 @@ fn finding_a_prompt_skips_long_runs_of_model_responses() {
     assert_eq!(first, last);
     assert!(far < close * 2, "{close} near vs {far} far");
 }
+
+#[test]
+fn matching_prompts_filters_a_whole_rank_and_counts_each_message_once() {
+    use crate::fixture::writer::message;
+    use polylogue_model::{Block, Role, SessionId};
+    let mut w = WriterArchive::new();
+    let text = || Block::Text {
+        text: "walrus harbor".into(),
+    };
+    for name in ["hidden", "outside", "visible"] {
+        let messages = (0..64)
+            .rev()
+            .map(|n| {
+                message(
+                    &format!("p{n:02}"),
+                    name,
+                    Role::User,
+                    500,
+                    vec![text(), text()],
+                )
+            })
+            .chain([message("model", name, Role::Assistant, 600, vec![text()])])
+            .collect();
+        w.write(name, messages);
+    }
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert!(
+        !w.note("hidden", None, None, "session:claude-code:hidden")
+            .is_empty()
+    );
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let words = ["walrus".to_owned(), "harbor".to_owned()];
+    let excluded = [SessionId::parse("claude-code:outside").unwrap()];
+    for limit in [0, 3, 80] {
+        let expected = (0..limit.min(64))
+            .map(|n| {
+                (
+                    "claude-code:visible".to_owned(),
+                    format!("claude-code:visible-p{n:02}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let got = reader
+            .matching_prompts(&words, 2, &excluded, limit)
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+}
