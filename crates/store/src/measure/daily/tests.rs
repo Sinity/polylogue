@@ -86,3 +86,70 @@ fn daily_series_and_rhythm_count_shown_rows_and_logical_sessions() {
     );
     assert_eq!(rhythm.grid.iter().flatten().sum::<u64>(), rhythm.prompts);
 }
+
+#[test]
+fn daily_session_spans_prove_only_occupied_days_in_the_window() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    let at = |instant: &str| instant.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    let warsaw = DaySetting::new(
+        jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
+        jiff::civil::time(4, 0, 0, 0),
+    )
+    .unwrap();
+    // At the autumn change of clock, the day ending here lasted 25 hours.
+    let boundary = at("2026-10-25T03:00:00Z");
+    let start = at("2026-10-24T02:00:00Z");
+    let mut w = WriterArchive::new();
+    let messages = (0..512)
+        .flat_map(|i| prose("dense", i, start + i64::from(i), "here"))
+        .chain(prose("dense", 512, boundary, "next day"))
+        .collect();
+    w.write("dense", messages);
+    let mut sparse = prose("sparse", 0, start, "first");
+    sparse.extend(prose("sparse", 1, boundary + 86_400_000, "third"));
+    w.write("sparse", sparse);
+    w.writer.summarize().unwrap();
+    w.writer.stop();
+    let pool = w.reads().unwrap();
+    let run = |selection: &Selection<'_>| {
+        let r = pool.reader().unwrap();
+        crate::fixture::steps(r.conn().unwrap(), |_| {
+            daily(&r, selection, "sessions", &warsaw).unwrap()
+        })
+    };
+    let mut all = Selection::default().for_origin("claude-code");
+    all.since = Some(at("2026-06-01T00:00:00Z"));
+    let expected = vec![
+        ("2026-10-24".into(), 2),
+        ("2026-10-25".into(), 1),
+        ("2026-10-26".into(), 1),
+    ];
+    let (summarized, fast) = run(&all);
+    assert_eq!(summarized.days, expected);
+    let mut window = Selection::one(w.session_pk("claude-code:dense"));
+    window.since = Some(start + 1);
+    window.until = Some(boundary);
+    assert_eq!(run(&window).0.days, [("2026-10-24".into(), 1)]);
+    window.since = Some(boundary);
+    assert!(run(&window).0.days.is_empty());
+    window.until = None;
+    assert_eq!(run(&window).0.days, [("2026-10-25".into(), 1)]);
+    window.since = Some(boundary + 1);
+    assert!(run(&window).0.days.is_empty());
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute_batch(
+        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
+    )
+    .unwrap();
+    let (direct, fallback) = run(&all);
+    assert_eq!(direct, summarized);
+    eprintln!("daily sessions: current {fast} steps, pending {fallback}");
+    assert!(fast * 4 < fallback, "{fast} vs {fallback}");
+    db.execute_batch(
+        "DELETE FROM summary_pending;
+        UPDATE summary_state SET version='old' WHERE name='ordered';
+        UPDATE session_field_count SET value='[0,0]' WHERE field='own_span'",
+    )
+    .unwrap();
+    assert_eq!(run(&all).0, direct);
+}

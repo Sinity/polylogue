@@ -143,6 +143,101 @@ fn logical_roots(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The extrema are themselves shown messages. If they lie on one day or
+/// adjacent days, there is no intervening day whose activity is unknown.
+/// A cut through the span, or a gap, needs the original timestamps.
+fn session_days(
+    reader: &Reader<'_>,
+    selection: &Selection<'_>,
+    logical: bool,
+    day: &DaySetting,
+) -> Result<BTreeMap<jiff::civil::Date, i64>> {
+    let membership = Selection {
+        since: None,
+        until: None,
+        undated: false,
+        ..selection.clone()
+    };
+    let (condition, params) = membership.member_condition("s.pk")?;
+    let conn = reader.conn()?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT s.pk, CASE WHEN {} THEN b.value END
+         FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field='own_span'
+         WHERE {condition}",
+        session_sql::current("s", "values")
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        <(i64, Option<String>)>::try_from(r)
+    })?;
+    let mut sessions: BTreeMap<_, std::collections::HashSet<i64>> = BTreeMap::new();
+    let mut unresolved = Vec::new();
+    for row in rows {
+        let (pk, span) = row?;
+        if let Some(span) = span
+            && !selection.undated
+        {
+            let [lo, hi]: [i64; 2] = serde_json::from_str(&span)?;
+            if selection.since.is_some_and(|from| hi < from)
+                || selection.until.is_some_and(|end| lo >= end)
+            {
+                continue;
+            }
+            if selection.since.is_none_or(|from| lo >= from)
+                && selection.until.is_none_or(|end| hi < end)
+            {
+                let first = crate::calendar::date(day, lo)?;
+                let last = crate::calendar::date(day, hi)?;
+                if first == last || first.tomorrow().ok() == Some(last) {
+                    sessions.entry(first).or_default().insert(pk);
+                    sessions.entry(last).or_default().insert(pk);
+                    continue;
+                }
+            }
+        }
+        unresolved.push(pk);
+    }
+    if !unresolved.is_empty() {
+        // Membership, including origin and structural descendants, has already
+        // been applied. Read uncertain sessions together with the same window.
+        let keys = [crate::SqlValue::Text(serde_json::to_string(&unresolved)?)];
+        let fallback = Selection {
+            members: super::Members::Query("SELECT value FROM json_each(?1)", &keys),
+            origins: None,
+            ..selection.clone()
+        };
+        let (condition, params) = fallback.condition();
+        let mut statement = conn.prepare(&format!(
+            "SELECT m.at, m.session_pk FROM message m INDEXED BY message_session
+             WHERE m.at IS NOT NULL AND {} AND {condition}",
+            population("sessions")
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            <(i64, i64)>::try_from(r)
+        })?;
+        for row in rows {
+            let (at, pk) = row?;
+            sessions
+                .entry(crate::calendar::date(day, at)?)
+                .or_default()
+                .insert(pk);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    if logical {
+        let roots = logical_roots(reader, sessions.values().flatten().copied())?;
+        for (d, s) in sessions {
+            let logical: std::collections::HashSet<_> =
+                s.iter().filter_map(|pk| roots.get(pk)).collect();
+            counts.insert(d, logical.len() as i64);
+        }
+    } else {
+        for (d, s) in sessions {
+            counts.insert(d, s.len() as i64);
+        }
+    }
+    Ok(counts)
+}
+
 /// A daily series of `metric` (one of [`DAILY_METRICS`]) over logical
 /// days. A day with no activity is 0.
 pub fn daily(
@@ -184,7 +279,12 @@ pub fn daily(
         let (condition, values) = untimed.condition();
         incomplete |= reader.conn()?.query_row(&format!("SELECT EXISTS(SELECT 1 FROM message m WHERE {known_rows} AND m.at IS NULL AND {condition})"),rusqlite::params_from_iter(values.iter()),|r|r.get::<_,bool>(0))?;
     }
-    let mut by_day: BTreeMap<jiff::civil::Date, i64> = BTreeMap::new();
+    let session_metric = matches!(metric, "sessions" | "physical_sessions");
+    let mut by_day = if session_metric {
+        session_days(reader, selection, metric == "sessions", day)?
+    } else {
+        BTreeMap::new()
+    };
     let mut add = |date: jiff::civil::Date, value: i64| -> Result<()> {
         let sum = by_day.entry(date).or_default();
         *sum = sum.checked_add(value).ok_or_else(|| {
@@ -192,20 +292,17 @@ pub fn daily(
         })?;
         Ok(())
     };
-    let mut sessions: BTreeMap<jiff::civil::Date, std::collections::HashSet<i64>> = BTreeMap::new();
-    let mut stmt = reader.conn()?.prepare(&format!(
-        "SELECT m.at, {expr}, m.session_pk, ({missing}) FROM {from} WHERE m.at IS NOT NULL AND {known_rows} AND {cond}"
-    ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(i64, i64, i64, bool)>::try_from(r)
-    })?;
-    for row in rows {
-        let (at, v, session, missing) = row?;
-        incomplete |= missing;
-        let d = crate::calendar::date(day, at)?;
-        add(d, v)?;
-        if matches!(metric, "sessions" | "physical_sessions") {
-            sessions.entry(d).or_default().insert(session);
+    if !session_metric {
+        let mut stmt = reader.conn()?.prepare(&format!(
+            "SELECT m.at, {expr}, ({missing}) FROM {from} WHERE m.at IS NOT NULL AND {known_rows} AND {cond}"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            <(i64, i64, bool)>::try_from(r)
+        })?;
+        for row in rows {
+            let (at, v, missing) = row?;
+            incomplete |= missing;
+            add(crate::calendar::date(day, at)?, v)?;
         }
     }
     if measured {
@@ -254,18 +351,6 @@ pub fn daily(
             || unknown_spend_time
             || recorded.unconfirmed_observations > 0
             || unplaced_observations > 0;
-    }
-    if metric == "physical_sessions" {
-        for (d, s) in &sessions {
-            by_day.insert(*d, s.len() as i64);
-        }
-    } else if metric == "sessions" {
-        let roots = logical_roots(reader, sessions.values().flatten().copied())?;
-        for (d, s) in &sessions {
-            let logical: std::collections::HashSet<&String> =
-                s.iter().filter_map(|pk| roots.get(pk)).collect();
-            by_day.insert(*d, logical.len() as i64);
-        }
     }
     let mut days = vec![];
     if let (Some(first), Some(last)) =

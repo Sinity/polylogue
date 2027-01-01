@@ -54,6 +54,30 @@ pub fn families(options: &str) -> Result<Vec<&'static str>> {
     }
 }
 
+/// Token groups include every nonduplicate model-authored assistant,
+/// even on abandoned branches. Without path or copy marks that is exactly
+/// the assistant population here. Model-authored user turns are separate
+/// and seekable through the small index of messages told to the agent.
+fn models(own: &str) -> String {
+    format!(
+        "WITH source AS MATERIALIZED (
+           SELECT s.pk, {} AND NOT EXISTS (
+             SELECT 1 FROM message x INDEXED BY message_marked
+             WHERE x.session_pk=s.pk AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL)
+           ) AS ready FROM session s)
+         SELECT s.pk, t.model AS value FROM source s
+           CROSS JOIN session_tokens t ON t.session_pk=s.pk WHERE s.ready
+         UNION SELECT s.pk, m.model FROM source s
+           CROSS JOIN message m INDEXED BY message_told ON m.session_pk=s.pk
+           WHERE s.ready AND m.role='user' AND m.written_by IN ('human','model')
+             AND m.duplicate_of IS NULL AND m.written_by='model'
+         UNION SELECT s.pk, m.model FROM source s
+           CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
+           WHERE NOT s.ready AND {own} AND m.written_by='model'",
+        session_sql::current("s", "tokens")
+    )
+}
+
 /// Group the selection and the unit's defaults in one read transaction. A
 /// session outside both sets is a physical part of a logical session and
 /// counts for the logical session's root; a session the selection or the
@@ -65,9 +89,7 @@ pub(crate) fn query(options: &str) -> Result<String> {
     for family in families(options)? {
         let sql = match family {
             "origins" => "SELECT pk,origin AS value FROM session".into(),
-            "models" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,m.model AS value FROM message m WHERE {own} AND m.written_by='model'"
-            ),
+            "models" => models(&own),
             "repositories" => repositories(),
             "tags" => tags_sql(),
             "months" => "SELECT pk,pl_month(started_at) AS value FROM session".into(),
