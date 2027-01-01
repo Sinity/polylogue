@@ -1057,6 +1057,21 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
     let (_, compared) =
         crate::fixture::steps(&conn, |db| write_intervals(db, pk, 0, &facts, &[]).unwrap());
     assert!(compared * 2 < individual, "{compared} vs {individual}");
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, facts.clone()).unwrap();
+    assert_eq!((first, suffix.len()), (facts.len(), 0));
+    let (_, unchanged_writer) = crate::fixture::steps(&conn, |db| {
+        write_intervals(db, pk, first, &suffix, &[]).unwrap()
+    });
+    assert!(unchanged_writer * 10 < compared);
+    let mut extended = facts.clone();
+    extended.push(facts.last().unwrap().clone());
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, extended).unwrap();
+    assert_eq!((first, suffix.len()), (facts.len(), 1));
+    let (_, append_writer) = crate::fixture::steps(&conn, |db| {
+        write_intervals(db, pk, first, &suffix, &[]).unwrap()
+    });
+    assert!(append_writer * 10 < compared);
+    eprintln!("interval writer steps {compared} -> {unchanged_writer}, one append {append_writer}");
     let mut expected = facts[..115].to_vec();
     expected[105].tokens = Some(42);
     expected[106].mode = Some("background".into());
@@ -1065,6 +1080,9 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
         [pk],
     )
     .unwrap();
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, expected.clone()).unwrap();
+    assert_eq!(first, 103);
+    assert_eq!(suffix, expected[103..]);
     write_intervals(&conn, pk, 5, &expected[5..], &[(7, Some("check".into()))]).unwrap();
     expected[7].next_check = Some("check".into());
     let pool = w.reads().unwrap();

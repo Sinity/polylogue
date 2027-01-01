@@ -354,23 +354,40 @@ pub(super) fn apply_usage(
     Ok(())
 }
 
+/// Process identities are indexed by session, not by opening or closing
+/// key. A plain append needs neither of the writer's two history scans.
+pub(super) fn processes_after(conn: &Connection, pk: i64, after: &Key) -> Result<bool> {
+    if after.is_start() {
+        return Ok(true);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM live_process
+                       WHERE session_pk=?1 AND (opened>?2 OR ended>?2))",
+        )?
+        .query_row(params![pk, after.0], |row| row.get(0))?)
+}
+
 /// Writes a run's live rows: those the events after `after` wrote before
 /// are replaced by the run's, and the facts are stored when they changed.
 pub(super) fn apply(
     tx: &Connection,
     session_pk: i64,
     after: &Key,
+    replace_processes: bool,
     emitted: &LiveSummaryOutput,
     counter: i64,
 ) -> Result<()> {
     tx.prepare_cached("DELETE FROM live_interval WHERE session_pk = ?1 AND closed > ?2")?
         .execute(params![session_pk, after.0])?;
-    tx.prepare_cached("DELETE FROM live_process WHERE session_pk = ?1 AND opened > ?2")?
-        .execute(params![session_pk, after.0])?;
-    tx.prepare_cached(
+    if replace_processes {
+        tx.prepare_cached("DELETE FROM live_process WHERE session_pk = ?1 AND opened > ?2")?
+            .execute(params![session_pk, after.0])?;
+        tx.prepare_cached(
         "UPDATE live_process SET ended_at = NULL, ended_by = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
     )?
     .execute(params![session_pk, after.0])?;
+    }
     apply_usage(tx, session_pk, after, None, emitted)?;
     let mut interval = tx.prepare_cached(
         "INSERT OR REPLACE INTO live_interval(session_pk, aspect, value, started_at, ended_at, closed_by, closed)

@@ -152,10 +152,10 @@ pub(crate) struct Output {
     pub interval_first: usize,
     pub check_links: Vec<(usize, Option<String>)>,
     pub intervals: Vec<polylogue_model::read::Interval>,
-    /// Every interval of the session, when rows from this key on can change
-    /// earlier ones. The emitted ones are still those a state kept before
-    /// the key stands for.
-    pub whole_intervals: Option<(Key, Vec<polylogue_model::read::Interval>)>,
+    /// When rows from this key on can change earlier intervals, the
+    /// first changed ordinal and the suffix from a whole replay. Keep the
+    /// emitted rows above for a rejected fold's earlier checkpoint.
+    pub whole_intervals: Option<(Key, usize, Vec<polylogue_model::read::Interval>)>,
     pub span: Option<
         Box<(
             crate::measure::time::Span,
@@ -1106,6 +1106,11 @@ impl Fold {
             end_states,
         }
         .resume(pk, &from, resume_at, unpublished.then_some(id.as_str()))?;
+        // These outputs belong to the same summary publication as the
+        // replayed intervals. The worker keeps the session claim through
+        // commit. A changed token rejects the write and neither shortcut
+        // is used by keep_before_recent.
+        let replace_processes = live::processes_after(snapshot, pk, &run.after)?;
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
@@ -1136,6 +1141,7 @@ impl Fold {
                 output,
                 restart: None,
                 folded: Some(Folded {
+                    replace_processes,
                     after: run.after,
                     kept: run.kept,
                     end: run.end,
@@ -1302,6 +1308,7 @@ struct SessionWrite {
 }
 
 struct Folded {
+    replace_processes: bool,
     after: Key,
     kept: Vec<ordered::ResumeState>,
     end: Option<u64>,
@@ -1404,7 +1411,14 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             .execute(params![session.pk, restart.0])?;
         }
         if let Some(folded) = &session.folded {
-            live::apply(tx, session.pk, &folded.after, &session.output.live, counter)?;
+            live::apply(
+                tx,
+                session.pk,
+                &folded.after,
+                folded.replace_processes,
+                &session.output.live,
+                counter,
+            )?;
             if let Some(found) = &session.output.links {
                 links::apply(tx, session.pk, &folded.after, found)?;
             }
@@ -1413,7 +1427,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
                 work::apply_places(tx, session.pk, found)?;
             }
             ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
-            if let Some((from, _)) = &session.output.whole_intervals {
+            if let Some((from, _, _)) = &session.output.whole_intervals {
                 // The stored intervals are no longer those these states emitted.
                 tx.prepare_cached(
                     "DELETE FROM summary_resume WHERE session_pk = ?1 AND after < ?2",
@@ -1582,7 +1596,7 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, &span.0, &span.1)?;
         let (first, intervals, links) = match &output.whole_intervals {
-            Some((_, whole)) => (0, whole, &[][..]),
+            Some((_, first, changed)) => (*first, changed, &[][..]),
             None => (
                 output.interval_first,
                 &output.intervals,
