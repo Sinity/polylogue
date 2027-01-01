@@ -1778,3 +1778,92 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     drop(reader);
     unusual(false);
 }
+
+#[test]
+fn outcomes_skip_error_rows_only_when_the_whole_window_is_selected() {
+    let mut w = WriterArchive::new();
+    let id = "claude-code:whole";
+    let command = "x".repeat(1024);
+    let mut calls = vec![(command.as_str(), Some(0)); 1536];
+    for i in (0..calls.len()).step_by(10) {
+        calls[i].1 = Some(1);
+    }
+    calls[2].1 = None;
+    w.write_session(
+        session(id),
+        shell_runs(id, "claude-code:whole-run", T0, &calls),
+    );
+    let other = "claude-code:late";
+    w.write_session(
+        session(other),
+        shell_runs(
+            other,
+            "claude-code:late-run",
+            T0 + 1400,
+            &[("late", Some(1))],
+        ),
+    );
+    w.writer.stop();
+    let pk = w.session_pk(id);
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // Inactive and script-run calls still count. Unexpected outcomes and
+    // stored reasons use the same classification as a one-session read.
+    db.execute_batch(
+        "UPDATE message SET on_active_path=0;
+         UPDATE tool_call SET run_by_script=1,action='code';
+         UPDATE tool_call SET outcome='unfamiliar' WHERE call_id='claude-code:whole-run-t3';
+         UPDATE tool_call SET outcome_reason='no_result' WHERE outcome='unknown';",
+    )
+    .unwrap();
+    let run = |stored, until| {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE measure_member(pk INTEGER PRIMARY KEY) STRICT;
+             INSERT INTO measure_member SELECT pk FROM session WHERE id='claude-code:whole';",
+            )
+            .unwrap();
+        let selection = Selection {
+            members: if stored {
+                super::Members::Stored
+            } else {
+                super::Members::Query("SELECT pk FROM temp.measure_member", &[])
+            },
+            since: Some(T0),
+            until: Some(until),
+            ..Selection::default()
+        };
+        reader.take_page_reads().unwrap();
+        let (answer, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            tool_calls::outcomes(&reader, &selection).unwrap()
+        });
+        (answer, steps, reader.take_page_reads().unwrap())
+    };
+    for size in [1400, 1536] {
+        let until = T0 + size;
+        let (actual, steps, pages) = run(true, until);
+        let (baseline, direct, reads) = run(false, until);
+        let mut one = Selection::one(pk);
+        one.since = Some(T0);
+        one.until = Some(until);
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let expected = tool_calls::outcomes(&reader, &one).unwrap();
+        assert_eq!(expected.unknown, 1);
+        assert_eq!(expected.no_result, 1);
+        assert_eq!(baseline, expected);
+        assert_eq!(actual, expected);
+        eprintln!(
+            "{size} calls: original {direct} steps/{reads} pages, planned {steps} steps/{pages} pages"
+        );
+        if size == 1400 {
+            assert!(pages * 2 < reads, "{pages} vs {reads}");
+        } else {
+            // The one omitted failure comes after the prefix probe.
+            assert_eq!(actual.error, 154);
+        }
+    }
+}
