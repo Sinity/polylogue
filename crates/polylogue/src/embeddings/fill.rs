@@ -218,6 +218,12 @@ impl<'a> Sender<'a> {
     /// Sends every chunk along its route ([`Provider::routes`]): free
     /// tokens of either model before any paid one.
     pub(crate) fn send(&mut self, pending: Vec<Pending>) -> Result<(), EmbedError> {
+        // A missing startup credential cannot be retried. Check only
+        // when there is work, before reserving tokens or counting a send.
+        if self.provider.calls && self.provider.kind == ProviderKind::Voyage && !pending.is_empty()
+        {
+            self.provider.voyage_key()?;
+        }
         if self.provider.models.len() == 1 {
             return self.send_along(&self.provider.routes(false), &pending);
         }

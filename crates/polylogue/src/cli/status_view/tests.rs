@@ -1085,7 +1085,7 @@ fn the_reason_survives_narrow_and_redirected_status_once() {
                 && !text.contains("example-09"),
             "{text}"
         );
-        assert!(text.contains("--details"));
+        assert_eq!(text.matches("--details").count(), 1);
     }
     let full = render(
         &status,

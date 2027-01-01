@@ -62,15 +62,16 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
         );
         out.push('\n');
     }
+    let mut more = false;
     let sections = [
         ("NOW", now(status, view)),
         (
             "PROBLEMS",
             problems.map(|problem| view.warning(problem)).collect(),
         ),
-        ("ARCHIVE", archive(status, view)),
-        ("FILES", files(status, view)),
-        ("SOURCES", sources(status, view)),
+        ("ARCHIVE", archive(status, view, &mut more)),
+        ("FILES", files(status, view, &mut more)),
+        ("SOURCES", sources(status, view, &mut more)),
         ("RUNNING", running(status, view)),
         ("NOTICES", notices(status, view)),
         ("RULES", rules(status, view)),
@@ -103,7 +104,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 })
                 .unwrap_or_default(),
         ),
-        ("FAULTS", capture_faults(status, view)),
+        ("FAULTS", capture_faults(status, view, &mut more)),
         (
             "READERS",
             if view.details {
@@ -160,6 +161,14 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                     )
                 })
                 .collect(),
+        ),
+        (
+            "MORE",
+            if more {
+                vec!["polylogue status --details".into()]
+            } else {
+                Vec::new()
+            },
         ),
     ];
     for (label, lines) in sections {
@@ -443,7 +452,7 @@ fn rate_words(rate: f64, unit: Unit) -> String {
     }
 }
 
-fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn archive(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(store) = &status.store {
         // Logical sessions lead; the physical sessions (subagents, forks,
@@ -564,10 +573,8 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
             ));
         }
         if !view.details && models.len() > 3 {
-            lines.push(format!(
-                "  {} more price gaps in `polylogue status --details`",
-                models.len() - 3
-            ));
+            *more = true;
+            lines.push(format!("  {} more price gaps", models.len() - 3));
         }
     }
     if let Some(vectors) = &status.vectors {
@@ -654,7 +661,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// What happened to every stored file: parsed into sessions, being read, the
 /// side files tools write beside their sessions by origin and kind, files
 /// of tools with no reader yet, and those that could not be read.
-fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn files(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     let Some(files) = &status.files else {
         return Vec::new();
     };
@@ -739,10 +746,8 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         origins.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
         if !view.details && origins.len() > 3 {
-            lines.push(format!(
-                "  {} origins · largest three below · see --details",
-                origins.len()
-            ));
+            *more = true;
+            lines.push(format!("  {} origins · largest three below", origins.len()));
             origins.truncate(3);
         }
         for (origin, n, kinds) in origins {
@@ -1037,7 +1042,7 @@ fn pending(status: &Answer) -> Vec<String> {
 
 /// Observation time is on the capture clock. Indexed activity is a
 /// transcript time, not the commit time or a measure of processing delay.
-fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn origin_activity(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     let mut counts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     if let Some(files) = &status.files {
         for row in &files.counts {
@@ -1079,8 +1084,9 @@ fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
             .count();
         origins.truncate(affected.max(3));
         if origins.len() < total {
+            *more = true;
             lines.push(format!(
-                "{} of {total} origins shown · failures first · see --details",
+                "{} of {total} origins shown · failures first",
                 origins.len()
             ));
         }
@@ -1111,7 +1117,7 @@ fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// line naming the walk, then one per root with the origins whose files it
 /// collected, its state, and its files collected, ignored by reason and
 /// unrecognized.
-fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn sources(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     use crate::protocol::status::{SourceCoverage, SourceWalks};
     use polylogue_model::capture::{Accessibility, Classification};
     let mut lines = Vec::new();
@@ -1171,8 +1177,9 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             });
         }
         if !view.details && contact.problems.len() > 1 {
+            *more = true;
             lines.push(format!(
-                "  {} recent extension problems, latest below · see --details",
+                "  {} recent extension problems, latest below",
                 contact.problems.len()
             ));
         }
@@ -1197,7 +1204,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         if !source.watching {
             lines.push("Live source capture disabled".into());
         }
-        lines.extend(origin_activity(status, view));
+        lines.extend(origin_activity(status, view, more));
         if matches!(source.walks, SourceWalks::NotObserved) {
             lines.push("No source walk recorded".into());
         }
@@ -1225,10 +1232,8 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             walked
         }));
         if !view.details {
-            lines.push(format!(
-                "{} watched roots · inventory in `polylogue status --details`",
-                coverage.roots.len()
-            ));
+            *more = true;
+            lines.push(format!("{} watched roots", coverage.roots.len()));
         }
         for root in &coverage.roots {
             if !view.details
@@ -1344,7 +1349,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-fn capture_faults(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn capture_faults(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
     use polylogue_store::CaptureFaultCategory;
     let Some(store) = &status.store else {
         return Vec::new();
@@ -1353,8 +1358,9 @@ fn capture_faults(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines = Vec::new();
     if !view.details && faults.len() > 3 {
         faults.sort_by_key(|fault| std::cmp::Reverse(fault.count));
+        *more = true;
         lines.push(format!(
-            "{} recorded faults · largest three groups · see --details",
+            "{} recorded faults · largest three groups",
             count_words(faults.iter().map(|fault| fault.count).sum())
         ));
         faults.truncate(3);
