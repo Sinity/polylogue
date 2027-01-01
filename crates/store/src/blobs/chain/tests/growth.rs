@@ -388,3 +388,47 @@ fn reading_disjoint_slices_of_a_shared_blob() {
         ],
     );
 }
+
+#[test]
+fn checking_a_tail_skips_blob_lookups_for_old_extents() {
+    let count = 16384;
+    let length = count * PIECE as u64;
+    let w = Fixture::new(length);
+    // Each small append owns a blob. Keep the catalog larger than the
+    // normal 2 MiB page cache so an old lookup can displace a newer one.
+    let bytes: Vec<_> = (0..count).flat_map(piece).collect();
+    w.add_group(
+        bytes
+            .chunks_exact(PIECE)
+            .enumerate()
+            .map(|(i, part)| ((i * PIECE) as u64, PIECE as u64, 0, part)),
+    );
+    let measure = |start| {
+        let conn = extents::open(&w.catalog()).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        let chain = StoredChain::open_on(conn, &w.catalog(), "input", 1, start..length).unwrap();
+        let pages = crate::memory::take_page_reads(
+            &chain
+                .extents
+                .as_ref()
+                .unwrap()
+                .connection()
+                .as_ref()
+                .unwrap()
+                .conn,
+        )
+        .unwrap();
+        assert_eq!(
+            chain.read_range(&w.store, length - 4096, length).unwrap(),
+            &bytes[bytes.len() - 4096..]
+        );
+        (chain, pages)
+    };
+    let (_, whole) = measure(0);
+    let (tail, suffix) = measure(length - 4096);
+    eprintln!("checked catalog pages: {whole} whole, {suffix} tail");
+    assert!(suffix * 4 < whole, "{whole} whole, {suffix} tail");
+    assert!(tail.read_range(&w.store, 0, 1).is_err());
+    let wider = tail.covering_from(0).unwrap();
+    assert_eq!(wider.read_range(&w.store, 0, 1).unwrap(), bytes[..1]);
+}
