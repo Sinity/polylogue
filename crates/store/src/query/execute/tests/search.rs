@@ -1266,6 +1266,34 @@ fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
 /// each plan is its own statement returning the rows, ranks and order of a
 /// reference that ranks every hit at once.
 #[test]
+fn an_empty_ranked_page_checks_remaining_hits_before_expanding_shared_texts() {
+    for output in [true, false] {
+        let mut fixture = many_hits(32, output);
+        shared_body_outside_scope(&mut fixture, "needle token000032", output, 16);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let query = if output {
+            "messages where id:test:absent output:needle"
+        } else {
+            "messages where id:test:absent needle"
+        };
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let search = program.statements.search.as_ref().unwrap();
+        // One posting per distinct output, one per prose occurrence.
+        let hits = if output { 33 } else { 49 };
+        for prefix in [1, hits - 1, hits] {
+            let mut params = program.params.clone();
+            params.push(crate::SqlValue::Int(prefix));
+            assert!(reader.query(&search.by_index, &params).unwrap().is_empty());
+            assert_eq!(
+                reader.query(&search.more, &params).unwrap().is_empty(),
+                prefix == hits
+            );
+        }
+    }
+}
+
+#[test]
 fn a_search_runs_each_plan_as_its_own_statement() {
     for (shared, query, plan) in [
         (

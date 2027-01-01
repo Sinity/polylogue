@@ -239,13 +239,20 @@ impl Compiler<'_> {
                 source.at
             ));
         }
+        let by_index = keys(&with(&indexed), None, Some(&boundary));
+        // Keep definitions referenced by conditions pushed into the postings.
+        indexed.drain(leg.ctes.clone());
         TextSearch {
             index: leg.index,
             expression: leg.expression.clone(),
-            by_index: keys(&with(&indexed), None, Some(&boundary)),
+            by_index,
+            // An empty filtered page has no row to carry the boundary.
+            // We only need to know whether the prefix exhausted the hits.
+            // Use the same postings before expansion, without scoring again.
             more: format!(
-                "{}SELECT 1 FROM {prefix} LIMIT 1 OFFSET {input}",
-                with(&indexed)
+                "{}SELECT 1 FROM ({}) LIMIT 1 OFFSET {input}",
+                with(&indexed),
+                leg.hits("", false, None)
             ),
             scope: search_scope.map(|search_scope| {
                 let scoped = |rows| self.scoped_ctes(scope, leg, search_scope, rows);
