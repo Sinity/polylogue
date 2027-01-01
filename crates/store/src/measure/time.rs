@@ -421,12 +421,18 @@ impl Prefix {
         self.tool_sum_ms += spans.iter().map(|(a, b)| b - a).sum::<i64>();
         clustered.extend(spans.iter().copied());
         self.tool_union_ms += union_ms(spans);
-        self.active = merge(
-            std::mem::take(&mut self.active)
-                .into_iter()
-                .chain(clustered.iter().copied()),
-        );
-        self.clustered_ms += union_ms(clustered);
+        // A replay starts empty. Use the same disjoint runs for its
+        // duration and its stored activity. A resumed prefix still adds
+        // only the duration of this batch.
+        coalesce(&mut clustered);
+        self.clustered_ms += clustered.iter().map(|(a, b)| b - a).sum::<i64>();
+        if let Some(&(first, _)) = clustered.first() {
+            let overlaps = self.active.last().is_some_and(|&(_, end)| end >= first);
+            self.active.extend(clustered);
+            if overlaps {
+                coalesce(&mut self.active);
+            }
+        }
         if let Some((a, b)) = last_before.or(self.first).zip(self.last) {
             self.add_parties(split(a, b, &intervals, &waiting));
         }
@@ -524,40 +530,30 @@ impl Prefix {
     }
 }
 
-/// Sorted, disjoint intervals covering the positive-length ones given.
-pub(crate) fn merge(intervals: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
-    let mut intervals: Vec<_> = intervals.into_iter().filter(|(a, b)| b > a).collect();
+/// Retain sorted, disjoint runs covering every positive interval.
+fn coalesce(intervals: &mut Vec<(i64, i64)>) {
+    intervals.retain(|(a, b)| b > a);
     intervals.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
-    for (a, b) in intervals {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    intervals.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    merged
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 fn union_ms(mut intervals: Vec<(i64, i64)>) -> i64 {
-    intervals.sort_unstable();
-    let mut total = 0;
-    let mut end = None;
-    for (a, b) in intervals {
-        if b <= a {
-            continue;
-        }
-        total += (b - a.max(end.unwrap_or(a))).max(0);
-        end = Some(end.map_or(b, |e: i64| e.max(b)));
-    }
-    total
+    coalesce(&mut intervals);
+    intervals.iter().map(|(a, b)| b - a).sum()
 }
 
-#[derive(Default)]
-struct Changes {
-    tool_start: Vec<usize>,
-    tool_end: Vec<usize>,
-    wait_start: Vec<Party>,
-    wait_end: Vec<Party>,
+enum Boundary {
+    ToolStart(usize),
+    ToolEnd(usize),
+    WaitStart(Party),
+    WaitEnd(Party),
+    Limit,
 }
 
 /// Sweep interval boundaries once; tools take priority over waiting intervals.
@@ -567,68 +563,78 @@ fn split(
     tools: &[(i64, i64, String)],
     waiting: &[(i64, i64, Party)],
 ) -> Vec<PartyTime> {
-    let mut points = BTreeMap::<i64, Changes>::new();
-    points.entry(first).or_default();
-    points.entry(last).or_default();
+    let mut points = Vec::new();
+    points.push((last.max(first), Boundary::Limit));
     for (i, (a, b, _)) in tools.iter().enumerate() {
         let (a, b) = ((*a).max(first), (*b).min(last));
         if b > a {
-            points.entry(a).or_default().tool_start.push(i);
-            points.entry(b).or_default().tool_end.push(i);
+            points.push((a, Boundary::ToolStart(i)));
+            points.push((b, Boundary::ToolEnd(i)));
         }
     }
     for (a, b, party) in waiting {
         let (a, b) = ((*a).max(first), (*b).min(last));
         if b > a {
-            points.entry(a).or_default().wait_start.push(*party);
-            points.entry(b).or_default().wait_end.push(*party);
+            points.push((a, Boundary::WaitStart(*party)));
+            points.push((b, Boundary::WaitEnd(*party)));
         }
     }
-    let mut totals = BTreeMap::<(Party, String), i64>::new();
+    points.sort_unstable_by_key(|point| point.0);
+    let mut totals = BTreeMap::<(Party, &str), i64>::new();
     for party in [Party::Model, Party::Human, Party::Unattributed] {
-        totals.insert((party, String::new()), 0);
+        totals.insert((party, ""), 0);
     }
     let mut active_tools = BTreeSet::<usize>::new();
     let mut active_wait = BTreeMap::<Party, usize>::new();
     let mut previous = first;
     for (at, change) in points {
-        let ms = at - previous;
-        if !active_tools.is_empty() {
-            let n = active_tools.len() as i64;
-            for (rank, &i) in active_tools.iter().enumerate() {
-                *totals.entry((Party::Tool, tools[i].2.clone())).or_default() +=
-                    ms / n + i64::from((rank as i64) < ms % n);
-            }
-        } else {
-            let party = if active_wait.values().sum::<usize>() == 1 {
-                *active_wait.keys().next().unwrap()
+        // A tie changes the active set without dividing time again.
+        if at != previous {
+            let ms = at - previous;
+            if !active_tools.is_empty() {
+                let n = active_tools.len() as i64;
+                for (rank, &i) in active_tools.iter().enumerate() {
+                    *totals
+                        .entry((Party::Tool, tools[i].2.as_str()))
+                        .or_default() += ms / n + i64::from((rank as i64) < ms % n);
+                }
             } else {
-                Party::Unattributed
-            };
-            *totals.entry((party, String::new())).or_default() += ms;
+                let party = if active_wait.values().sum::<usize>() == 1 {
+                    *active_wait.keys().next().unwrap()
+                } else {
+                    Party::Unattributed
+                };
+                *totals.entry((party, "")).or_default() += ms;
+            }
+            previous = at;
         }
-        for i in change.tool_end {
-            active_tools.remove(&i);
-        }
-        for i in change.tool_start {
-            active_tools.insert(i);
-        }
-        for party in change.wait_end {
-            if let Some(n) = active_wait.get_mut(&party) {
+        match change {
+            Boundary::ToolStart(i) => {
+                active_tools.insert(i);
+            }
+            Boundary::ToolEnd(i) => {
+                active_tools.remove(&i);
+            }
+            Boundary::WaitStart(party) => *active_wait.entry(party).or_default() += 1,
+            Boundary::WaitEnd(party) => {
+                let n = active_wait
+                    .get_mut(&party)
+                    .expect("positive waiting interval");
                 *n -= 1;
                 if *n == 0 {
                     active_wait.remove(&party);
                 }
             }
+            Boundary::Limit => {}
         }
-        for party in change.wait_start {
-            *active_wait.entry(party).or_default() += 1;
-        }
-        previous = at;
     }
     totals
         .into_iter()
-        .map(|((party, key), ms)| PartyTime { party, key, ms })
+        .map(|((party, key), ms)| PartyTime {
+            party,
+            key: key.to_owned(),
+            ms,
+        })
         .collect()
 }
 
@@ -1019,7 +1025,7 @@ pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Togeth
                 }
             }
             together.summed_ms = intervals.iter().map(|(a, b)| b - a).sum();
-            together.active_ms = merge(intervals).iter().map(|(a, b)| b - a).sum();
+            together.active_ms = union_ms(intervals);
             together.overlap_ms = together.summed_ms - together.active_ms;
             Ok(together)
         })

@@ -191,6 +191,54 @@ fn tool_intervals_extend_clusters_and_share_overlap() {
 }
 
 #[test]
+fn active_runs_merge_nested_adjacent_and_bridged_intervals() {
+    let mut runs = vec![
+        (9, 12),
+        (1, 6),
+        (2, 4),
+        (5, 9),
+        (12, 12),
+        (15, 13),
+        (13, 14),
+    ];
+    coalesce(&mut runs);
+    assert_eq!(runs, [(1, 12), (13, 14)]);
+    runs.push((8, 13));
+    coalesce(&mut runs);
+    assert_eq!(runs, [(1, 14)]);
+}
+
+#[test]
+fn tied_boundaries_split_remainders_in_call_order_and_clip_waits() {
+    // At 3 both tools end and two begin. The odd millisecond goes
+    // to the first call in each pair, independent of boundary order.
+    let tools = [
+        (-1, 3, "z".into()),
+        (0, 3, "a".into()),
+        (3, 6, "a".into()),
+        (3, 6, "b".into()),
+        (6, 6, "ignored".into()),
+    ];
+    let waiting = [
+        (2, 6, Party::Human),
+        (6, 9, Party::Human),
+        (7, 8, Party::Human),
+        (9, 15, Party::Model),
+    ];
+    let rows = split(0, 10, &tools, &waiting);
+    assert_eq!(party(&rows, "human"), 2);
+    assert_eq!(party(&rows, "unattributed"), 1);
+    assert_eq!(party(&rows, "model"), 1);
+    let per_tool: Vec<_> = rows
+        .iter()
+        .filter(|row| row.party == Party::Tool)
+        .map(|row| (row.key.as_str(), row.ms))
+        .collect();
+    assert_eq!(per_tool, [("a", 3), ("b", 1), ("z", 2)]);
+    assert!(split(7, 7, &tools, &waiting).iter().all(|row| row.ms == 0));
+}
+
+#[test]
 fn party_times_sum_to_wall_for_overlapping_intervals() {
     for start in 0..8 {
         for end in start..9 {

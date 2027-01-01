@@ -406,7 +406,9 @@ The clustered intervals themselves are stored per session (`session_active`, sor
 **Where the time went.** The stored `session_party_time` rows allocate
 each millisecond of `wall_ms` once. Concurrent tools divide each shared
 segment equally, with any remaining milliseconds assigned in transcript
-order. A shell pipeline or compound command gets one key for the whole
+order. A segment ends whenever a tool or wait starts or stops. Changes
+at the same instant share one boundary. A shell pipeline or compound
+command gets one key for the whole
 call, such as `cd && cargo test`. Other tools use the action as their key.
 
 Outside tools a single observed wait contributes to `model` or `human`.
