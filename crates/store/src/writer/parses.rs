@@ -62,7 +62,7 @@ pub(crate) struct ChangedNames {
     /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
-    /// Directories whose statements changed.
+    /// Directories affected by changed statements, including outside descendants' ancestors.
     pub directories: BTreeSet<String>,
     /// Event IDs whose only change is statements from inputs that stated
     /// nothing for them before, with those statements' rows. Their

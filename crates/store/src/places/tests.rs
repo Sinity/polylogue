@@ -1024,3 +1024,79 @@ fn worked_membership_dates_the_start_and_the_call_separately() {
     assert_eq!(ids(&w, "project:old"), ["both"]);
     assert_eq!(ids(&w, "project:new"), ["both", "call"]);
 }
+
+#[test]
+fn unchanged_observations_and_named_children_do_not_reread_a_shared_checkout() {
+    fn cost(n: i64) -> (u64, u64) {
+        let mut w = WriterArchive::new();
+        let checkout = holds("https://example.org/op/a", None);
+        lookups(&mut w, vec![dated("/w", 2, checkout.clone())]);
+        w.writer.stop();
+        let db = crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let input: i64 = tx
+            .query_row("SELECT input_pk FROM directory_statement", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut changed = std::collections::BTreeSet::new();
+        for chain in 10..10 + n {
+            super::state(
+                &tx,
+                &dated("/w", 2, checkout.clone()),
+                (input, chain),
+                &mut changed,
+            )
+            .unwrap();
+        }
+        let mut range = dated("/w", 0, checkout.clone());
+        range.until = Timestamp::from_unix_ms(YEAR + 10 * DAY);
+        super::state(&tx, &range, (input, 5), &mut changed).unwrap();
+        super::compose(&tx, &changed).unwrap();
+        let apply = |s: DirectoryStatement| {
+            crate::fixture::steps(&*tx, |_| {
+                let mut affected = std::collections::BTreeSet::new();
+                super::state(&tx, &s, (input, 5), &mut affected).unwrap();
+                super::compose(&tx, &affected).unwrap();
+            })
+            .1
+        };
+        let same = apply(dated("/w", 7, checkout.clone()));
+        let child = apply(dated("/w/sub", 4, checkout.clone()));
+        apply(dated("/w", -1, checkout.clone()));
+        apply(dated("/w", 11, checkout));
+        apply(dated("/w/sub", 20, DirectoryWas::Outside));
+        let before = ["/w", "/w/sub"].map(|p| super::stretches(&tx, p).unwrap());
+        super::compose_all(&tx).unwrap();
+        assert_eq!(
+            before,
+            ["/w", "/w/sub"].map(|p| super::stretches(&tx, p).unwrap())
+        );
+        assert_eq!(before[0][0].recorded, Some((YEAR - DAY, YEAR + 11 * DAY)));
+        (same, child)
+    }
+    let small = cost(8);
+    let large = cost(1024);
+    eprintln!("shared directory {small:?} -> {large:?}");
+    assert_eq!(small, large);
+}
+
+#[test]
+fn withdrawing_an_outside_observation_reopens_the_parent_checkout() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![dated("/w", 1, holds("https://example.org/op/a", None))],
+    );
+    let sql = "SELECT * FROM checkout WHERE path='/w' ORDER BY ordinal";
+    let before = w.rows(sql);
+    assert!(!before.is_empty());
+    let child = || session("child", "/w/sub", 4);
+    let messages = || vec![asks("prompt", "child", 4)];
+    w.directories = vec![dated("/w/sub", 4, DirectoryWas::Outside)];
+    w.write_session(child(), messages());
+    assert_ne!(w.rows(sql), before);
+    w.reparse_session("input-child", child(), messages());
+    assert_eq!(w.rows(sql), before);
+}

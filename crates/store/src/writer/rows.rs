@@ -276,7 +276,6 @@ impl Pending {
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;
         }
-        crate::places::compose(tx, &std::mem::take(&mut touched.directories))?;
         super::session_rows::fold_order(tx, touched)?;
         super::session_rows::validate_sparse(tx, touched)
     }
@@ -284,8 +283,9 @@ impl Pending {
     pub fn merge(&mut self, unit: Self) {
         debug_assert_eq!(self.names.storing, unit.names.storing);
         if self.names.storing {
-            // After per-unit validation only releases need to cross
-            // units. The final pass derives every projection from storage.
+            // Session projections wait until the end of the fill. Directory
+            // changes and releases still settle with this transaction.
+            self.names.directories.extend(unit.names.directories);
             self.names.released_texts.extend(unit.names.released_texts);
             self.names
                 .released_groups
@@ -307,6 +307,7 @@ impl Pending {
         tx: &Connection,
         foreground: &HashSet<i64>,
     ) -> Result<(u64, std::collections::BTreeSet<i64>)> {
+        crate::places::compose(tx, &self.names.directories)?;
         let counter = self.names.counter;
         let context = super::session_rows::Context {
             tx,
@@ -353,4 +354,48 @@ fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn directory_changes_settle_once_for_all_units_of_an_unread_fill() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use polylogue_model::{DirectoryStatement, RepositoryIdentity};
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 0, 1000, "text"));
+    w.writer.stop();
+    let db =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    let input: i64 = tx
+        .query_row("SELECT pk FROM input_key LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    let mut batch = Pending::default();
+    batch.names.storing = true;
+    let revision = || crate::meta_get(&tx, crate::places::REVISION).unwrap();
+    let before = revision();
+    for chain in 1..=4 {
+        let mut unit = Pending::default();
+        unit.names.storing = true;
+        let statement = DirectoryStatement::inside(
+            "/work",
+            Timestamp::from_unix_ms(chain),
+            RepositoryIdentity::of_remote("https://example.org/op/a"),
+        );
+        crate::places::state(&tx, &statement, (input, chain), &mut unit.names.directories).unwrap();
+        unit.finish_chains(&tx).unwrap();
+        batch.merge(unit);
+    }
+    assert_eq!(revision(), before);
+    assert_eq!(batch.names.directories.len(), 1);
+    batch.finish(&tx, &HashSet::new()).unwrap();
+    assert_ne!(revision(), before);
+    assert_eq!(
+        tx.query_row(
+            "SELECT record_from, record_until FROM checkout WHERE path='/work'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (1, 4)
+    );
 }
