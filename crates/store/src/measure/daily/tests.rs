@@ -108,6 +108,13 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     let mut sparse = prose("sparse", 0, start, "first");
     sparse.extend(prose("sparse", 1, boundary + 86_400_000, "third"));
     w.write("sparse", sparse);
+    // The middle day's first instant is a real observation in this session.
+    let mut three = prose("three", 0, start, "first");
+    three.extend(prose("three", 1, boundary, "middle"));
+    three.extend(
+        (2..514).flat_map(|i| prose("three", i, boundary + 86_400_000 + i64::from(i), "third")),
+    );
+    w.write("three", three);
     w.writer.summarize().unwrap();
     w.writer.stop();
     let pool = w.reads().unwrap();
@@ -120,9 +127,9 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     let mut all = Selection::default().for_origin("claude-code");
     all.since = Some(at("2026-06-01T00:00:00Z"));
     let expected = vec![
-        ("2026-10-24".into(), 2),
-        ("2026-10-25".into(), 1),
-        ("2026-10-26".into(), 1),
+        ("2026-10-24".into(), 3),
+        ("2026-10-25".into(), 2),
+        ("2026-10-26".into(), 2),
     ];
     let (summarized, fast) = run(&all);
     assert_eq!(summarized.days, expected);
@@ -141,6 +148,25 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     let (clipped, clipped_steps) = run(&window);
     assert_eq!(clipped.days, [("2026-10-24".into(), 1)]);
     let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // Move one ordering hint off the true middle day and a different
+    // session's hint into its gap. Neither can change which days count.
+    let three = Selection::one(w.session_pk("claude-code:three"));
+    let (observed, seeks) = run(&three);
+    for (name, recorded, ordered) in [("three", boundary, start), ("sparse", start, boundary)] {
+        db.execute(
+            "UPDATE message SET session_order=?1 WHERE session_pk=?2 AND at=?3",
+            rusqlite::params![
+                polylogue_model::session_order::message_order(Some(ordered), "hint", 0, 0),
+                w.session_pk(&format!("claude-code:{name}")),
+                recorded
+            ],
+        )
+        .unwrap();
+    }
+    let (reordered, scan) = run(&three);
+    assert_eq!(observed, reordered);
+    assert!(seeks * 4 < scan, "{seeks} vs {scan}");
+    assert_eq!(run(&all).0, summarized);
     // A conservative end can reach the next day without any message
     // starting there. The lower bound still witnesses the first day.
     db.execute(

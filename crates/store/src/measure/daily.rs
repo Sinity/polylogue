@@ -143,6 +143,45 @@ fn logical_roots(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+type SessionsByDay = BTreeMap<jiff::civil::Date, std::collections::HashSet<i64>>;
+
+/// Both endpoints are observed inside the selection. Stop at the first
+/// unproven day. Earlier hits remain valid if the caller also reads the
+/// rows, and sets count them once.
+fn occupied_days(
+    sessions: &mut SessionsByDay,
+    witness: &mut rusqlite::Statement<'_>,
+    pk: i64,
+    day: &DaySetting,
+    mut date: jiff::civil::Date,
+    last: jiff::civil::Date,
+) -> Result<bool> {
+    use polylogue_model::session_order::time_prefix;
+    while date < last {
+        sessions.entry(date).or_default().insert(pk);
+        let Ok(next) = date.tomorrow() else {
+            return Ok(false);
+        };
+        if next == last {
+            sessions.entry(last).or_default().insert(pk);
+            return Ok(true);
+        }
+        let Ok(range) = day.day(next) else {
+            return Ok(false);
+        };
+        let a = range.start.as_millisecond();
+        let b = range.end.as_millisecond();
+        if !witness.query_row(
+            rusqlite::params![pk, time_prefix(a), time_prefix(b), a, b],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        date = next;
+    }
+    Ok(false)
+}
+
 /// A stored lower bound is an observed start. The upper bound is also
 /// observed for exact spans, but can include the rest of a time bucket
 /// for an uncertain window. Count a day only with an observed witness.
@@ -161,21 +200,29 @@ fn session_days(
     let (condition, params) = membership.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let mut statement = conn.prepare(&format!(
-        "SELECT s.pk, CASE WHEN {} THEN b.value END, b.field IS 'own_span'
+        "SELECT s.pk, {}, b.value, b.field IS 'own_span'
          FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
          WHERE {condition}",
         session_sql::current("s", "values")
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(i64, Option<String>, bool)>::try_from(r)
+        <(i64, bool, Option<String>, bool)>::try_from(r)
     })?;
-    let mut sessions: BTreeMap<_, std::collections::HashSet<i64>> = BTreeMap::new();
+    let mut sessions = SessionsByDay::new();
+    // Order time is only a seek hint. A hit must also have a recorded
+    // time on that day and belong to the same population as the fallback.
+    let mut witness = conn.prepare(&format!(
+        "SELECT EXISTS(SELECT 1 FROM message m INDEXED BY message_session
+         WHERE m.session_pk=?1 AND m.session_order>=?2 AND m.session_order<?3
+           AND m.at>=?4 AND m.at<?5 AND {})",
+        population("sessions")
+    ))?;
     let mut unresolved = Vec::new();
     for row in rows {
-        let (pk, span, exact) = row?;
-        if let Some(span) = span
-            && !selection.undated
-        {
+        let (pk, current, span, exact) = row?;
+        if current && !selection.undated {
+            // A current fold with no range saw no dated own message.
+            let Some(span) = span else { continue };
             let [lo, hi]: [i64; 2] = serde_json::from_str(&span)?;
             if selection.since.is_some_and(|from| hi < from)
                 || selection.until.is_some_and(|end| lo >= end)
@@ -194,9 +241,14 @@ fn session_days(
             if first || last {
                 let left = crate::calendar::date(day, start)?;
                 let right = crate::calendar::date(day, stop)?;
-                if left == right || (first && last && left.tomorrow().ok() == Some(right)) {
+                if left == right {
                     sessions.entry(left).or_default().insert(pk);
-                    sessions.entry(right).or_default().insert(pk);
+                    continue;
+                }
+                if first
+                    && last
+                    && occupied_days(&mut sessions, &mut witness, pk, day, left, right)?
+                {
                     continue;
                 }
             }
