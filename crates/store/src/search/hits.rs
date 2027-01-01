@@ -104,26 +104,47 @@ impl Reader<'_> {
         first_page: impl FnOnce() -> Result<bool>,
     ) -> Result<SearchDriver> {
         let conn = self.conn()?;
-        // Every block holding a matching text, read from the index on
-        // block texts alone: counting them must stay cheaper than the plan
-        // it chooses, so no block or message row is read to drop the few
-        // occurrences the search itself will not use.
-        let mut indexed = conn.prepare_cached(&match index {
+        // A common output term can decide the plan from sequential postings
+        // alone. Do not seek into block_text for every matching text unless
+        // we exhaust the distinct texts before the comparison is decided.
+        // Pending removals can overestimate the cost of the index plan, just
+        // as in prose. Only the chosen plan determines membership and score.
+        let mut postings = conn.prepare_cached(&match index {
             SnippetIndex::Prose => format!("SELECT 1 FROM {}(?1)", super::prose::table::NAME),
-            SnippetIndex::Output => format!(
-                "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
-                matching_texts("?1", fts)
-            ),
+            SnippetIndex::Output => matching_texts("?1", fts),
         })?;
-        let mut index_rows = indexed.query([fts])?;
-        let mut occurrences = 0u64;
+        let mut expanded = (index == SnippetIndex::Output)
+            .then(|| {
+                conn.prepare_cached(&format!(
+            "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
+            matching_texts("?1", fts)
+        ))
+            })
+            .transpose()?;
+        let mut rows = postings.query([fts])?;
+        let mut occurrences = expanded.as_mut().map(|s| s.query([fts])).transpose()?;
+        let mut hits = 0u64;
+        let mut beyond = |bound: u64| -> Result<bool> {
+            while hits <= bound {
+                if rows.next()?.is_some() {
+                    hits += 1;
+                } else if hits > 0
+                    && let Some(expanded) = occurrences.take()
+                {
+                    // A shared text counts once for each block holding it.
+                    // Restart with the occurrence count, never add the two.
+                    rows = expanded;
+                    hits = 0;
+                } else {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
         // A rare index leg is cheaper to read directly than to establish a
         // scope's size, especially across rows with no in-scope blocks.
-        while occurrences <= SMALL_SCOPE {
-            if index_rows.next()?.is_none() {
-                return Ok(SearchDriver::Index);
-            }
-            occurrences += 1;
+        if !beyond(SMALL_SCOPE)? {
+            return Ok(SearchDriver::Index);
         }
         if recent {
             return Ok(SearchDriver::Recency);
@@ -141,18 +162,15 @@ impl Reader<'_> {
             blocks += 1;
         }
         // Both sources are substantial. A proven page ends the decision
-        // here. Otherwise continue the same two cursors, without restarting.
+        // here. Otherwise continue the comparison from these positions.
         if first_page()? {
             return Ok(SearchDriver::Index);
         }
         // Probe the two sources together, without keeping their prefixes.
         // A shared indexed text counts once for every block it expands to.
         loop {
-            while occurrences <= blocks.saturating_mul(SCOPE_ADVANTAGE) {
-                if index_rows.next()?.is_none() {
-                    return Ok(SearchDriver::Index);
-                }
-                occurrences += 1;
+            if !beyond(blocks.saturating_mul(SCOPE_ADVANTAGE))? {
+                return Ok(SearchDriver::Index);
             }
             if scope_rows.next()?.is_none() {
                 return Ok(SearchDriver::Scope);
