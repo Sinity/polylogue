@@ -171,6 +171,7 @@ fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
         long.append(&answer(&format!("a{n}"), "more"));
         let report = long.pass();
         assert_eq!(report.file_capture.provider_prefix_bytes, END);
+        assert_eq!(report.file_capture.prefix_stored_bytes, END);
         total.add(report);
         assert_eq!(total.prefix_bytes_by_origin["codex"], (n + 1) * END);
         assert_eq!(long.due_at(), Some(due), "a later append moves no deadline");
@@ -199,6 +200,7 @@ fn a_partial_record_longer_than_the_tail_starts_before_the_comparison() {
     long.append(remainder);
     let work = long.pass();
     assert_eq!(work.file_capture.provider_prefix_bytes, END);
+    assert_eq!(work.file_capture.prefix_stored_bytes, END);
     assert!(work.prefix_bytes_by_origin["codex"] > END);
     assert_eq!(long.chains(), 1);
     assert!(long.holds_the_file());

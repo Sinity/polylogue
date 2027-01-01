@@ -620,7 +620,7 @@ fn upgrade_tool_counts(unrelated: u32) -> u64 {
     read();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
     let versions = super::builtin_versions();
-    let prepared = super::Prepared::at(&index, 1, 16, &versions)
+    let prepared = super::Prepared::at(&index, 1, super::Allowance::Shared(16), &versions)
         .unwrap()
         .unwrap();
     assert!(prepared.tools_only);
@@ -631,7 +631,7 @@ fn upgrade_tool_counts(unrelated: u32) -> u64 {
     ] {
         index.execute_batch("SAVEPOINT partial").unwrap();
         index.execute(invalidate, []).unwrap();
-        let partial = super::Prepared::read(&index, 1, 16, &versions)
+        let partial = super::Prepared::read(&index, 1, super::Allowance::Shared(16), &versions)
             .unwrap()
             .unwrap();
         assert!(!partial.tools_only, "{invalidate}");
@@ -711,7 +711,7 @@ fn a_tool_counts_refresh_loses_to_a_concurrent_change() {
         .execute("DELETE FROM summary_state WHERE name='tool_counts'", [])
         .unwrap();
     super::mark(&index, 1, &super::Key::past_every_row(), None).unwrap();
-    let prepared = super::Prepared::at(&index, 1, 16, &versions)
+    let prepared = super::Prepared::at(&index, 1, super::Allowance::Shared(16), &versions)
         .unwrap()
         .unwrap();
     assert_eq!(prepared.token.marked, 0);
@@ -2282,4 +2282,85 @@ fn first_transcript_counts_each_input_that_states_a_message() {
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, [(1000, 2000), (1000, 3000)]);
+}
+
+/// A single session gets the entire batch even if it is oversized. Its
+/// admission should not read event payload rows that its suffix won't use.
+#[test]
+fn a_fold_alone_reserves_the_batch_without_reading_the_old_events() {
+    let mut w = WriterArchive::new();
+    w.events = (1..=1024)
+        .map(|n| event("claude-code:s", "queue", n, None))
+        .collect();
+    w.write("s", prose("s", 1, 2000, "question"));
+    w.write("other", prose("other", 1, 3000, "another question"));
+    w.writer.stop();
+    let index = crate::archive::open_write(&w.archive.index_db(), 16).unwrap();
+    let pk = w.session_pk("claude-code:s");
+    let other = w.session_pk("claude-code:other");
+    for id in [pk, other] {
+        super::mark(&index, id, &super::Key::past_every_row(), None).unwrap();
+    }
+    let budget = 32_768;
+    let pass = super::Pass::new(&super::VERSIONS).with_work_kib(budget);
+    let measure = |mut pending| {
+        crate::fixture::steps(&index, |_| {
+            pass.commit_batch(&index, &mut pending, false, &|| false)
+                .unwrap()
+        })
+    };
+    let (alone, small) = measure(std::collections::VecDeque::from([pk]));
+    let (sized, measured) = crate::fixture::steps(&index, |_| {
+        super::Prepared::at(
+            &index,
+            pk,
+            super::Allowance::Shared(budget),
+            &super::VERSIONS,
+        )
+        .unwrap()
+        .unwrap()
+    });
+    let (together, _) = measure(std::collections::VecDeque::from([pk, other]));
+    eprintln!("fold admission 1024 events {measured} measured vs {small} held alone VM steps");
+    assert_eq!(alone.kib, budget);
+    assert_eq!(alone.sessions.len(), 1);
+    assert_eq!(together.sessions.len(), 2);
+    assert!((1024..budget).contains(&sized.kib));
+    assert_eq!(together.sessions[0].kib, sized.kib);
+    assert!(together.kib > sized.kib);
+    assert!(small * 10 < measured);
+}
+
+#[test]
+fn triage_uses_one_command_history_for_open_and_longest_failures() {
+    use crate::session_sql::ROW_FACTS;
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..512 {
+        let (cmd, ok) = match n % 8 {
+            0 | 2 | 4 => ("cargo build", false),
+            6 => ("cargo build", true),
+            1 => ("cargo test", true),
+            3 | 5 => ("cargo test", false),
+            // Exit one means no match and cannot start another streak.
+            _ => ("rg needle", false),
+        };
+        messages.extend(bash("s", n, 1000 + i64::from(n) * 20, cmd, ok, "result"));
+    }
+    w.write("s", messages);
+    let pk = w.session_pk("claude-code:s");
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let scalar = format!("SELECT {}", ROW_FACTS.map(|(_, sql)| sql("?1")).join(", "));
+    let (before, separate) = crate::fixture::steps(&conn, |_| {
+        conn.query_row(&scalar, [pk], |row| {
+            Ok([row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+        })
+        .unwrap()
+    });
+    let (after, combined) =
+        crate::fixture::steps(&conn, |_| super::triage::facts(&conn, pk).unwrap().0);
+    eprintln!("triage 512 calls {separate} separate vs {combined} combined VM steps");
+    assert_eq!(before, [0, 0, 1, 3]);
+    assert_eq!(after, before);
+    assert!(combined < separate);
 }

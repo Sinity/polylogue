@@ -162,31 +162,41 @@ fn appends_to_a_long_file_compare_it_whole_only_as_it_grows() {
         let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.bytes_stored, bytes.len() as u64);
-        report.file_capture.prefix_bytes
+        (
+            report.file_capture.prefix_bytes,
+            report.file_capture.prefix_stored_bytes,
+        )
     };
     let first = line(0, 5 << 20);
-    assert_eq!(compared(&first), 0, "nothing is stored before the first");
+    assert_eq!(
+        compared(&first),
+        (0, 0),
+        "nothing is stored before the first"
+    );
     let small = line(1, 100);
-    assert_eq!(compared(&small), 4096, "the end alone");
-    assert_eq!(compared(&line(2, 100)), 4096);
+    assert_eq!(compared(&small), (4096, 4096), "the end alone");
+    assert_eq!(compared(&line(2, 100)), (4096, 4096));
     let stored = fs::metadata(w.file("long.jsonl")).unwrap().len();
     assert_eq!(
         compared(&line(3, 400 << 10)),
-        stored,
+        (stored, 0),
         "more than a sixteenth was added since the first comparison"
     );
-    assert_eq!(compared(&line(4, 100)), 4096);
+    assert_eq!(compared(&line(4, 100)), (4096, 4096));
 
     let length = fs::metadata(w.file("long.jsonl")).unwrap().len();
     drop((engine, _lock));
     let (mut engine, _lock) = w.engine(64 << 20);
     let restarted = engine.run_until_idle().unwrap();
     assert_eq!(restarted.file_capture.prefix_bytes, length, "all of it");
+    assert_eq!(restarted.file_capture.prefix_stored_bytes, 0);
     assert_eq!(restarted.bytes_stored, 0);
     drop((engine, _lock));
     let (mut engine, _lock) = w.engine(64 << 20);
     let again = engine.run_until_idle().unwrap();
     assert_eq!(again.file_capture.prefix_bytes, 0, "and only once");
+    assert_eq!(again.file_capture.prefix_stored_bytes, 0);
+    assert_eq!(again.bytes_read, 0);
 }
 
 /// A long file changed in its middle and then appended to is taken for an

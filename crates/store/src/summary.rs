@@ -650,7 +650,13 @@ impl<'a> Pass<'a> {
                 } else {
                     None
                 };
-                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib, self.versions)?
+                // Only a foreground request can still be deferred by size.
+                let allowance = if defer.is_some() {
+                    Allowance::Shared(self.work_kib)
+                } else {
+                    Allowance::Whole(self.work_kib)
+                };
+                let Some(prepared) = Prepared::read(&snapshot, pk, allowance, self.versions)?
                 else {
                     return Ok(false);
                 };
@@ -730,7 +736,12 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
-            let Some(prepared) = Prepared::at(read, pk, self.work_kib, self.versions)? else {
+            let allowance = if batch.sessions.is_empty() && pending.len() == 1 {
+                Allowance::Whole(self.work_kib)
+            } else {
+                Allowance::Shared(self.work_kib)
+            };
+            let Some(prepared) = Prepared::at(read, pk, allowance, self.versions)? else {
                 pending.pop_front();
                 continue;
             };
@@ -943,6 +954,14 @@ fn stored_versions(snapshot: &Connection, pk: i64) -> Result<HashMap<String, Str
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// A session alone can always run, even over budget. Reserve the entire
+/// allowance for it without opening every event and block to measure it.
+#[derive(Clone, Copy)]
+enum Allowance {
+    Whole(u64),
+    Shared(u64),
+}
+
 /// The memory charge and the cut it covers.
 struct Prepared {
     pk: i64,
@@ -952,16 +971,21 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn at(read: &Connection, pk: i64, work_kib: u64, versions: &Versions) -> Result<Option<Self>> {
+    fn at(
+        read: &Connection,
+        pk: i64,
+        allowance: Allowance,
+        versions: &Versions,
+    ) -> Result<Option<Self>> {
         let snapshot = read.unchecked_transaction()?;
         let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
-        Self::read(&snapshot, pk, work_kib, versions)
+        Self::read(&snapshot, pk, allowance, versions)
     }
 
     fn read(
         snapshot: &Connection,
         pk: i64,
-        work_kib: u64,
+        allowance: Allowance,
         versions: &Versions,
     ) -> Result<Option<Self>> {
         let Some((token, pending)) = Token::read(snapshot, pk)? else {
@@ -988,10 +1012,10 @@ impl Prepared {
                     (stored.get(name) != Some(value)) == (name == counts::TOOL_COUNTS.name)
                 })
             };
-        let kib = if tools_only {
-            owners::calls_kib(snapshot, pk, work_kib)?.max(1)
-        } else {
-            owners::estimate_kib(snapshot, pk, work_kib)?
+        let kib = match allowance {
+            Allowance::Whole(kib) => kib,
+            Allowance::Shared(kib) if tools_only => owners::calls_kib(snapshot, pk, kib)?.max(1),
+            Allowance::Shared(kib) => owners::estimate_kib(snapshot, pk, kib)?,
         };
         Ok(Some(Self {
             pk,

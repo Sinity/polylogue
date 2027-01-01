@@ -593,6 +593,9 @@ rules for what is pending and how sources are read.
   serves. During a serving fill from empty, the writer requests summaries
   for the first batch of messages and defers further requests until the
   fill ends. Summary totals can lag behind readable rows throughout the fill.
+  A single waiting session with the whole work budget available can start
+  without measuring its older rows. When work shares a batch or a foreground
+  request can be deferred, the worker still measures each session before it starts.
 - **Rebuilding the index is catch-up from empty.** With no index, or with a
   table group emptied by a release, the same path fills it while reads are
   served from what is already committed, and replies say what is missing

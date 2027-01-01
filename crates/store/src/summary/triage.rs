@@ -7,7 +7,7 @@
 
 use super::{Kind, Summary};
 use crate::Result;
-use crate::session_sql::ROW_FACTS;
+use crate::session_sql::{ROW_FACTS, RUN_ORDER, command_runs};
 use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
@@ -23,12 +23,25 @@ pub(super) const SUMMARY: Summary = Summary {
 pub(crate) struct Facts(pub(super) [i64; ROW_FACTS.len()]);
 
 pub(super) fn facts(conn: &Connection, session_pk: i64) -> Result<Facts> {
-    let facts = ROW_FACTS.map(|(_, sql)| sql("?1")).join(", ");
-    Ok(conn
-        .prepare_cached(&format!("SELECT {facts}"))?
-        .query_row([session_pk], |row| {
-            Ok(Facts([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]))
-        })?)
+    let [(_, prompt), (_, unfinished), _, _] = ROW_FACTS;
+    let runs = command_runs("t.session_pk=?1");
+    // All errors of one command between two successes have the same
+    // number of successes still to come. A run with none left is precisely
+    // one unrecovered command. Compute both figures from one ordered scan.
+    let sql = format!(
+        "SELECT {}, {}, count(*) FILTER (WHERE later = 0), coalesce(max(streak),0)
+         FROM (SELECT command, later, count(*) AS streak
+               FROM (SELECT command, outcome, sum(outcome='ok') OVER (
+                     PARTITION BY command ORDER BY {RUN_ORDER}
+                     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later
+                     FROM ({runs}))
+               WHERE outcome='error' GROUP BY command, later)",
+        prompt("?1"),
+        unfinished("?1")
+    );
+    Ok(conn.prepare_cached(&sql)?.query_row([session_pk], |row| {
+        Ok(Facts([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]))
+    })?)
 }
 
 pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &Facts) -> Result<()> {
