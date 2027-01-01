@@ -30,11 +30,12 @@ impl Reader<'_> {
         &self,
     ) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
         let conn = self.conn()?;
-        // The directory table is ordered by directory and holds nothing else;
-        // the sessions' own rows are spread over the whole index.
+        // Adjacent sessions often name the same cwd. DISTINCT skips those
+        // repeats in key order. Let the result set merge in calls: UNION
+        // would build another tree and can scan even mention-only places.
         let mut statement = conn.prepare_cached(
-            "SELECT cwd FROM session_directory
-             UNION SELECT directory FROM session_place WHERE calls > 0",
+            "SELECT DISTINCT cwd FROM session_directory
+             UNION ALL SELECT directory FROM session_place WHERE calls > 0",
         )?;
         let directories = statement
             .query_map([], |row| Ok(row.get::<_, String>(0)?.into()))?
