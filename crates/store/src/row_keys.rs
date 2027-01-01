@@ -186,6 +186,8 @@ struct Unmerged {
     /// Every row after `through` up to this one is held, or was removed.
     seen: i64,
     entries: Entries,
+    /// Last row covered by the merge or a verified prefix of saved blocks.
+    saved: i64,
     /// (row, key) in row order since the last saved block or merge.
     pending: VecDeque<(i64, i64)>,
     /// The rows the last round merged, and the last row merged before it:
@@ -198,6 +200,7 @@ struct Unmerged {
 
 impl Unmerged {
     fn retire(&mut self, through: i64) {
+        self.saved = through;
         while self.pending.front().is_some_and(|&(id, _)| id <= through) {
             self.pending.pop_front();
         }
@@ -291,17 +294,34 @@ fn blocks(
     mut visit: impl FnMut(i64, i64),
 ) -> Result<i64> {
     let mut statement = conn.prepare_cached(
-        "SELECT through, pairs FROM row_key_block WHERE kind=?1 AND through>?2 ORDER BY through",
+        "SELECT through, pairs, after_row FROM row_key_block WHERE kind=?1 AND through>?2 ORDER BY through",
     )?;
     let mut rows = statement.query(params![kind.table(), through])?;
     while let Some(row) = rows.next()? {
         let pairs = row.get_ref(1)?.as_blob().expect("strict blob column");
+        // Row numbers can have gaps. Require a chain from the merge
+        // position and validate each end before skipping any source rows.
+        let end: i64 = row.get(0)?;
+        let id_of = |pair: &[u8]| i64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
+        let mut last = through;
+        if row.get::<_, i64>(2)? != through
+            || pairs.len() != BLOCK * 16
+            || !pairs.chunks_exact(16).all(|pair| {
+                let id = id_of(pair);
+                let ordered = id > last;
+                last = id;
+                ordered
+            })
+            || last != end
+        {
+            break;
+        }
         for pair in pairs.chunks_exact(16) {
-            let id = i64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
+            let id = id_of(pair);
             let key = i64::from_le_bytes(pair[8..].try_into().expect("eight bytes"));
             visit(id, key);
         }
-        through = row.get(0)?;
+        through = end;
     }
     Ok(through)
 }
@@ -340,6 +360,7 @@ fn unmerged_rows(
                 through,
                 merged,
                 seen: through,
+                saved: through,
                 covers_from: through,
                 ..Unmerged::default()
             };
@@ -350,6 +371,7 @@ fn unmerged_rows(
         let mut candidates = Vec::new();
         if writes && state.seen == through && highest > through {
             state.seen = blocks(conn, kind, through, |row, key| state.entries.add(key, row))?;
+            state.saved = state.seen;
         }
         if highest > state.seen {
             // Rows the process does not hold yet. The connection that
@@ -764,25 +786,34 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
 /// memory. A failed transaction can leave candidates above the committed
 /// maximum, whose numbers SQLite can give out again.
 fn save_block(conn: &Connection, at: &(String, Keyed)) -> Result<bool> {
-    let Some((through, pairs)) = with_all(|all| {
-        let pending = &all.get(at)?.pending;
+    let Some((after, through, pairs)) = with_all(|all| {
+        let state = all.get(at)?;
+        let pending = &state.pending;
         let through = pending.get(BLOCK - 1)?.0;
         let mut pairs = Vec::with_capacity(BLOCK * 16);
         for (row, key) in pending.iter().take(BLOCK) {
             pairs.extend_from_slice(&row.to_le_bytes());
             pairs.extend_from_slice(&key.to_le_bytes());
         }
-        Some((through, pairs))
+        Some((state.saved, through, pairs))
     }) else {
         return Ok(false);
     };
     if through > highest_row(conn, at.1)? {
         return Ok(false);
     }
-    conn.execute(
-        "INSERT INTO row_key_block(kind,through,pairs) VALUES (?1,?2,?3)",
-        params![at.1.table(), through, pairs],
+    let unit = Unit::begin(conn)?;
+    // Normally empty. If a reader found a gap, replace only the untrusted
+    // suffix, in the same commit that saves its first complete block.
+    unit.execute(
+        "DELETE FROM row_key_block WHERE kind=?1 AND through>?2",
+        params![at.1.table(), after],
     )?;
+    unit.execute(
+        "INSERT INTO row_key_block(kind,through,pairs,after_row) VALUES (?1,?2,?3,?4)",
+        params![at.1.table(), through, pairs, after],
+    )?;
+    unit.commit()?;
     Ok(with_all(|all| {
         let Some(state) = all.get_mut(at) else {
             return false;

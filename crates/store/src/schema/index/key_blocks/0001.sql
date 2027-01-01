@@ -5,5 +5,6 @@ CREATE TABLE row_key_block (
   kind              TEXT NOT NULL,
   through           INTEGER NOT NULL,
   pairs             BLOB NOT NULL CHECK (length(pairs) > 0 AND length(pairs) % 16 = 0),
+  after_row         INTEGER NOT NULL,        -- previous block end or merge position
   PRIMARY KEY (kind, through)
 ) STRICT, WITHOUT ROWID;

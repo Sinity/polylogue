@@ -287,16 +287,17 @@ fn restart_reads_packed_keys_and_only_the_changed_suffix() {
     // must use the merge position and include the new suffix.
     assert_eq!(blocks(&conn), 0);
     let mut statement = reader
-        .prepare("SELECT kind,through,pairs FROM row_key_block")
+        .prepare("SELECT kind,through,pairs,after_row FROM row_key_block")
         .unwrap();
     let mut rows = statement.query([]).unwrap();
     while let Some(row) = rows.next().unwrap() {
         conn.execute(
-            "INSERT INTO row_key_block VALUES (?1,?2,?3)",
+            "INSERT INTO row_key_block VALUES (?1,?2,?3,?4)",
             params![
                 row.get_ref(0).unwrap(),
                 row.get_ref(1).unwrap(),
-                row.get_ref(2).unwrap()
+                row.get_ref(2).unwrap(),
+                row.get_ref(3).unwrap()
             ],
         )
         .unwrap();
@@ -352,4 +353,55 @@ fn a_rolled_back_block_cannot_hide_a_reused_row_number() {
         find(&conn, Keyed::Group, &[hash(BLOCK), hash(BLOCK + 1)]).unwrap(),
         HashMap::from([(hash(BLOCK + 1), BLOCK as i64)])
     );
+}
+
+#[test]
+fn a_broken_block_chain_resumes_at_the_last_proven_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    conn.execute(
+        "INSERT INTO row_key_state VALUES ('content_group',0,?1)",
+        [BLOCK * 32],
+    )
+    .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut add = tx
+        .prepare("INSERT INTO content_group(id,hash,length,body) VALUES (?1,?2,1,X'00')")
+        .unwrap();
+    for n in 1..=3 * BLOCK {
+        add.execute(params![2 * n, hash(n)]).unwrap();
+    }
+    drop(add);
+    tx.commit().unwrap();
+    take_in_written(&conn).unwrap();
+    while merge_step(&conn).unwrap() {}
+    let middle = BLOCK * 4;
+    for damage in [
+        "DELETE FROM row_key_block WHERE through=?1",
+        "UPDATE row_key_block SET through=through+1 WHERE through=?1",
+        "UPDATE row_key_block SET pairs=CAST(substr(pairs,17,16)||substr(pairs,1,16)||substr(pairs,33) AS BLOB) WHERE through=?1",
+    ] {
+        assert_eq!(conn.execute(damage, [middle]).unwrap(), 1);
+        forget(&conn);
+        let wanted = hash(BLOCK + 1);
+        let expected = 2 * (BLOCK + 1) as i64;
+        assert_eq!(
+            read(&conn, Keyed::Group, &[&wanted]).unwrap()[wanted.as_slice()],
+            vec![expected]
+        );
+        assert_eq!(
+            find_one(&conn, Keyed::Group, &wanted).unwrap(),
+            Some(expected)
+        );
+        let saved = || with_all(|all| all[&(conn.path().unwrap().to_owned(), Keyed::Group)].saved);
+        assert_eq!(saved(), 2 * BLOCK as i64);
+        assert!(merge_step(&conn).unwrap());
+        assert!(!merge_step(&conn).unwrap());
+        forget(&conn);
+        assert_eq!(
+            find_one(&conn, Keyed::Group, &wanted).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(saved(), 6 * BLOCK as i64);
+    }
 }
