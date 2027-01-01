@@ -3,7 +3,7 @@
 //!
 //! The effect of a later result on earlier script calls is known only at
 //! the end. Count the calls once there, outside the ordered checkpoints.
-use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, MessageChange, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
 use crate::{OptionExt as _, Result};
@@ -30,7 +30,13 @@ pub(crate) struct Value {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
     value: Value,
-    tool_counts: Option<String>,
+    tool_counts: Calls,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Calls {
+    Keep,
+    Replace(Option<String>),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -81,7 +87,7 @@ impl OrderedSummary for Counts {
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
         out.counts = Some(Projection {
             value: state.value.clone(),
-            tool_counts: None,
+            tool_counts: Calls::Keep,
         });
         Ok(())
     }
@@ -92,7 +98,12 @@ impl OrderedSummary for Counts {
 pub(super) const TOOL_COUNTS: Summary = Summary {
     name: "tool_counts",
     version: Version::Rules(1),
-    kind: Kind::AfterOrdered(|conn, pk, out, _| {
+    kind: Kind::AfterOrdered(|conn, pk, out, messages| {
+        // Pairing a result marks the call's message, even when the result
+        // came from a background event. A new rule always requests Replay.
+        if matches!(messages, MessageChange::Unchanged) {
+            return Ok(());
+        }
         let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
         group_calls(conn, pk, counts)
     }),
@@ -103,7 +114,7 @@ pub(super) const TOOL_COUNTS: Summary = Summary {
 pub(super) fn refresh_tools(conn: &Connection, pk: i64) -> Result<Projection> {
     let mut counts = Projection {
         value: read(conn, pk, true)?,
-        tool_counts: None,
+        tool_counts: Calls::Keep,
     };
     group_calls(conn, pk, &mut counts)?;
     Ok(counts)
@@ -126,9 +137,11 @@ fn group_calls(conn: &Connection, pk: i64, counts: &mut Projection) -> Result<()
             counts.value.errors += n;
         }
     }
-    counts.tool_counts = (!groups.is_empty())
-        .then(|| serde_json::to_string(&groups))
-        .transpose()?;
+    counts.tool_counts = Calls::Replace(
+        (!groups.is_empty())
+            .then(|| serde_json::to_string(&groups))
+            .transpose()?,
+    );
     Ok(())
 }
 
@@ -212,6 +225,15 @@ pub(crate) fn read(conn: &Connection, pk: i64, current: bool) -> Result<Value> {
 
 pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result<()> {
     let c = &projection.value;
+    let Calls::Replace(groups) = &projection.tool_counts else {
+        // The only event-derived column. Avoid rewriting the published
+        // message counts and call breakdown on ordinary event appends.
+        tx.prepare_cached(
+            "UPDATE session SET compaction_count=?2 WHERE pk=?1 AND compaction_count IS NOT ?2",
+        )?
+        .execute(params![pk, c.compactions])?;
+        return Ok(());
+    };
     tx.prepare_cached(
         "UPDATE session SET message_count=?2,human_prompt_count=?3,human_command_count=?4,
              word_count=?5,human_word_count=?6,model_word_count=?7,thinking_count=?8,
@@ -230,7 +252,7 @@ pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result
         c.compactions,
         c.tool_calls,
         c.errors,
-        projection.tool_counts.as_deref()
+        groups.as_deref()
     ])?;
     Ok(())
 }

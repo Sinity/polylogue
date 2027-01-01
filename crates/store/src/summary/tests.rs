@@ -2548,3 +2548,83 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         assert!(next.output.whole_intervals.is_some());
     }
 }
+
+#[test]
+fn compaction_after_published_messages_keeps_call_counts_and_triage() {
+    use super::{
+        Kind, counts,
+        ordered::{Key, MessageChange, OrderedSummaryDriver},
+        triage,
+    };
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=128)
+            .flat_map(|i| {
+                bash(
+                    "s",
+                    i,
+                    1000 + i64::from(i) * 50,
+                    "cargo build",
+                    i % 3 == 0,
+                    "result",
+                )
+            })
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    let cache = std::sync::Mutex::default();
+    let driver = OrderedSummaryDriver {
+        conn: &db,
+        end_states: Some(&cache),
+    };
+    let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+    cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
+    w.events
+        .push(event("claude-code:s", "compaction", 30_000, None));
+    w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
+    let from = db
+        .query_row(
+            "SELECT session_order,id FROM event WHERE kind='compaction'",
+            [],
+            |r| {
+                Ok(Key::event(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    let run = driver.resume(pk, &from, Some(1), None).unwrap();
+    assert!(matches!(run.messages, MessageChange::Unchanged));
+    let tx = db.unchecked_transaction().unwrap();
+    tx.execute("UPDATE session SET compaction_count=0 WHERE pk=?1", [pk])
+        .unwrap();
+    let mut out = run.output;
+    let measure = |messages: &MessageChange, out: &mut super::Output| {
+        crate::fixture::steps(&db, |_| {
+            for rule in [counts::TOOL_COUNTS, triage::SUMMARY] {
+                let Kind::AfterOrdered(compute) = rule.kind else {
+                    unreachable!()
+                };
+                compute(&db, pk, out, messages).unwrap();
+            }
+            counts::apply(&tx, pk, out.counts.as_ref().unwrap()).unwrap();
+        })
+        .1
+    };
+    let fast = measure(&run.messages, &mut out);
+    assert!(out.triage.is_none());
+    let stored = || {
+        db.query_row("SELECT tool_call_count,error_count,tool_counts,compaction_count FROM session WHERE pk=?1",[pk],|r| <(i64,i64,String,i64)>::try_from(r)).unwrap()
+    };
+    let kept = stored();
+    assert_eq!((kept.0, kept.3), (128, 1));
+    let full = measure(&MessageChange::Replay, &mut out);
+    assert!(out.triage.is_some());
+    assert_eq!(stored(), kept);
+    eprintln!("call and triage replay vs compaction: {full}/{fast} steps");
+    assert!(fast < full / 2);
+}
