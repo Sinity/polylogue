@@ -142,7 +142,7 @@ fn repeated_exchange_imports_show_separate_usage_and_the_thread_creation_clock()
         &path,
         include_str!("../../../../../examples/sources/cloud-session/shared-exchange/input.jsonl"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     assert_eq!(import(&env, &path).imported.len(), 1);
     let read = |id: &str| {
         let page = read_page(json(&cli(
