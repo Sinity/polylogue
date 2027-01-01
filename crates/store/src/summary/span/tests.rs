@@ -339,3 +339,38 @@ fn timing_script_bounds_match_the_independent_call_population() {
     assert_eq!(actual, expected);
     eprintln!("timing script walk: {steps} steps");
 }
+
+#[test]
+fn replay_continues_after_the_last_message_that_fit() {
+    use super::{ClockMessage, ClockMessages, ReplayData, replay_rows};
+    use crate::fixture::writer::{WriterArchive, prose};
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=8)
+            .flat_map(|i| prose("s", i, 1000 + i64::from(i), "question"))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = w.archive.open_index_read().unwrap();
+    let mut saved = ReplayData::default();
+    let full = replay_rows(&db, pk, Some(&mut saved)).unwrap();
+    let mut prefix = ClockMessages::default();
+    let mut source = crate::summary::ordered::Rows::for_timing(pk);
+    let first = source.next_message(&db).unwrap().unwrap();
+    let second = source.next_message(&db).unwrap().unwrap();
+    assert!(prefix.keep(
+        &ClockMessage::new(&first, None, true),
+        first.key.clone(),
+        4096
+    ));
+    let bytes = prefix.size();
+    assert!(!prefix.keep(&ClockMessage::new(&second, None, true), second.key, bytes));
+    assert_eq!(prefix.after.as_ref(), Some(&first.key));
+    assert_eq!(prefix.size(), bytes);
+    saved.messages = prefix;
+    saved.resume(Some(&[]));
+    let continued = replay_rows(&db, pk, Some(&mut saved)).unwrap();
+    assert_eq!(continued.facts, full.facts);
+    assert_eq!(continued.messages.len(), 8);
+}

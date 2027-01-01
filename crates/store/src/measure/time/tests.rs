@@ -1101,8 +1101,8 @@ fn timing_membership_tracks_an_append_then_a_replacement_after_skipping_replay()
     w.write("s", prose("s", 1, 1000, "begin"));
     let pk = w.session_pk("claude-code:s");
     let conn = w.archive.open_index_read().unwrap();
-    let mut saved = intervals::EventData::default();
-    let read = |cache: &mut intervals::EventData| {
+    let mut saved = intervals::ReplayData::default();
+    let read = |cache: &mut intervals::ReplayData| {
         intervals::Events::read(&conn, pk, Some(cache))
             .unwrap()
             .completed
@@ -1162,7 +1162,7 @@ fn timing_replay_reuses_only_unchanged_event_ranges() {
             r.get(0)
         })
         .unwrap();
-    let mut saved = intervals::EventData::default();
+    let mut saved = intervals::ReplayData::default();
     let start = std::time::Instant::now();
     let (first, cold) = crate::fixture::steps(&conn, |_| {
         derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
@@ -1205,4 +1205,99 @@ fn timing_replay_reuses_only_unchanged_event_ranges() {
     let changed = derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
     assert_ne!(changed, first);
     assert_eq!(changed, derive(&conn, pk, CLUSTER_GAP_MS, None).unwrap());
+}
+
+#[test]
+fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tail() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    let mut w = WriterArchive::new();
+    let mut first = event("claude-code:s", "item_time", 20000, None);
+    first.data = json!({"item_id":"t1","started_at_ms":2001,"completed_at_ms":2005});
+    w.events.push(first);
+    w.write(
+        "s",
+        (1..=512)
+            .flat_map(|i| bash("s", i, 1000 + i64::from(i) * 20, "cargo test", true, "ok"))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = w.archive.open_index_read().unwrap();
+    let mut saved = intervals::ReplayData::default();
+
+    let initial = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    let mut late = event("claude-code:s", "item_time", 30000, None);
+    late.data = json!({"item_id":"t2","started_at_ms":2100,"completed_at_ms":2222});
+    w.events.push(late);
+    w.write_from(
+        "side",
+        Session::new(sid("s"), SessionKind::Main),
+        prose("s", 900, 40000, "next"),
+    );
+    let id = db
+        .query_row("SELECT pk FROM event WHERE at=30000", [], |r| r.get(0))
+        .unwrap();
+    saved.resume(Some(&[id]));
+    let start = std::time::Instant::now();
+    let (actual, fast) = crate::fixture::steps(&db, |_| {
+        derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
+    });
+    let resumed = start.elapsed();
+    let start = std::time::Instant::now();
+    let (expected, full) =
+        crate::fixture::steps(&db, |_| derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
+    let replayed = start.elapsed();
+    assert_ne!(initial, expected);
+    assert_eq!(actual, expected);
+    assert!(
+        actual
+            .1
+            .iter()
+            .any(|f| f.call.as_deref() == Some("t2") && f.end == Some(2222))
+    );
+    eprintln!(
+        "timing messages {} bytes {full} full {replayed:?} vs {fast} resumed {resumed:?}",
+        saved.size()
+    );
+    assert!(fast < full / 3);
+    // Change the selected row itself. Another statement for this ID
+    // need not win the source merge.
+    assert_eq!(
+        index(&w)
+            .execute("UPDATE message SET at=40001 WHERE at=40000", [])
+            .unwrap(),
+        1
+    );
+    saved.resume(None);
+    let changed = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    assert_ne!(changed, actual);
+    assert_eq!(changed, derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
+}
+
+#[test]
+fn the_first_item_clock_needs_the_calls_original_turn() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    let mut w = WriterArchive::new();
+    let mut messages = bash("s", 1, 1000, "cargo test", true, "ok");
+    messages[0].attrs.insert("turn_id".into(), json!("one"));
+    w.write("s", messages);
+    let pk = w.session_pk("claude-code:s");
+    let db = w.archive.open_index_read().unwrap();
+    let mut saved = intervals::ReplayData::default();
+    let _before = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    let mut clock = event("claude-code:s", "item_time", 6000, None);
+    clock.data =
+        json!({"turn_id":"one","item_id":"t1","started_at_ms":2001,"completed_at_ms":2917});
+    w.events.push(clock);
+    w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
+    let id = db
+        .query_row("SELECT pk FROM event WHERE kind='item_time'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    saved.resume(Some(&[id]));
+    let actual = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    assert_eq!(actual, derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
+    assert!(actual.1.iter().any(|f| f.end == Some(2917)));
 }
