@@ -1144,7 +1144,7 @@ pub(crate) fn tool_call_text(
         // The postings only narrow the candidates. Compare the same
         // lowercased text even for a short or NUL-containing needle.
         let lowered = c.text_param(&v.to_lowercase());
-        exact.push(format!("instr(pl_lower({t}.{name}), {lowered}) > 0"));
+        exact.push(format!("pl_contains_lower({t}.{name}, {lowered})"));
     }
     let exact = any_of(x, exact)?;
     let Some(named) = named else {

@@ -322,6 +322,24 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
     for (phrase, expected) in [("cargo test", 4995), ("cargo bench", 5), ("test cargo", 0)] {
         let selection = format!(r#"tool_calls where command:"{phrase}""#);
         let program = crate::query::compile(&selection, &options).unwrap();
+        let measure = |sql: &str| {
+            let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+            let read = pool.reader().unwrap();
+            read.take_page_reads().unwrap();
+            let ((n, _), work) =
+                counted(&read, || read.query_counts(sql, &program.params).unwrap());
+            assert_eq!(n, expected);
+            (work, read.take_page_reads().unwrap())
+        };
+        let direct_plan = measure(&program.statements.count(false));
+        let joined = measure(&format!(
+            "SELECT count(*),0 FROM ({})",
+            program.statements.members(false)
+        ));
+        eprintln!("{phrase}: count steps/pages {direct_plan:?}, joined {joined:?}");
+        if expected > 1000 {
+            assert!(direct_plan.1 < joined.1);
+        }
         let (total, direct) = counted(&reader, || reader.query_count(&program).unwrap());
         assert_eq!(total, Some((expected, 0)));
         let run = |stage: &str| {
@@ -2595,4 +2613,72 @@ fn ranked_sessions_use_the_chosen_hit_time_to_bound_equal_scores() {
         short_steps < full_steps,
         "prefix {short_steps} vs full {full_steps}"
     );
+}
+
+#[test]
+fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
+    use crate::fixture::writer::bash;
+    let mut f = WriterArchive::new();
+    for session in ["open", "marked", "hidden"] {
+        let calls = (1..=4)
+            .flat_map(|i| {
+                let mut rows = bash(
+                    session,
+                    i,
+                    i64::from(i) * 1000,
+                    if i == 4 {
+                        "GiT STATUS"
+                    } else {
+                        "git status --short"
+                    },
+                    true,
+                    "ok",
+                );
+                if let Block::ToolCall { path, .. } = &mut rows[0].blocks[0] {
+                    *path = Some("/demo/Git Status".into());
+                }
+                rows
+            })
+            .collect();
+        f.write(session, calls);
+    }
+    f.note("hidden", None, None, "session:claude-code:hidden");
+    f.writer.stop();
+    let db = crate::archive::open_write(&f.archive.index_db(), 16).unwrap();
+    db.execute_batch(
+        "UPDATE message SET on_active_path=0 WHERE pk=(
+          SELECT b.message_pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+          JOIN session s ON s.pk=t.session_pk WHERE s.id='claude-code:marked' ORDER BY t.at LIMIT 1);
+        UPDATE message SET duplicate_of='another' WHERE pk=(
+          SELECT b.message_pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+          JOIN session s ON s.pk=t.session_pk WHERE s.id='claude-code:marked' ORDER BY t.at LIMIT 1 OFFSET 1);",
+    ).unwrap();
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let mut opts = options_for_search();
+    opts.fields = vec!["command".into()];
+    opts.page_size = Some(2);
+    for (condition, expected) in [
+        (r#"command:"git status""#, 6),
+        (r#"path:"git status""#, 6),
+        (r#"command:"git status" session:claude-code:marked"#, 2),
+        (r#"command:"git status" command:short"#, 4),
+        (r#"command:"status --short""#, 4),
+        (r#"command:"git status" idx >= 0"#, 6),
+        (r#"command:"git status" since:2026-01-01"#, 0),
+    ] {
+        let query = format!("tool_calls where {condition}");
+        let program = crate::query::compile(&query, &opts).unwrap();
+        assert_eq!(
+            r.query_count(&program).unwrap(),
+            Some((expected, 0)),
+            "{condition}"
+        );
+        assert_eq!(pages(&r, &program).len() as u64, expected, "{condition}");
+        assert_eq!(
+            group_rows(&r, &format!("{query} | count"))[0]["count"],
+            expected,
+            "{condition}"
+        );
+    }
 }

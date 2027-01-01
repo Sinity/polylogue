@@ -22,6 +22,8 @@
 //!   word and prefix terms on units that search their text without an index;
 //! - `pl_lower(text)`: the text in lower case, every script's letters
 //!   included (SQLite's `lower` folds ASCII only);
+//! - `pl_contains_lower(text, lowered)`: substring in lowercased text, with
+//!   the needle already lowercased by the compiler;
 //! - `pl_glob(text, pattern)`: the shared language's glob match;
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
@@ -76,6 +78,25 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
+    })?;
+    conn.create_scalar_function("pl_contains_lower", 2, FLAGS, |ctx| {
+        let Some(text) = ctx.get_raw(0).as_str_or_null()? else {
+            return Ok(None);
+        };
+        let needle = ctx.get_or_create_aux(1, |value| {
+            let text = value.as_str()?;
+            Ok::<_, rusqlite::types::FromSqlError>((
+                text.is_ascii(),
+                memchr::memmem::Finder::new(text).into_owned(),
+            ))
+        })?;
+        // A literal lowercase ASCII hit survives Unicode lowercasing.
+        // On a miss, lower the entire source as before, including context
+        // such as Greek final sigma. Preserve embedded NULs in both.
+        Ok(Some(
+            (needle.0 && needle.1.find(text.as_bytes()).is_some())
+                || needle.1.find(text.to_lowercase().as_bytes()).is_some(),
+        ))
     })?;
     conn.create_scalar_function("pl_key", 1, FLAGS, |ctx| {
         Ok(ctx

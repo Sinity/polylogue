@@ -215,7 +215,7 @@ impl Compiler<'_> {
             let mut proof = vec![crate::session_sql::current("k", "values")];
             if let Some(start) = since {
                 proof.push(format!("json_extract(b.value,'$[0]') >= {start}"));
-                proof.push(crate::session_sql::unmarked("k"));
+                proof.push(crate::session_sql::unmarked("k.pk"));
             }
             for filter in &counting.window {
                 if let Filter::Field(FieldTest {

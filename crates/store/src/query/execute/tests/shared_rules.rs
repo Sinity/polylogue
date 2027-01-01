@@ -1119,6 +1119,11 @@ fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work(
             rows
         };
         assert_eq!(groups("", "count")[0]["count"], total);
+        // A code cell counts until the commands it ran take its place.
+        assert_eq!(
+            groups("where command:run", "count"),
+            groups("where command:run idx >= 0", "count")
+        );
         for transform in [
             "group by tool, outcome",
             "group by origin, tool | count",

@@ -345,10 +345,10 @@ pub fn current_count(s: &str, column: &str) -> String {
 /// Without branch or duplicate marks, every message is an own message.
 /// A marked session may still satisfy this, but proving it could read the
 /// whole path. This probe needs only the first entry in the partial index.
-pub(crate) fn unmarked(s: &str) -> String {
+pub(crate) fn unmarked(session_pk: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM message x INDEXED BY message_marked
-           WHERE x.session_pk={s}.pk AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL))"
+           WHERE x.session_pk={session_pk} AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL))"
     )
 }
 
@@ -365,7 +365,7 @@ pub(crate) fn model(s: &str) -> String {
                   (SELECT x.model FROM message x WHERE x.session_pk={s}.pk AND x.model IS NOT NULL
                    GROUP BY x.model ORDER BY count(*) DESC LIMIT 1))",
         messages = current_count(s, "message_count"),
-        unmarked = unmarked(s),
+        unmarked = unmarked(&format!("{s}.pk")),
     )
 }
 
