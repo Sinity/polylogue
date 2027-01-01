@@ -53,6 +53,8 @@ pub(crate) struct ReplayData {
     key_bytes: usize,
     reuse: Reuse,
     pub(crate) messages: ClockMessages,
+    // Only the matching publication can vouch for output rows.
+    intervals: Vec<blake3::Hash>,
 }
 
 #[derive(Default)]
@@ -65,7 +67,13 @@ enum Reuse {
 
 impl ReplayData {
     pub(crate) fn size(&self) -> usize {
-        self.events_size() + self.messages.size()
+        self.events_size()
+            + self.messages.size()
+            + self.intervals.capacity() * size_of::<blake3::Hash>()
+    }
+
+    pub(crate) fn discard_outputs(&mut self) {
+        self.intervals = Vec::new();
     }
 
     fn events_size(&self) -> usize {
@@ -416,6 +424,10 @@ pub(crate) fn derive(
     saved: Option<&mut ReplayData>,
 ) -> Result<Derived> {
     let rows = crate::summary::span::replay_rows(conn, pk, saved)?;
+    derive_rows(conn, pk, gap_ms, rows)
+}
+
+pub(crate) fn derive_rows(conn: &Connection, pk: i64, gap_ms: i64, rows: Rows) -> Result<Derived> {
     let (span, parties) = if rows.messages.is_empty() {
         from_events(conn, pk)?.finish()
     } else {
@@ -476,8 +488,32 @@ pub(crate) fn changed_suffix(
     conn: &Connection,
     pk: i64,
     mut facts: Vec<Interval>,
+    saved: Option<&mut ReplayData>,
 ) -> Result<(usize, Vec<Interval>)> {
-    let first = unchanged(conn, pk, 0, &facts)?;
+    // All endpoints and links have been resolved. Compare complete pages
+    // of these final rows, never just their message IDs or input clocks.
+    // After the first difference, fall back to the exact stored comparison.
+    const PAGE: usize = 256;
+    let mut matched = 0;
+    if let Some(data) = saved {
+        let mut bytes = Vec::new();
+        let mut pages = Vec::new();
+        for (i, page) in facts
+            .chunks_exact(PAGE)
+            .take(ReplayData::MAX_MEMBERS / PAGE)
+            .enumerate()
+        {
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, page)?;
+            let digest = blake3::hash(&bytes);
+            if matched == i * PAGE && data.intervals.get(i) == Some(&digest) {
+                matched += PAGE;
+            }
+            pages.push(digest);
+        }
+        data.intervals = pages;
+    }
+    let first = matched + unchanged(conn, pk, matched, &facts[matched..])?;
     if first == 0 {
         return Ok((0, facts));
     }

@@ -217,7 +217,11 @@ impl EndStates {
             return ReplayData::default();
         }
         self.bytes -= saved.timing.size();
-        std::mem::take(&mut saved.timing)
+        let mut timing = std::mem::take(&mut saved.timing);
+        if matches!(saved.version, EndStateVersion::Retry(_)) {
+            timing.discard_outputs();
+        }
+        timing
     }
 
     /// Candidates share the cache bound with published states. Other folds

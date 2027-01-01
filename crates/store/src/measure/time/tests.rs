@@ -1045,6 +1045,43 @@ fn coarse_clocks_do_not_create_precise_waits_or_tool_durations() {
 }
 
 #[test]
+fn interval_pages_compare_final_links_and_never_trust_rejected_outputs() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (0..1025)
+            .flat_map(|i| prose("s", i, 1000 + i64::from(i) * 100, "question"))
+            .collect(),
+    );
+    w.writer.summarize().unwrap();
+    w.writer.flush().unwrap();
+    let pk = w.session_pk("claude-code:s");
+    let db = Connection::open(w.archive.index_db()).unwrap();
+    let facts = read_rows(&db, pk).unwrap().facts;
+    assert_eq!(facts.len(), 1024);
+    let mut saved = intervals::ReplayData::default();
+    let measure = |rows, data: &mut intervals::ReplayData| {
+        crate::fixture::steps(&db, |_| {
+            intervals::changed_suffix(&db, pk, rows, Some(data)).unwrap()
+        })
+    };
+    let ((first, _), full) = measure(facts.clone(), &mut saved);
+    assert_eq!(first, 1024);
+    let ((same, _), fast) = measure(facts.clone(), &mut saved);
+    assert_eq!(same, 1024);
+    assert_eq!(fast, 0);
+    let mut edit = facts.clone();
+    edit[900].next_check = Some("later".into());
+    let ((at, suffix), partial) = measure(edit.clone(), &mut saved);
+    assert_eq!(at, 900);
+    assert_eq!(suffix, edit[900..]);
+    assert!(partial < full / 3);
+    saved.discard_outputs();
+    assert_eq!(measure(edit, &mut saved).0.0, 900);
+    eprintln!("interval comparison steps {full} -> {fast}, late edit {partial}");
+}
+
+#[test]
 fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
     let mut w = WriterArchive::new();
     w.write(
@@ -1064,7 +1101,7 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
     let (_, compared) =
         crate::fixture::steps(&conn, |db| write_intervals(db, pk, 0, &facts, &[]).unwrap());
     assert!(compared * 2 < individual, "{compared} vs {individual}");
-    let (first, suffix) = intervals::changed_suffix(&conn, pk, facts.clone()).unwrap();
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, facts.clone(), None).unwrap();
     assert_eq!((first, suffix.len()), (facts.len(), 0));
     let (_, unchanged_writer) = crate::fixture::steps(&conn, |db| {
         write_intervals(db, pk, first, &suffix, &[]).unwrap()
@@ -1072,7 +1109,7 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
     assert!(unchanged_writer * 10 < compared);
     let mut extended = facts.clone();
     extended.push(facts.last().unwrap().clone());
-    let (first, suffix) = intervals::changed_suffix(&conn, pk, extended).unwrap();
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, extended, None).unwrap();
     assert_eq!((first, suffix.len()), (facts.len(), 1));
     let (_, append_writer) = crate::fixture::steps(&conn, |db| {
         write_intervals(db, pk, first, &suffix, &[]).unwrap()
@@ -1087,7 +1124,7 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
         [pk],
     )
     .unwrap();
-    let (first, suffix) = intervals::changed_suffix(&conn, pk, expected.clone()).unwrap();
+    let (first, suffix) = intervals::changed_suffix(&conn, pk, expected.clone(), None).unwrap();
     assert_eq!(first, 103);
     assert_eq!(suffix, expected[103..]);
     write_intervals(&conn, pk, 5, &expected[5..], &[(7, Some("check".into()))]).unwrap();

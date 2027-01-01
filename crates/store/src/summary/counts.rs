@@ -1,8 +1,8 @@
 //! The session count columns, folded over the same shown population the
 //! query language reads ([`crate::session_sql::own_messages`]).
 //!
-//! The effect of a later result on earlier script calls is known only at
-//! the end. Count the calls once there, outside the ordered checkpoints.
+//! A script’s result can change which earlier calls count. Use the calls
+//! already selected by a full timing replay, or group them here at the end.
 use super::ordered::{Context, MessageChange, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
@@ -101,10 +101,14 @@ pub(super) const TOOL_COUNTS: Summary = Summary {
     kind: Kind::AfterOrdered(|conn, pk, out, messages| {
         // Pairing a result marks the call's message, even when the result
         // came from a background event. A new rule always requests Replay.
+        let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
         if matches!(messages, MessageChange::Unchanged) {
+            counts.tool_counts = Calls::Keep;
             return Ok(());
         }
-        let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
+        if matches!(counts.tool_counts, Calls::Replace(_)) {
+            return Ok(());
+        }
         group_calls(conn, pk, counts, messages)
     }),
 };
@@ -126,8 +130,6 @@ fn group_calls(
     counts: &mut Projection,
     messages: &MessageChange,
 ) -> Result<()> {
-    counts.value.tool_calls = 0;
-    counts.value.errors = 0;
     // A published prefix includes the result of every earlier pairing.
     // The dirty key moves back to the call when a new result changes it.
     // Read only blocks of new messages, plus one row per published group.
@@ -158,7 +160,24 @@ fn group_calls(
             .query_map([pk], |row| <(_, _, _)>::try_from(row))?
             .collect::<rusqlite::Result<_>>()?
         };
-    for (_, outcome, n) in &groups {
+    replace_calls(counts, &groups)
+}
+
+/// Same ordering as SQLite's GROUP BY tool, outcome, including NULL tools.
+pub(super) type CallGroups = std::collections::BTreeMap<(Option<String>, String), i64>;
+
+pub(super) fn replayed_calls(counts: &mut Projection, calls: CallGroups) -> Result<()> {
+    let groups: Vec<_> = calls
+        .into_iter()
+        .map(|((tool, outcome), n)| (tool, outcome, n))
+        .collect();
+    replace_calls(counts, &groups)
+}
+
+fn replace_calls(counts: &mut Projection, groups: &[(Option<String>, String, i64)]) -> Result<()> {
+    counts.value.tool_calls = 0;
+    counts.value.errors = 0;
+    for (_, outcome, n) in groups {
         counts.value.tool_calls += n;
         if outcome == "error" {
             counts.value.errors += n;
@@ -166,7 +185,7 @@ fn group_calls(
     }
     counts.tool_counts = Calls::Replace(
         (!groups.is_empty())
-            .then(|| serde_json::to_string(&groups))
+            .then(|| serde_json::to_string(groups))
             .transpose()?,
     );
     Ok(())
