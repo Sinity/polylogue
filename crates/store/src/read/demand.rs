@@ -93,7 +93,7 @@ impl Reader<'_> {
                        AND EXISTS (SELECT 1 FROM stored_chain c WHERE c.input = w.input AND {ALIKE})
                      ORDER BY w.observed_at DESC, w.input LIMIT ?4"
                 ),
-                params![lagging, demand.since, demand.until, PAGE],
+                params![lagging.keys, demand.since, demand.until, PAGE],
             );
         };
         // The ordinary directory and checkout attribution, over what is
@@ -128,7 +128,7 @@ impl Reader<'_> {
                      WHERE {ALIKE})
                  GROUP BY input ORDER BY max(at) DESC, input LIMIT ?5"
             ),
-            params![lagging, value, demand.since, demand.until, PAGE],
+            params![lagging.keys, value, demand.since, demand.until, PAGE],
         )
     }
 }

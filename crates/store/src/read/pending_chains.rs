@@ -185,7 +185,7 @@ impl Reader<'_> {
                  WHERE {} GROUP BY c.input",
                 crate::stored_chains::ALIKE
             ))?;
-            let mut rows = pending.query(params![lagging, serde_json::to_string(&inputs)?])?;
+            let mut rows = pending.query(params![lagging.keys, serde_json::to_string(&inputs)?])?;
             while let Some(row) = rows.next()? {
                 files.insert(row.get(0)?, row.get(1)?);
             }
