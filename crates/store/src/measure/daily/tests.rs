@@ -393,3 +393,79 @@ fn a_selected_continuation_can_witness_a_gap_only_for_its_logical_session() {
     eprintln!("shared day witnesses {fast} steps/{pages} pages, raw {direct} steps/{reads} pages");
     assert!(fast * 4 < direct && pages < reads);
 }
+
+#[test]
+fn one_recorded_day_can_resolve_multiple_parts_with_displaced_order_keys() {
+    use crate::fixture::writer::{WriterArchive, link, prose};
+    use polylogue_model::{LinkKind, session_order::message_order};
+    const DAY: i64 = 86_400_000;
+    let utc = DaySetting::new(jiff::tz::TimeZone::UTC, jiff::civil::time(0, 0, 0, 0)).unwrap();
+    let mut w = WriterArchive::new();
+    for name in ["root", "next"] {
+        let mut part = prose(name, 0, 0, "start");
+        if name == "next" {
+            part.extend(prose(name, 1, DAY + 2000, "middle"));
+        }
+        part.extend(prose(name, 2, 2 * DAY, "end"));
+        w.write(name, part);
+    }
+    w.links.push(link(
+        LinkKind::Continuation,
+        "claude-code:root",
+        "claude-code:next",
+    ));
+    let other = (0..1025)
+        .flat_map(|i| prose("other", i, DAY + i64::from(i), "other"))
+        .collect();
+    w.write("other", other);
+    w.writer.summarize().unwrap();
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute_batch("UPDATE session SET message_count=20000")
+        .unwrap();
+    db.execute(
+        "UPDATE message SET session_order=?1 WHERE id='claude-code:next-p1'",
+        [message_order(Some(0), "shift", 0, 0)],
+    )
+    .unwrap();
+    let run = |metric| {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let selection = Selection {
+            since: Some(0),
+            until: Some(3 * DAY),
+            ..Selection::default()
+        };
+        let (series, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            daily(&reader, &selection, metric, &utc).unwrap()
+        });
+        (
+            series.days.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
+            steps,
+        )
+    };
+    assert_eq!(run("sessions").0, [1, 2, 1]);
+    assert_eq!(run("physical_sessions").0, [2, 2, 2]);
+    db.execute_batch("UPDATE message SET on_active_path=0 WHERE id='claude-code:next-p1'")
+        .unwrap();
+    // The unrelated session still contributes, but neither selected
+    // part has a shown message on the middle day.
+    let (logical, shared) = run("sessions");
+    let (physical, separate) = run("physical_sessions");
+    assert_eq!(logical, [1, 1, 1]);
+    assert_eq!(physical, [2, 1, 2]);
+    assert!(shared < separate, "shared {shared} vs separate {separate}");
+    // More displaced keys than the probe can check. A hit beyond
+    // the cap must still be found by the fallback.
+    db.execute(
+        "UPDATE message SET session_order=?1 WHERE session_pk=?2",
+        rusqlite::params![
+            message_order(None, "unknown", 0, 0),
+            w.session_pk("claude-code:other")
+        ],
+    )
+    .unwrap();
+    db.execute_batch("UPDATE message SET on_active_path=NULL WHERE id='claude-code:next-p1'")
+        .unwrap();
+    assert_eq!(run("sessions").0, [1, 2, 1]);
+}
