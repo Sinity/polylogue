@@ -511,6 +511,29 @@ macro_rules! search {
     };
 }
 
+// Keep the same call, block, message and session joins when only the
+// direction of the walk changes.
+macro_rules! call_rows {
+    ($index:literal, $join:literal) => {
+        concat!(
+            "tool_call {t}",
+            $index,
+            $join,
+            "block {cb} ON {cb}.pk = {t}.call_block_pk",
+            $join,
+            "message {m} ON {m}.pk = {cb}.message_pk",
+            $join,
+            "session {s} ON {s}.pk = {t}.session_pk"
+        )
+    };
+}
+
+const CALL_ROWS: &str = call_rows!("", " JOIN ");
+
+pub(super) fn calls_by_time(a: &Aliases) -> String {
+    a.expand(call_rows!(" INDEXED BY tool_call_time", " CROSS JOIN "))
+}
+
 macro_rules! store_units {
     ($($unit:ident $query:tt $store:tt)*) => {
         static UNITS: &[UnitSpec] = &[$(UnitSpec $store,)*];

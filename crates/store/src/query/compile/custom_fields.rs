@@ -1156,21 +1156,14 @@ pub(crate) fn tool_call_text(
     let Some(named) = named else {
         return Ok(exact);
     };
-    let holds = format!("{t}.pk IN ({named}) AND {exact}");
-    if x.cx.is_answer() {
-        // The probe already established whether the postings are few.
-        // On a common term, read in order and test just the calls visited.
-        // Building an IN list here would still read every posting.
-        c.candidates.push(Candidates {
-            named,
-            testing: exact.clone(),
-            driving: format!("({holds})"),
-        });
+    if let ranking::FilterSite::Answer(top) = x.cx.site {
+        // Only a top-level conjunct may narrow the whole selection.
+        top.call_postings.borrow_mut().push(named);
         return Ok(exact);
     }
     // A missing field stays unknown under NOT.
     Ok(format!(
-        "(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)"
+        "(CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN ({named}) AND {exact} END)"
     ))
 }
 

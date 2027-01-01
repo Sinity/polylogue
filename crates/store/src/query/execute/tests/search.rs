@@ -317,6 +317,34 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
             "{query}"
         );
     }
+    // Whichever small conjunct drives the page, the cut applies after
+    // all conditions. A second page and a backwards page stay in the cut.
+    for filters in [
+        "command:bench command:cargo",
+        "command:cargo command:bench",
+        "command:bench command:bench",
+    ] {
+        let query = format!("tool_calls where {filters} | offset 1 | limit 3");
+        let mut program = crate::query::compile(&query, &options).unwrap();
+        let rows = pages(&reader, &program);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["command"].clone())
+                .collect::<Vec<_>>(),
+            [bench(1000), bench(2000), bench(3000)]
+        );
+        let before = program
+            .order
+            .iter()
+            .map(|key| rows[2][&key.column].clone())
+            .collect::<Vec<_>>();
+        let back = reader.query_page_before(&program, &before).unwrap();
+        assert_eq!(back.rows, rows[..2]);
+        assert_eq!(reader.query_count(&program).unwrap(), Some((3, 0)));
+        assert_eq!(reader.query_keys(&program).unwrap().len(), 3);
+        program.statements.candidates.clear();
+        assert_eq!(rows, pages(&reader, &program));
+    }
     // An explicit count has no page boundary. It can use the same
     // unordered population as a page's optional exact total.
     for (phrase, expected) in [("cargo test", 4995), ("cargo bench", 5), ("test cargo", 0)] {

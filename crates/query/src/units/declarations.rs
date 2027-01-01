@@ -259,10 +259,7 @@ macro_rules! polylogue_unit_declarations {
                     ),
                 ],
                 store: {
-                    from: T(
-                        "tool_call {t} JOIN block {cb} ON {cb}.pk = {t}.call_block_pk \
-                         JOIN message {m} ON {m}.pk = {cb}.message_pk JOIN session {s} ON {s}.pk = {t}.session_pk",
-                    ),
+                    from: T(CALL_ROWS),
                     key: "{t}.pk",
                     time: "{t}.at",
                     newest_first: false,

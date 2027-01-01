@@ -38,21 +38,34 @@ pub struct Statements {
     pub candidates: Vec<Candidates>,
 }
 
-/// A condition whose possible rows an index names.
+/// A bounded probe can choose a different source of the same ordered keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidates {
-    /// Selects the keys of the possible rows.
     pub named: String,
-    /// The condition as written into a statement that tests each row.
-    pub testing: String,
-    /// The same condition for a statement that starts from the named rows.
-    pub driving: String,
+    pub(super) source: CandidateSource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum CandidateSource {
+    /// Each top-level conjunct can narrow the same selection. Share its
+    /// exact tests even when many fields have postings.
+    Calls(std::sync::Arc<str>),
+    /// Matching physical sessions have already been merged into roots.
+    Roots(String),
 }
 
 impl Candidates {
-    /// `statement` starting from the named rows.
-    pub fn drive(&self, statement: &str) -> String {
-        statement.replace(&self.testing, &self.driving)
+    pub fn keys(&self, order: &[OrderKey], window: Option<super::RowWindow>) -> String {
+        let keys = match &self.source {
+            CandidateSource::Calls(source) => {
+                format!("SELECT * FROM ({source}) WHERE _pk IN ({})", self.named)
+            }
+            CandidateSource::Roots(source) => source.clone(),
+        };
+        match window {
+            Some(window) => window.cut(&keys, order),
+            None => keys,
+        }
     }
 }
 
@@ -260,37 +273,38 @@ impl Statements {
     }
 }
 
+impl super::RowWindow {
+    fn cut(self, source: &str, order: &[OrderKey]) -> String {
+        // The rows up to the window's end, then those after its start.
+        let through = self.count.map(|count| count.saturating_add(self.offset));
+        let head = match through {
+            Some(through) => first_rows(source, order, through),
+            None => source.to_owned(),
+        };
+        if self.offset == 0 {
+            return head;
+        }
+        let mut rest = format!("SELECT * FROM ({head})");
+        if !order.is_empty() {
+            rest.push_str(" ORDER BY ");
+            rest.push_str(&super::order_by(order));
+        }
+        rest.push_str(&format!(
+            " LIMIT {} OFFSET {}",
+            self.count.unwrap_or(-1),
+            self.offset
+        ));
+        rest
+    }
+}
+
 impl super::Relation {
     pub(super) fn cut(&mut self, window: super::RowWindow) {
-        let cut = |source: &str, order: &[OrderKey]| {
-            // The rows up to the window's end, then those after its start.
-            let through = window
-                .count
-                .map(|count| count.saturating_add(window.offset));
-            let head = match through {
-                Some(through) => first_rows(source, order, through),
-                None => source.to_owned(),
-            };
-            if window.offset == 0 {
-                return head;
-            }
-            let mut rest = format!("SELECT * FROM ({head})");
-            if !order.is_empty() {
-                rest.push_str(" ORDER BY ");
-                rest.push_str(&super::order_by(order));
-            }
-            rest.push_str(&format!(
-                " LIMIT {} OFFSET {}",
-                window.count.unwrap_or(-1),
-                window.offset
-            ));
-            rest
-        };
         match &mut self.rows {
             super::RowSql::Keyed(keyed) if self.counts_near && !self.near_last => {
                 // Rows without a similarity may stand anywhere in this
                 // order, so the cut's own rows are counted.
-                keyed.selected = cut(&keyed.selected, &self.order);
+                keyed.selected = window.cut(&keyed.selected, &self.order);
                 keyed.members = None;
                 keyed.count = Some(format!(
                     "SELECT count(*), count(*) FILTER (WHERE _near IS NULL) FROM ({})",
@@ -299,7 +313,7 @@ impl super::Relation {
                 self.window = Some(window);
             }
             super::RowSql::Keyed(keyed) => {
-                keyed.selected = cut(&keyed.selected, &self.order);
+                keyed.selected = window.cut(&keyed.selected, &self.order);
                 keyed.members = None;
                 // The cut holds the selection's rows from its offset on, so
                 // its count follows from the selection's, which ranks
@@ -318,7 +332,7 @@ impl super::Relation {
                 self.window = Some(window);
             }
             super::RowSql::Derived(rows) => {
-                *rows = cut(rows, &self.order);
+                *rows = window.cut(rows, &self.order);
                 self.count = None;
                 self.members = None;
             }

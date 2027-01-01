@@ -7,12 +7,48 @@ use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test};
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
 
+/// The exact filter is always present. An unranked selection can also
+/// start at the keys named by one or more of its top-level conditions.
+enum Access {
+    Scan,
+    Calls(Vec<String>),
+    Roots {
+        named: String,
+        indexed: Vec<String>,
+        common_terms: usize,
+    },
+}
+
+impl SelectionSql<'_> {
+    fn whole_condition(&self) -> String {
+        match &self.access {
+            Access::Scan => and_all(&self.where_sql),
+            Access::Calls(postings) => {
+                let t = &self.scope.a.t;
+                let mut terms = self.where_sql.clone();
+                terms.extend(postings.iter().map(|named| format!("{t}.pk IN ({named})")));
+                and_all(&terms)
+            }
+            Access::Roots {
+                indexed,
+                common_terms,
+                ..
+            } => {
+                let mut terms = indexed.clone();
+                terms.extend_from_slice(&self.where_sql[*common_terms..]);
+                and_all(&terms)
+            }
+        }
+    }
+}
+
 /// One selection's SQL while it is lowered: its rows, conditions and stages.
 struct SelectionSql<'s> {
     scope: RowContext,
     /// The top-level `exists` and `seq` conditions, which `| matches` reads.
     patterns: Vec<&'s Filter>,
     origin_only: bool,
+    access: Access,
     applied: Vec<(units::DefaultId, String)>,
     defaults_only: Vec<String>,
     where_sql: Vec<String>,
@@ -49,17 +85,18 @@ struct Population {
 /// A plain command or path count needs no message body or session
 /// columns. Only a marked session can hide the message owning the call.
 /// Stream a single trigram cursor: each rowid occurs at most once.
-fn count_call_matches(
-    selection: &Selection,
-    parts: &SelectionSql<'_>,
-    candidates: &[Candidates],
-) -> Option<String> {
+fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option<String> {
     use polylogue_query::fields::FieldId;
     use units::DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
     if selection.unit != Unit::ToolCalls || parts.measured {
         return None;
     }
-    let [candidate] = candidates else { return None };
+    let Access::Calls(postings) = &parts.access else {
+        return None;
+    };
+    let [named] = postings.as_slice() else {
+        return None;
+    };
     let filters = selection.conjuncts();
     let [
         Filter::Field(FieldTest {
@@ -94,13 +131,13 @@ fn count_call_matches(
     // membership test for that case, so a call still counts only once.
     let (from, matches) = match test {
         SpecialCondition::One { .. } | SpecialCondition::Parameter(_) => (
-            format!(
-                "({}) hit CROSS JOIN tool_call {t} ON {t}.pk=hit.rowid",
-                candidate.named
-            ),
+            format!("({named}) hit CROSS JOIN tool_call {t} ON {t}.pk=hit.rowid"),
             matches.clone(),
         ),
-        _ => (format!("tool_call {t}"), candidate.drive(matches)),
+        _ => (
+            format!("tool_call {t}"),
+            format!("{t}.pk IN ({named}) AND ({matches})"),
+        ),
     };
     Some(format!(
         "SELECT count(*), 0 FROM {from}
@@ -156,12 +193,11 @@ impl<'a> Compiler<'a> {
                 filtered,
             );
             if let Some((roots, named)) = by_activity {
-                self.candidates.push(Candidates {
+                parts.access = Access::Roots {
                     named,
-                    testing: and_all(&roots),
-                    driving: and_all(&parts.where_sql),
-                });
-                parts.where_sql = roots;
+                    common_terms: roots.len(),
+                    indexed: std::mem::replace(&mut parts.where_sql, roots),
+                };
             }
         }
         // Exclude the seed at the result grain. Filtering physical rows
@@ -325,6 +361,7 @@ impl<'a> Compiler<'a> {
             index: selection.search.rank,
             plans: purpose.answer && !measured && similar.is_none(),
             ranking: Default::default(),
+            call_postings: Default::default(),
         };
         let cx = LoweringContext {
             measured,
@@ -365,7 +402,8 @@ impl<'a> Compiler<'a> {
                 why.push((clause.text.clone(), alone, clause_ctes, bound));
             }
         }
-        let mut ranking = top_level.take();
+        let postings = top_level.call_postings.into_inner();
+        let mut ranking = top_level.ranking.into_inner();
         let counted_by_hits = match &mut ranking {
             Some(text) if alternates.is_none() => {
                 let only_these = where_sql.len() == applied.len() + 1;
@@ -382,6 +420,11 @@ impl<'a> Compiler<'a> {
         let ranking = ranking.map(Ranking::Text);
         Ok(SelectionSql {
             origin_only: origin.is_some(),
+            access: if postings.is_empty() {
+                Access::Scan
+            } else {
+                Access::Calls(postings)
+            },
             scope,
             patterns,
             applied,
@@ -598,15 +641,17 @@ impl<'a> Compiler<'a> {
             Population {
                 ctes,
                 from: self.grouped_from(scope, None, &parts.grouped_calls),
-                condition: and_all(&parts.where_sql),
+                condition: if parts.ranking.is_none() && similarity.is_none() {
+                    parts.whole_condition()
+                } else {
+                    and_all(&parts.where_sql)
+                },
                 counted_by_hits: match &parts.ranking {
                     Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
                         "SELECT count(DISTINCT message), 0 FROM ({})",
                         text.leg.hits(&text.leg.shown, false, None)
                     )),
-                    None if similarity.is_none() && !self.candidates.is_empty() => {
-                        count_call_matches(selection, parts, &self.candidates)
-                    }
+                    None if similarity.is_none() => count_call_matches(selection, parts),
                     _ => None,
                 },
                 similarity: similarity.as_ref().map(|near| near.member_score.clone()),
@@ -781,24 +826,6 @@ impl<'a> Compiler<'a> {
         let members = format!(
             "{count_ctes}SELECT {pk} AS _pk,{member_score} AS _near FROM {count_from} WHERE {count_where}"
         );
-        // Only a page can stop early. What reads every row starts from the
-        // rows an index names, unless ranked hits already lead to them.
-        let candidates = match ranking {
-            None => std::mem::take(&mut self.candidates),
-            Some(_) => vec![],
-        };
-        let whole = |statement: String| {
-            candidates.iter().fold(statement, |statement, candidates| {
-                candidates.drive(&statement)
-            })
-        };
-        // A hit count already starts from its own postings.
-        let count = if by_hits.is_some() {
-            count
-        } else {
-            count.map(whole)
-        };
-        let members = whole(members);
         let (mut hidden, mut keys) = self.selection_order(&order);
         // A repository comparison must sort all the matching keys. Count
         // them in the same pass, before a cursor or page limit is applied.
@@ -910,25 +937,42 @@ impl<'a> Compiler<'a> {
                 &select,
                 &units::spec(scope.unit).page_from(&scope.a),
             );
-            let mut candidates = candidates;
-            // For a single common command or path, walk the time index
-            // and stop at the page boundary. SQLite otherwise sorts the
-            // whole table, even with statistics. A rare term still starts
-            // at its postings, as do the count and membership statements.
-            let page_from = if scope.unit == Unit::ToolCalls
-                && parts.explicit_order.is_none()
-                && selection.conjuncts().len() == 1
-                && let [candidate] = candidates.as_mut_slice()
-            {
-                let ordered = from
-                    .replacen(" JOIN ", " INDEXED BY tool_call_time JOIN ", 1)
-                    .replace(" JOIN ", " CROSS JOIN ");
-                candidate.driving = candidate.drive(&format!("FROM {from} WHERE {wh}"));
-                candidate.testing = format!("FROM {ordered} WHERE {wh}");
-                ordered
-            } else {
-                from
-            };
+            use statements::CandidateSource;
+            // A common single term can stop in time order. Rare pages
+            // begin with one small posting set and test every conjunct.
+            let mut candidates = Vec::new();
+            let mut page_from = from;
+            if ranking.is_none() {
+                match &parts.access {
+                    Access::Scan => {}
+                    Access::Calls(postings) => {
+                        let source: std::sync::Arc<str> = self
+                            .keys_statement(ctes, (&page_from, &wh), &pk, &hidden, None)
+                            .into();
+                        candidates.extend(postings.iter().map(|named| Candidates {
+                            named: named.clone(),
+                            source: CandidateSource::Calls(source.clone()),
+                        }));
+                        if scope.unit == Unit::ToolCalls
+                            && parts.explicit_order.is_none()
+                            && selection.conjuncts().len() == 1
+                            && postings.len() == 1
+                        {
+                            page_from = units::calls_by_time(&scope.a);
+                        }
+                    }
+                    Access::Roots { named, .. } => candidates.push(Candidates {
+                        named: named.clone(),
+                        source: CandidateSource::Roots(self.keys_statement(
+                            ctes,
+                            (&page_from, count_where),
+                            &pk,
+                            &hidden,
+                            None,
+                        )),
+                    }),
+                }
+            }
             let keys_sql = self.keys_statement(ctes, (&page_from, &wh), &pk, &hidden, ranking);
             (
                 RowSql::Keyed(Box::new(Statements {
@@ -949,12 +993,17 @@ impl<'a> Compiler<'a> {
             }
             select.push(format!("{} AS _near", similarity.unwrap_or("1")));
             select.extend(hidden);
+            let wh = if ranking.is_none() {
+                parts.whole_condition()
+            } else {
+                wh
+            };
             let sql = format!(
                 "{ctes}SELECT {} FROM {from} WHERE {wh} ORDER BY {}",
                 select.join(", "),
                 order_by(&keys)
             );
-            (RowSql::Derived(whole(sql)), count, Some(members))
+            (RowSql::Derived(sql), count, Some(members))
         };
         let unit = scope.unit;
         let row_kind = RowKind::UnitRows {
