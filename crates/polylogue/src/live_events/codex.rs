@@ -467,10 +467,11 @@ impl CodexConnection {
 
 impl Drop for CodexConnection {
     fn drop(&mut self) {
-        let mut socket = polylogue_model::unpoisoned(self.socket.lock());
-        // A connection already closed, or dropped after a failed send,
-        // writes nothing more.
+        // Tell the reader to stop before competing for its lock. Otherwise
+        // an idle reader can reacquire it every slice and starve close.
+        // Never flush a frame left behind by a failed send.
         if self.open.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut socket = polylogue_model::unpoisoned(self.socket.lock());
             // Drop cannot retry a close handshake after the peer has disconnected.
             socket.close(None).and_then(|()| socket.flush()).ok();
         }

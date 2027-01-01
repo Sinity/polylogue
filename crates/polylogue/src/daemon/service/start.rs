@@ -4,8 +4,9 @@ use crate::daemon::lifecycle::{LifecycleStage, Progress, join_worker};
 use crate::daemon::server::DaemonRun;
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
 use polylogue_store::{Archive, ReadPool};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel, sync_channel};
+use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -17,7 +18,7 @@ pub struct Runtime {
     /// Ends the signal worker: a child of the archive's stop request.
     pub(super) signals_stop: Option<polylogue_store::cancellation::Cancellation>,
     pub(super) notice_worker: Option<JoinHandle<std::io::Result<()>>>,
-    live_events_stop: Option<Sender<()>>,
+    live_events_stop: Option<UnixStream>,
     live_events: Option<JoinHandle<std::io::Result<()>>>,
     /// Records hosted-connection outcomes and runs resumes.
     acts: Option<JoinHandle<()>>,
@@ -85,10 +86,8 @@ impl Runtime {
     /// Ends the live event worker, and with it the sweeps of pending messages
     /// it makes after commits, and waits for it.
     pub(crate) fn stop_live_events(&mut self) -> std::io::Result<()> {
-        if let Some(stop) = self.live_events_stop.take() {
-            // A closed receiver means the worker exited. Its join reports why.
-            stop.send(()).ok();
-        }
+        // EOF wakes the same poll that watches process exits.
+        drop(self.live_events_stop.take());
         match self.live_events.take() {
             Some(worker) => join_worker(worker, "live event worker").flatten(),
             None => Ok(()),
@@ -446,7 +445,7 @@ pub(crate) fn start_owned(
         .map_err(std::io::Error::other)?;
     steps.next("starting the signal and live event workers");
     runtime.start_notices()?;
-    let (stop, stopped) = channel();
+    let (stop, stopped) = UnixStream::pair()?;
     runtime.live_events_stop = Some(stop);
     let daemon = Arc::clone(&runtime.daemon);
     let worker_events = runtime.worker_events.clone();

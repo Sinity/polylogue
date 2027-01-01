@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod codex;
@@ -725,34 +725,28 @@ impl Watcher {
             .min(SAMPLE_QUIET)
     }
 
-    /// Waits up to `timeout` for a root's exit; returns the sessions whose
-    /// pidfd is readable.
-    pub(crate) fn wait(&self, timeout: Duration) -> BTreeSet<String> {
+    /// A stop and a process exit can arrive together. Report both so
+    /// the last process lines still reach the spool before shutdown.
+    fn wait(&self, stop: &UnixStream, timeout: Duration) -> (bool, BTreeSet<String>) {
         use rustix::event::{PollFd, PollFlags, poll};
-        let keys: Vec<&String> = self
+        let mut fds = Vec::with_capacity(self.watched.len() + 1);
+        fds.push(PollFd::new(stop, PollFlags::IN));
+        let roots = self
             .watched
             .iter()
-            .filter(|(_, w)| w.pidfd.is_some())
-            .map(|(k, _)| k)
-            .collect();
-        let mut fds: Vec<PollFd<'_>> = self
-            .watched
-            .values()
-            .filter_map(|w| w.pidfd.as_ref())
-            .map(|fd| PollFd::new(fd, PollFlags::IN))
-            .collect();
-        if fds.is_empty() {
-            return BTreeSet::new();
-        }
+            .filter_map(|(key, w)| w.pidfd.as_ref().map(|fd| (key, fd)));
+        fds.extend(roots.clone().map(|(_, fd)| PollFd::new(fd, PollFlags::IN)));
         let timeout = rustix::event::Timespec::try_from(timeout).ok();
         if poll(&mut fds, timeout.as_ref()).is_err() {
-            return BTreeSet::new();
+            return (false, BTreeSet::new());
         }
-        fds.iter()
-            .zip(keys)
+        let ready = fds[1..]
+            .iter()
+            .zip(roots)
             .filter(|(fd, _)| !fd.revents().is_empty())
-            .map(|(_, k)| k.clone())
-            .collect()
+            .map(|(_, (key, _))| key.clone())
+            .collect();
+        (!fds[0].revents().is_empty(), ready)
     }
 }
 
@@ -913,7 +907,7 @@ pub(crate) fn run(
     daemon: std::sync::Arc<crate::daemon::service::Daemon>,
     paths: Paths,
     clock: polylogue_model::WallClock,
-    stop: Receiver<()>,
+    stop: UnixStream,
 ) -> std::io::Result<()> {
     let Some(boot) = boot_id() else {
         return Err(std::io::Error::other(
@@ -1035,45 +1029,37 @@ pub(crate) fn run(
             .next_wake()
             .min(SAMPLE_OPEN_CALL)
             .min(live_clock.wait(now_ms).unwrap_or(SAMPLE_OPEN_CALL));
-        let polled = watcher.watched.values().any(|w| w.pidfd.is_some());
-        let ready = if polled {
-            watcher.wait(wake)
-        } else {
-            BTreeSet::new()
-        };
+        let (stopping, ready) = watcher.wait(&stop, wake);
         let gone = watcher.exited(&ready, clock.now());
         if record {
             // Exit lines share the same pending queue as process samples.
             watcher.append_process(&paths.spool, &gone).ok();
         }
-        match stop.recv_timeout(if polled { Duration::ZERO } else { wake }) {
-            Err(RecvTimeoutError::Timeout) => {}
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                drop(codex_stop);
-                let Some(codex) = codex else {
-                    return Ok(());
-                };
-                let mut failure = codex
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("Codex status worker panicked")))
-                    .err();
-                let result = watcher.append_process(&paths.spool, &[]);
-                for result in [
-                    result,
-                    registry_lines.append(&paths.spool, &boot, &[]),
-                    git_lines.append(&paths.spool, &boot, &[]),
-                    stream_lines.append(&paths.spool, &boot, &daemon.acts.stream_lines()),
-                ] {
-                    if let Err(error) = result {
-                        failure.get_or_insert(error);
-                    }
+        if stopping {
+            drop(codex_stop);
+            let Some(codex) = codex else {
+                return Ok(());
+            };
+            let mut failure = codex
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("Codex status worker panicked")))
+                .err();
+            let result = watcher.append_process(&paths.spool, &[]);
+            for result in [
+                result,
+                registry_lines.append(&paths.spool, &boot, &[]),
+                git_lines.append(&paths.spool, &boot, &[]),
+                stream_lines.append(&paths.spool, &boot, &daemon.acts.stream_lines()),
+            ] {
+                if let Err(error) = result {
+                    failure.get_or_insert(error);
                 }
-                return failure.map_or(Ok(()), |error| {
-                    Err(std::io::Error::other(format!(
-                        "live event spool drain: {error}"
-                    )))
-                });
             }
+            return failure.map_or(Ok(()), |error| {
+                Err(std::io::Error::other(format!(
+                    "live event spool drain: {error}"
+                )))
+            });
         }
     }
 }

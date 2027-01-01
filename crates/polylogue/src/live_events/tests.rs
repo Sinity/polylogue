@@ -412,6 +412,17 @@ fn a_partial_process_spool_write_retries_only_its_unwritten_suffix() {
     assert_eq!(lines, observed);
 }
 
+#[test]
+fn shutdown_wakes_a_watcher_even_without_processes() {
+    let watcher = Watcher::new(None, "test".into(), None, Default::default());
+    let (wake, stop) = UnixStream::pair().unwrap();
+    drop(wake);
+    assert_eq!(
+        watcher.wait(&stop, Duration::from_secs(5)),
+        (true, BTreeSet::new())
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_root_exit_is_seen_through_its_pidfd() {
@@ -436,10 +447,18 @@ fn a_root_exit_is_seen_through_its_pidfd() {
         events(&w.update_roots(&roots, now())),
         [("Started".into(), u64::from(pid))]
     );
-    assert!(w.wait(Duration::from_millis(20)).is_empty());
+    let (wake, stop) = UnixStream::pair().unwrap();
+    assert_eq!(
+        w.wait(&stop, Duration::from_millis(20)),
+        (false, BTreeSet::new())
+    );
     child.kill().unwrap();
-    let ready = w.wait(Duration::from_secs(5));
+    let (stopping, ready) = w.wait(&stop, Duration::from_secs(5));
     child.wait().unwrap();
+    assert!(!stopping);
+    assert!(ready.contains("claude-code:child"));
+    drop(wake);
+    assert_eq!(w.wait(&stop, Duration::ZERO), (true, ready.clone()));
     let gone = w.exited(&ready, now());
     assert_eq!(events(&gone), [("RootGone".into(), u64::from(pid))]);
 }

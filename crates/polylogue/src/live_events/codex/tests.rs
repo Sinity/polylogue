@@ -27,6 +27,31 @@ fn fake_codex(dir: &Path, notifications: Vec<Value>) -> crate::live_events::fake
     )
 }
 
+#[test]
+fn closing_signals_the_reader_before_waiting_for_its_socket() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let _server = fake_codex(dir.path(), Vec::new());
+    let connection = CodexConnection::open(&dir.path().join("app-server-control.sock")).unwrap();
+    let socket = std::sync::Arc::clone(&connection.socket);
+    let open = std::sync::Arc::clone(&connection.open);
+    // Stand in for a read which has not yet returned. The close handshake
+    // must wait for the socket, but requesting the reader's exit must not.
+    connection.writers.fetch_add(1, Ordering::AcqRel);
+    let reading = socket.lock().unwrap();
+    connection.writers.fetch_sub(1, Ordering::AcqRel);
+    assert!(open.load(Ordering::Acquire));
+    let closing = std::thread::spawn(move || drop(connection));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while open.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let signalled = !open.load(Ordering::Acquire);
+    drop(reading);
+    closing.join().unwrap();
+    assert!(signalled);
+}
+
 /// The Codex status reader writes one registry line per thread status
 /// change, the status object whole, `notLoaded` when a thread leaves the
 /// loaded list, and nothing while the control socket is absent.
