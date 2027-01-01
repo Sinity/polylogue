@@ -345,7 +345,7 @@ transcript usage and are excluded from the measures above.
 
 A model may be missing from the catalog, or its first price may come after the response. A known model can also lack a multiplier for the service tier or speed, or a rate for a cache read, write or longer-lived write. If the provider omitted input or output counts, a new price alone cannot supply the cost. Such a response appears only if its model is unknown.
 
-Status uses current token summaries to rule out sessions with no possible gap. For a possible gap it reads the responses, including on the first partial day, so the timestamp and count refer to the actual selection. A pending session or a price override that splits a stored prompt band also uses the individual responses.
+Status uses current token summaries to rule out sessions with no possible gap. It reads recent sessions first to find each unknown model’s newest response. For a fully selected day in a session without a provider page, the stored count suffices once the current session’s latest message start is at or before that response. Status reads individual responses to resolve partial days, possible copies across pages, uncertain prices and stale token summaries. A price override that splits a stored prompt band also uses individual responses.
 
 **Turn cost and tokens.** Turn structure follows the active path. Turn cost and tokens use the same own-response population as session totals, including responses off the active path: rows in session order before the next turn's first message, with all earlier rows included in the first turn. A turn exposes `cost_complete` and `unpriced_responses`; a partial cost is a lower bound, and `agg sum(cost)` and `agg avg(cost)` report `partial_cost` and `unpriced_cost`.
 

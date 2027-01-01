@@ -1659,6 +1659,103 @@ fn status_skips_priced_sessions_but_resolves_uncertain_days_from_the_rows() {
 }
 
 #[test]
+fn status_counts_older_unknowns_only_after_finding_an_exact_newest_response() {
+    let mut w = WriterArchive::new();
+    let at = T0 + DAY;
+    let reply = |id: &str, suffix: &str, time| {
+        model_message(
+            id,
+            &format!("{id}-{suffix}"),
+            "missing-a",
+            time,
+            &Usage::default(),
+        )
+    };
+    let bulk = "codex:bulk";
+    w.write_session(
+        session(bulk),
+        (0..512)
+            .map(|i| reply(bulk, &i.to_string(), at + i))
+            .collect(),
+    );
+
+    // The latest start can come before the last row, and a coarse period
+    // ending after that start does not move it. Undated rows are excluded.
+    let export = "gemini:export";
+    let mut coarse = reply(export, "coarse", at);
+    coarse.at_precision = Some(polylogue_model::Precision::Bounded);
+    coarse.at_until = polylogue_model::Timestamp::from_unix_ms(at + DAY);
+    let mut missing = reply(export, "undated", at);
+    missing.at = None;
+    missing.at_quality = polylogue_model::TimeQuality::Unknown;
+    missing.at_precision = None;
+    missing.at_until = None;
+    w.write_export_from(
+        "export",
+        "gemini-app",
+        session(export),
+        vec![reply(export, "latest", at + 900), coarse, missing],
+    );
+
+    let clipped = "codex:clipped";
+    w.write_session(
+        session(clipped),
+        vec![
+            reply(clipped, "before", T0 - 1),
+            reply(clipped, "inside", T0),
+        ],
+    );
+    let mixed = "codex:mixed";
+    w.write_session(
+        session(mixed),
+        vec![
+            reply(mixed, "first", at),
+            model_message(
+                mixed,
+                "codex:other-model",
+                "missing-b",
+                at + 1,
+                &Usage::default(),
+            ),
+        ],
+    );
+    for page in ["codex:page-a", "codex:page-b"] {
+        w.write_session(session(page), vec![reply(page, "copy", at)]);
+    }
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute_batch(
+        "INSERT INTO session_url(session_pk,url,row_key)
+         SELECT pk,'https://example.test/conversation',X'01' FROM session WHERE id LIKE 'codex:page-%';
+         UPDATE message_parse SET response_key='copied-answer' WHERE message_pk IN
+           (SELECT pk FROM message WHERE id LIKE 'codex:page-%');"
+    ).unwrap();
+    let run = || {
+        let pool = w.reads().unwrap();
+        let r = pool.reader().unwrap();
+        crate::fixture::steps(r.conn().unwrap(), |_| {
+            super::unpriced_models_since(&r, T0).unwrap()
+        })
+    };
+    let (answer, fast) = run();
+    assert_eq!(answer.len(), 2);
+    assert_eq!(
+        (answer[0].count, answer[0].newest_at),
+        (517, Some(at + 900))
+    );
+    assert_eq!((answer[1].count, answer[1].newest_at), (1, Some(at + 1)));
+    db.execute_batch(
+        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session;
+         UPDATE session SET last_active_at=0 WHERE id='gemini:export';
+         DELETE FROM session_tokens;",
+    )
+    .unwrap();
+    let (direct, slow) = run();
+    assert_eq!(answer, direct);
+    eprintln!("status unknowns: grouped {fast}, stale {slow} steps");
+    assert!(fast * 2 < slow, "{fast} vs {slow}");
+}
+
+#[test]
 fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     let mut w = WriterArchive::new();
     let id = "claude-code:many";
