@@ -24,9 +24,17 @@ impl Load {
         let (stop, until) = mpsc::channel();
         let worker = (per_minute > 0).then(|| {
             let client = client.clone();
-            thread::spawn(move || read_load(client, per_minute, until, started))
+            thread::spawn(move || {
+                read_load(|args| client.request(args), per_minute, until, started)
+            })
         });
         Self { stop, worker }
+    }
+
+    /// Only a completed fill requests one last observation of missing milestones.
+    pub fn finish_fill(self) -> Result<Vec<ReadTiming>, String> {
+        let _ = self.stop.send(());
+        self.finish()
     }
 
     pub fn finish(self) -> Result<Vec<ReadTiming>, String> {
@@ -97,6 +105,7 @@ pub(super) struct ReadTiming {
     failure: Option<Value>,
     returned: f64,
     evidence: Option<Evidence>,
+    at_completion: bool,
 }
 
 impl ReadTiming {
@@ -122,6 +131,7 @@ impl ReadTiming {
             evidence,
             class,
             seconds: reply.seconds,
+            at_completion: false,
             failure,
         }
     }
@@ -156,7 +166,7 @@ impl Targets {
 }
 
 fn read_load(
-    client: Client,
+    mut request: impl FnMut(&[&str]) -> daemon::Reply,
     per_minute: u32,
     until: Receiver<()>,
     started: Instant,
@@ -164,21 +174,19 @@ fn read_load(
     let mut timings = Vec::new();
     let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
     let mut targets = Targets::default();
-    let mut delay = Duration::ZERO;
-    while let Err(RecvTimeoutError::Timeout) = until.recv_timeout(delay) {
-        let began = Instant::now();
+    let mut probe = |requested, targets: &mut Targets| {
         let (class, reply) = match (
-            MIX[timings.len() % MIX.len()],
+            requested,
             targets.session.as_deref(),
             targets.directory.as_deref(),
         ) {
-            ("read", Some(id), _) => ("read", client.request(&[id, "read", "--budget", "4000"])),
-            ("brief", _, Some(dir)) => ("brief", client.request(&["brief", "--cwd", dir])),
+            ("read", Some(id), _) => ("read", request(&[id, "read", "--budget", "4000"])),
+            ("brief", _, Some(dir)) => ("brief", request(&["brief", "--cwd", dir])),
             ("search", Some(_), _) => {
                 let word = targets.word.as_deref().unwrap_or("test");
                 (
                     "search",
-                    client.request(&[
+                    request(&[
                         format!("messages where \"{word}\"").as_str(),
                         "--page-size",
                         "5",
@@ -186,19 +194,44 @@ fn read_load(
                 )
             }
             _ => {
-                let reply = client.request(&["sessions", "--page-size", "20"]);
+                let reply = request(&["sessions", "--page-size", "20"]);
                 if let Some(rows) = reply.value.as_ref().and_then(daemon::rows) {
                     targets.observe(rows);
                 }
                 ("list", reply)
             }
         };
-        timings.push(ReadTiming::from_reply(
-            started.elapsed().as_secs_f64(),
-            class,
-            reply,
-        ));
+        ReadTiming::from_reply(started.elapsed().as_secs_f64(), class, reply)
+    };
+    let mut delay = Duration::ZERO;
+    loop {
+        match until.recv_timeout(delay) {
+            Err(RecvTimeoutError::Disconnected) => return timings,
+            Ok(()) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let began = Instant::now();
+        timings.push(probe(MIX[timings.len() % MIX.len()], &mut targets));
         delay = interval.saturating_sub(began.elapsed());
+    }
+
+    // The last periodic request may predate convergence by a whole cycle.
+    // Ask only outstanding questions. Do not substitute extra listings for
+    // missing targets when no more sessions are expected.
+    for class in MIX {
+        let covered = timings
+            .iter()
+            .any(|t| t.class == class && t.evidence == Some(Evidence::Complete));
+        match class {
+            "list" if targets.session.is_none() || targets.directory.is_none() => {}
+            "read" | "search" if targets.session.is_none() => continue,
+            "brief" if targets.directory.is_none() => continue,
+            _ if covered => continue,
+            _ => {}
+        }
+        let mut timing = probe(class, &mut targets);
+        timing.at_completion = true;
+        timings.push(timing);
     }
     timings
 }
@@ -208,7 +241,16 @@ pub(super) fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Val
     let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
     let mut failures = Vec::new();
+    let mut completion = BTreeMap::new();
     for (turn, timing) in timings.iter().enumerate() {
+        if timing.at_completion {
+            completion.insert(timing.class, json!({
+                "seconds": timing.seconds, "returned_seconds": timing.returned,
+                "nonempty": timing.evidence.is_some(), "complete": timing.evidence == Some(Evidence::Complete),
+                "failure": timing.failure
+            }));
+            continue;
+        }
         if let Some(reason) = &timing.failure {
             *failed.entry(timing.class).or_default() += 1;
             failures.push(json!({
@@ -247,8 +289,12 @@ pub(super) fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Val
         figures.time(format!("read.{class}.p95_seconds"), Some(p95));
         figures.time(format!("read.{class}.max_seconds"), Some(max));
     }
-    json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
-           "failed": failed, "failures": failures})
+    let mut detail = json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
+           "failed": failed, "failures": failures});
+    if !completion.is_empty() {
+        detail["at_completion"] = json!(completion);
+    }
+    detail
 }
 
 #[test]
@@ -342,4 +388,95 @@ fn later_arrivals_do_not_move_the_foreground_question() {
     assert_eq!(targets.directory.as_deref(), Some("/sample"));
     assert_eq!(targets.session.as_deref(), Some("session:first"));
     assert_eq!(targets.word.as_deref(), Some("question"));
+}
+
+#[test]
+fn a_completed_fill_probes_only_missing_answers_outside_the_periodic_load() {
+    let (stop, until) = mpsc::channel();
+    let mut calls = Vec::new();
+    let timings = read_load(
+        |args| {
+            calls.push(args[0].to_owned());
+            let payload = match args[0] {
+                "sessions" => {
+                    stop.send(()).unwrap();
+                    json!({"rows":[{"id":"one","title":"Question","cwd":"/sample"}],"incomplete":[]})
+                }
+                "session:one" => {
+                    json!({"steps":[{"outcome":{"status":"done","reply":{"reply":{"document":{"items":[{}]},"snapshot":{"incomplete":[]}}}}}]})
+                }
+                "messages where \"question\"" => json!({"rows":[],"incomplete":[]}),
+                "brief" => {
+                    assert_eq!(args[2], "/sample");
+                    return daemon::Reply {
+                        code: Some(4),
+                        value: None,
+                        seconds: 2.,
+                        error: "deadline".into(),
+                    };
+                }
+                other => panic!("unexpected probe {other}"),
+            };
+            daemon::Reply {
+                code: Some(0),
+                value: Some(json!({"outcome":"ok","value":{"reply":payload}})),
+                seconds: 0.1,
+                error: String::new(),
+            }
+        },
+        1,
+        until,
+        Instant::now(),
+    );
+    assert_eq!(
+        calls,
+        [
+            "sessions",
+            "session:one",
+            "messages where \"question\"",
+            "brief"
+        ]
+    );
+    let mut figures = Figures::default();
+    let detail = read_figures(&mut figures, &timings);
+    assert_eq!(detail["answered"], json!({"list":1}));
+    assert_eq!(detail["failed"], json!({}));
+    assert_eq!(detail["at_completion"]["brief"]["failure"]["exit_code"], 4);
+    assert_eq!(detail["at_completion"]["search"]["nonempty"], false);
+    assert!(
+        figures
+            .get("read.read.first_complete_nonempty_seconds")
+            .is_some()
+    );
+    assert_eq!(figures.get("read.read.p95_seconds"), None);
+    assert_eq!(
+        figures.get("read.search.first_complete_nonempty_seconds"),
+        None
+    );
+}
+
+#[test]
+fn a_final_empty_listing_does_not_replace_missing_targets() {
+    for completed in [false, true] {
+        let (stop, until) = mpsc::channel();
+        if completed {
+            stop.send(()).unwrap();
+        }
+        drop(stop);
+        let timings = read_load(
+            |args| {
+                assert_eq!(args[0], "sessions");
+                daemon::Reply {
+                    code: Some(1),
+                    value: Some(json!({"value":{"reply":{"rows":[]}}})),
+                    seconds: 0.1,
+                    error: String::new(),
+                }
+            },
+            1,
+            until,
+            Instant::now(),
+        );
+        assert_eq!(timings.len(), usize::from(completed));
+    }
 }

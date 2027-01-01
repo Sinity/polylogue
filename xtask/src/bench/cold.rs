@@ -1420,7 +1420,11 @@ pub fn run(
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
-    let timings = reads.finish();
+    let timings = if outcome == "completed" {
+        reads.finish_fill()
+    } else {
+        reads.finish()
+    };
     let last_launch = unit.log_start;
     let log_mark = unit::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
@@ -1501,6 +1505,9 @@ pub fn run(
         "in_place": in_place,
         "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
     }));
+    if args.reads_per_minute > 0 {
+        conditions["probe_missing_at_completion"] = json!(true);
+    }
     if let Some(reparse) = reparse {
         conditions["reparse"] = reparse;
     }
