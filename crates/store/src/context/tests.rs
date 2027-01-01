@@ -959,7 +959,10 @@ fn matching_prompts_filters_a_whole_rank_and_counts_each_message_once() {
         w.write(name, messages);
     }
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let _hidden = w.note("hidden", None, None, "session:claude-code:hidden");
+    assert!(
+        !w.note("hidden", None, None, "session:claude-code:hidden")
+            .is_empty()
+    );
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let words = ["walrus".to_owned(), "harbor".to_owned()];
