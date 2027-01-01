@@ -250,3 +250,73 @@ fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
         ]
     );
 }
+
+#[test]
+fn model_facets_keep_authorship_branch_and_unknowns_when_using_token_groups() {
+    use polylogue_model::PromptKind;
+    let mut f = WriterArchive::new();
+    let mut responses: Vec<_> = (0..512)
+        .map(|i| {
+            let mut m = message_in(
+                "codex:main",
+                &format!("codex:m{i}"),
+                Role::Assistant,
+                i,
+                vec![],
+            );
+            m.model = Some("one".into());
+            m
+        })
+        .collect();
+    responses[0].model = None;
+    responses[1].model = Some(String::new());
+    responses[2].model = Some("notice".into());
+    responses[2].prompt_kind = Some(PromptKind::Harness);
+    for (name, kind) in [
+        ("delegated", PromptKind::Model),
+        ("human", PromptKind::Prose),
+    ] {
+        let mut m = message_in(
+            "codex:main",
+            &format!("codex:{name}"),
+            Role::User,
+            600,
+            vec![],
+        );
+        m.prompt_kind = Some(kind);
+        m.model = Some(name.into());
+        responses.push(m);
+    }
+    f.write_session(session("codex:main", SessionKind::Main), responses);
+    f.writer.summarize().unwrap();
+    f.writer.stop();
+    let pool = f.reads().unwrap();
+    let run = || {
+        let r = pool.reader().unwrap();
+        crate::fixture::steps(r.conn().unwrap(), |_| {
+            all(&r, "SELECT pk AS _pk FROM session", "models").0
+        })
+    };
+    let (current, fast) = run();
+    assert_eq!(current.len(), 4, "{current:?}");
+    for model in [None, Some(""), Some("one"), Some("delegated")] {
+        assert_eq!(find(&current, "models", model)["global_count"], 1);
+    }
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    db.execute_batch(
+        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
+    )
+    .unwrap();
+    let (direct, fallback) = run();
+    assert_eq!(current, direct);
+    eprintln!("model facets: current {fast} steps, pending {fallback}");
+    assert!(fast * 2 < fallback, "{fast} vs {fallback}");
+    db.execute_batch(
+        "DELETE FROM summary_pending;
+        UPDATE message SET on_active_path=0 WHERE id='codex:m0'",
+    )
+    .unwrap();
+    let (marked, _) = run();
+    assert_eq!(marked.len(), 3);
+    assert!(marked.iter().all(|row| !row["value"].is_null()));
+}

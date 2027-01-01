@@ -101,6 +101,20 @@ fn shell_stages_count_occurrences_calls_and_sessions_in_the_query_population() {
 }
 
 pub(super) fn catalog_measures_use_selected_sessions_and_typed_fields(archive: &WriterArchive) {
+    // The reader benchmark's date cut precedes Morrow. On the second day
+    // the subagent and parent are two physical sessions in one logical root.
+    let daily = q(
+        archive,
+        "sessions where since:2026-06-01 | measure daily:sessions",
+    );
+    let physical = q(
+        archive,
+        "sessions where since:2026-06-01 | measure daily:physical_sessions",
+    );
+    assert_eq!(daily["data"]["days"][1], json!(["2026-10-02", 1]));
+    assert_eq!(physical["data"]["days"][1], json!(["2026-10-02", 2]));
+    let facets = q(archive, "sessions where since:2026-06-01 | measure facets");
+    assert_eq!(facets["data"]["summary"]["selected_sessions"], 6);
     let all = q(archive, "sessions | measure facets:deep");
     let selected = q(
         archive,
