@@ -169,7 +169,8 @@ fn repeated_exchange_imports_show_separate_usage_and_the_thread_creation_clock()
     assert_eq!(usage["counted_receipts"], 1);
     assert_eq!(usage["output_including_reasoning"], 2000);
     assert!(usage["api_equivalent_nusd"].is_null());
-    let at = polylogue_model::Timestamp::parse_rfc3339(started.unwrap().as_str().unwrap()).unwrap();
+    let at = polylogue_model::Timestamp::parse_rfc3339(started.as_ref().unwrap().as_str().unwrap())
+        .unwrap();
     assert_eq!(at.unix_ms(), 0x019b8d996900_i64);
     assert_eq!(import(&env, &path).already_stored.len(), 1);
     assert_eq!(read(id).0, usage);
@@ -177,6 +178,13 @@ fn repeated_exchange_imports_show_separate_usage_and_the_thread_creation_clock()
     assert_eq!(partial["stores"], 2);
     assert_eq!(partial["uncovered_turns"], 3);
     assert_eq!(partial["input_including_cache"], 5100);
+
+    // Rebuild solely from archived inputs. No launcher or original survives.
+    std::fs::remove_file(path).unwrap();
+    let rebuilt = cli(&env, &["rebuild-index"]);
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert_eq!(read(id), (usage, started));
+    assert_eq!(read("claude-code:session_example0001").0, partial);
     let visible = cli(&env, &[&format!("session:{id}"), "read"]);
     let text = String::from_utf8(visible.stdout).unwrap();
     assert!(
