@@ -349,6 +349,11 @@ impl<'p, 'v> Rolling<'p, 'v> {
             }
             let idle =
                 self.folding.is_empty() && self.written.is_empty() && batch.sessions.is_empty();
+            let allowance = if idle && self.due.len() == 1 {
+                Allowance::Whole(self.pass.work_kib)
+            } else {
+                Allowance::Shared(self.pass.work_kib)
+            };
             let Some((pk, charge)) = self.due.get_mut(at) else {
                 break;
             };
@@ -359,7 +364,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
                     continue;
                 }
                 Charge::Unread if !idle => break,
-                Charge::Unread => Prepared::at(read, pk, self.pass.work_kib, self.pass.versions)?,
+                Charge::Unread => Prepared::at(read, pk, allowance, self.pass.versions)?,
                 Charge::Read(prepared) => match prepared.take() {
                     // A charge covers the cut it was read at.
                     Some(prepared)
@@ -368,7 +373,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
                     {
                         Some(prepared)
                     }
-                    _ => Prepared::at(read, pk, self.pass.work_kib, self.pass.versions)?,
+                    _ => Prepared::at(read, pk, allowance, self.pass.versions)?,
                 },
             };
             let Some(prepared) = prepared else {
@@ -495,7 +500,9 @@ impl<'p, 'v> Rolling<'p, 'v> {
             let work_kib = self.pass.work_kib;
             let versions = self.versions.clone();
             let lent = (self.workers.submit)(self.workers.job(move |read| {
-                let charge = read.and_then(|read| Prepared::at(read, pk, work_kib, &versions));
+                let charge = read.and_then(|read| {
+                    Prepared::at(read, pk, Allowance::Shared(work_kib), &versions)
+                });
                 answer.send(Done::Charged(charge));
             }));
             if !lent {
