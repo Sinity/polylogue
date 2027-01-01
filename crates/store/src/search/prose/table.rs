@@ -380,9 +380,22 @@ impl Ordered {
         let Some(mut stream) = self.more.clone() else {
             return Ok(());
         };
-        let mut heap = BinaryHeap::new();
+        let mut heap = BinaryHeap::<Hit>::new();
         let mut overflow = false;
         while let Some(found) = stream.advance(snapshot)? {
+            // Rank comes first. Read the time and block only for contenders
+            // and ties. Even a strict loser can be needed on the next refill.
+            if after.is_some_and(|last| found.rank.total_cmp(&last.found.rank).is_lt()) {
+                continue;
+            }
+            if heap.len() == self.width
+                && heap
+                    .peek()
+                    .is_some_and(|worst| found.rank.total_cmp(&worst.found.rank).is_gt())
+            {
+                overflow = true;
+                continue;
+            }
             let item = self.hit(found);
             if after.is_some_and(|last| item <= last) {
                 continue;

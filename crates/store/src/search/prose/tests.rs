@@ -903,3 +903,31 @@ fn long_prose_words_distinguish_exact_hits_prefixes_and_counts() {
         }
     }
 }
+
+/// Only weaker rows remain once the first batch is full. A SQL filter
+/// can still reject that whole batch and request the next one.
+#[test]
+fn weaker_prose_hits_can_fill_a_later_page_in_time_order() {
+    let (conn, mut writer) = searched();
+    for n in 0..4096 {
+        let text = if n < 128 { "amber amber" } else { "amber" };
+        writer.replace(Owner::Block(n), &[entry(n, text)]).unwrap();
+    }
+    writer.commit(1, None).unwrap();
+    let mut statement = conn.prepare(
+        r#"SELECT block FROM prose('"amber"') WHERE block>=0 AND block+0>=?1 ORDER BY rank, at DESC, block LIMIT 10"#
+    ).unwrap();
+    for start in [0, 128] {
+        let expected = (start..if start == 0 { 128 } else { 4096 })
+            .rev()
+            .filter(|n| n % 7 != 0)
+            .take(10)
+            .collect::<Vec<i64>>();
+        let ids = statement
+            .query_map([start], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ids, expected);
+    }
+}
