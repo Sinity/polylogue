@@ -19,6 +19,21 @@ struct SourceRevision {
     observation: Option<i64>,
 }
 
+impl SourceRevision {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            chain: row.get(0)?,
+            length: row.get(1)?,
+            mtime_ns: row.get(2)?,
+            ctime_ns: row.get(3)?,
+            commit_number: row.get(4)?,
+            number: row.get(5)?,
+            end_only: row.get(6)?,
+            observation: None,
+        })
+    }
+}
+
 /// At startup read each table in storage order. Joining by path would
 /// fetch the input and latest revision at random for every location.
 /// A point read only needs the inputs ever observed at that path.
@@ -59,43 +74,36 @@ fn sources(
         || crate::stored_chains::visit_imports(conn, path.map(|p| (machine, p)), |id| {
             inputs.remove(&id);
         })?;
-    let mut revisions = if latest {
-        conn.prepare_cached(&format!(
-            "SELECT i.id, 0, r.chain, r.length, r.file_mtime_ns, r.file_ctime_ns,
-                    r.commit_number, r.number,
-                    coalesce(r.compared_length < r.length AND r.agreed IS NULL, 0)
-             FROM inputs.input i CROSS JOIN inputs.revision r ON r.input=i.id
-                 AND r.number=(SELECT number FROM inputs.revision
-                               WHERE input=i.id ORDER BY number DESC LIMIT 1)
-             {} ORDER BY i.id",
-            selection("i.id")
-        ))?
+    if latest {
+        // Seek once in primary-key order. The map already excludes imports,
+        // and a descending seek yields the complete row at its first step.
+        let mut selected: Vec<_> = inputs.iter_mut().collect();
+        selected.sort_unstable_by_key(|(id, _)| *id);
+        let mut revision = conn.prepare_cached(
+            "SELECT chain, length, file_mtime_ns, file_ctime_ns, commit_number, number,
+                    coalesce(compared_length < length AND agreed IS NULL, 0)
+             FROM inputs.revision WHERE input=?1 ORDER BY number DESC LIMIT 1",
+        )?;
+        for (id, source) in selected {
+            source.revision = revision.query_row([id], SourceRevision::read).optional()?;
+        }
     } else {
         // SQLite takes bare columns from the unique max(number) row.
-        conn.prepare_cached(&format!(
-            "SELECT input, count(*) FILTER (WHERE kind = 'imported') > 0,
-                    chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
-                    coalesce(compared_length < length AND agreed IS NULL, 0)
+        let mut revisions = conn.prepare_cached(&format!(
+            "SELECT chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
+                    coalesce(compared_length < length AND agreed IS NULL, 0),
+                    input, count(*) FILTER (WHERE kind = 'imported') > 0
              FROM inputs.revision {} GROUP BY input",
             selection("input")
-        ))?
-    };
-    let mut rows = revisions.query(args)?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        if !include_imported && row.get::<_, bool>(1)? {
-            inputs.remove(&id);
-        } else if let Some(source) = inputs.get_mut(&id) {
-            source.revision = Some(SourceRevision {
-                chain: row.get(2)?,
-                length: row.get(3)?,
-                mtime_ns: row.get(4)?,
-                ctime_ns: row.get(5)?,
-                commit_number: row.get(6)?,
-                number: row.get(7)?,
-                end_only: row.get(8)?,
-                observation: None,
-            });
+        ))?;
+        let mut rows = revisions.query(args)?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(7)?;
+            if row.get::<_, bool>(8)? {
+                inputs.remove(&id);
+            } else if let Some(source) = inputs.get_mut(&id) {
+                source.revision = Some(SourceRevision::read(row)?);
+            }
         }
     }
     Ok(inputs)
@@ -150,6 +158,9 @@ impl Reader<'_> {
     /// Source observations and stored byte positions used by discovery, excluding manual imports.
     pub fn known_watched_inputs(&self, machine: &str) -> Result<Vec<KnownInput>> {
         crate::fault::check("read.watched_inputs", machine)?;
+        if crate::stored_chains::imports_only(self.conn()?)? {
+            return Ok(Vec::new());
+        }
         self.known_inputs_at(machine, None, false)
     }
 
@@ -160,8 +171,11 @@ impl Reader<'_> {
     /// The paths on `machine` of the `inputs` files that got bytes last,
     /// among the last few thousand revisions.
     pub fn recent_watched_paths(&self, machine: &str, inputs: usize) -> Result<Vec<Vec<u8>>> {
-        Ok(self
-            .conn()?
+        let conn = self.conn()?;
+        if crate::stored_chains::imports_only(conn)? {
+            return Ok(Vec::new());
+        }
+        Ok(conn
             .prepare_cached(
                 "WITH last AS MATERIALIZED (
                     SELECT input, commit_number FROM inputs.revision
@@ -185,6 +199,9 @@ impl Reader<'_> {
     ) -> Result<Vec<KnownInput>> {
         let conn = self.conn()?;
         let mut inputs = sources(conn, machine, path, include_imported)?;
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
 
         // The path index covers both columns, including the observation ID
         // from the primary key. Within a path, archive commit order need

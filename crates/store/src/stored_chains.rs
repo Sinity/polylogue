@@ -262,6 +262,16 @@ pub(crate) fn current(conn: &Connection) -> Result<bool> {
     Ok(unfollowed(conn)?.is_some_and(|(after, last)| after >= last))
 }
 
+/// A stored input always has a revision. With no unfinished chains,
+/// every input belongs to an import. Only use the totals when they
+/// include the entire capture history visible to the reader.
+pub(crate) fn imports_only(conn: &Connection) -> Result<bool> {
+    Ok(conn.scalar::<bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM chain_total WHERE finished=0 AND chains>0)",
+        [],
+    )? && current(conn)?)
+}
+
 /// Every stored file's state by origin, judged against `contracts`, in
 /// `conn`'s snapshot: the totals, with the chains of the last commits the
 /// index has not taken in yet in place of what the totals hold of them.

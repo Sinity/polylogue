@@ -941,6 +941,10 @@ fn discovery_includes_new_files_and_excludes_new_imports_before_following() {
     let positions = || {
         let reader = pool.reader().unwrap();
         assert_eq!(reader.known_inputs("test-machine").unwrap().len(), 2);
+        assert_eq!(
+            reader.recent_watched_paths("test-machine", 64).unwrap(),
+            [b"/home/op/watched".to_vec()]
+        );
         let watched = reader.known_watched_inputs("test-machine").unwrap();
         assert_eq!(watched.len(), 1);
         assert_eq!(watched[0].input_id, "watched");
