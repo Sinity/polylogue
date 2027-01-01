@@ -847,9 +847,11 @@ impl<'p> ChainParse<'p> {
         };
         let whole = chain.parser().as_ref().is_some_and(Parse::is_document);
         let chunk = if whole { u64::MAX } else { context.chunk };
-        let stored = context
-            .archive
-            .open_chain(&chain.input.id, chain.chain, chain.stored)?;
+        let stored = context.archive.open_chain_range(
+            &chain.input.id,
+            chain.chain,
+            self.reached.at..chain.stored,
+        )?;
         // A complete single blob is opened directly, bypassing the chain cursor.
         if self.reached.at == chain.stored
             || (self.reached.at == 0 && stored.single_file_blob().is_some())

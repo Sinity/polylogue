@@ -96,9 +96,19 @@ impl crate::Archive {
     /// For an immediate read, use the transaction that checked the mapping.
     /// Read to the end or release before waiting or setting the chain aside.
     pub fn open_chain(&self, input: &str, chain: i64, length: u64) -> Result<StoredChain> {
+        self.open_chain_range(input, chain, 0..length)
+    }
+
+    /// Check only the mapping needed by a reader resuming at a known byte.
+    pub fn open_chain_range(
+        &self,
+        input: &str,
+        chain: i64,
+        range: Range<u64>,
+    ) -> Result<StoredChain> {
         self.chain_snapshot(|conn, catalog| {
-            crate::staging::require_range(&conn, input, chain, 0..length)?;
-            StoredChain::open_on(conn, catalog, input, chain, length)
+            crate::staging::require_range(&conn, input, chain, range.clone())?;
+            StoredChain::open_on(conn, catalog, input, chain, range)
         })
     }
 
@@ -108,11 +118,21 @@ impl crate::Archive {
         &self,
         input: &str,
     ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
+        self.open_latest_tail(input, u64::MAX)
+    }
+
+    /// The last `bytes` of the latest revision, selected and checked together.
+    pub fn open_latest_tail(
+        &self,
+        input: &str,
+        bytes: u64,
+    ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
         self.chain_snapshot(|conn, catalog| {
             let Some(latest) = crate::read::RevisionPoint::latest(&conn, input)? else {
                 return Ok(None);
             };
-            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, latest.length)?;
+            let range = latest.length.saturating_sub(bytes)..latest.length;
+            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, range)?;
             Ok(Some((latest, stored)))
         })
     }
@@ -156,15 +176,26 @@ impl StoredChain {
         catalog: &Path,
         input: &str,
         chain: i64,
-        length: u64,
+        range: Range<u64>,
     ) -> Result<Self> {
-        let stored = Self::load_on(&conn, catalog, input, chain, 0..length)?;
+        let stored = Self::load_on(&conn, catalog, input, chain, range)?;
         stored
             .extents
             .as_ref()
             .expect("just loaded")
             .begin_read(conn);
         Ok(stored)
+    }
+
+    /// Include earlier bytes if a tail comparison needs a longer record
+    /// or turns into a whole comparison. Keep the original tail checked.
+    pub fn covering_from(&self, start: u64) -> Result<Self> {
+        if let Some(extents) = &self.extents
+            && let Some(wider) = extents.widen(start)?
+        {
+            return Ok(wider);
+        }
+        Ok(self.clone())
     }
 
     /// Checks the mapping on the caller's snapshot when it already has one.

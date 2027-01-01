@@ -153,9 +153,30 @@ impl ExtentList {
         Ok(extents)
     }
 
+    pub(super) fn widen(&self, start: u64) -> Result<Option<StoredChain>> {
+        if start >= self.start {
+            return Ok(None);
+        }
+        let conn = match self.snapshot.locked().take() {
+            Some(snapshot) => snapshot.conn,
+            None => self.reopen()?,
+        };
+        StoredChain::open_on(
+            conn,
+            &self.catalog,
+            &self.input,
+            self.chain,
+            start..self.length,
+        )
+        .map(Some)
+    }
+
     /// The extent holding byte `at`. A forward reader consumes the page
     /// before the next query. A window starting elsewhere seeks a new page.
     pub fn select(&self, at: u64, end: u64) -> Result<Extent> {
+        if at < self.start || end > self.length {
+            return Err(StoreError::stored_data("read outside checked extent range"));
+        }
         let mut slot =
             crate::ResultExt::or_internal(self.snapshot.lock(), "stored extents lock poisoned")?;
         if let Some(snapshot) = slot.as_ref()

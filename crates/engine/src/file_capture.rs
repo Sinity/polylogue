@@ -334,13 +334,16 @@ impl FileWork {
             }
         }
         let container = self.container(source)?;
-        let chain;
-        (self.head, chain) = context
-            .archive
-            .open_latest_chain(&self.file.input.id)?
-            .unzip();
+        let mut chain;
+        let archive = &context.archive;
+        (self.head, chain) = if self.file.end_only.is_some() {
+            archive.open_latest_tail(&self.file.input.id, read::OWNED_APPEND_TAIL_BYTES)?
+        } else {
+            archive.open_latest_chain(&self.file.input.id)?
+        }
+        .unzip();
         let mut stream = source.stream()?;
-        let held = match (self.head, &chain) {
+        let held = match (self.head, &mut chain) {
             (Some(head), Some(chain)) => {
                 let _doing: polylogue_store::activity::ActivityGuard =
                     polylogue_store::activity::doing_on(
@@ -443,6 +446,7 @@ impl FileWork {
             // The comparison already saw the last record boundary. Only a
             // record split by the append needs any stored bytes again.
             let (start, chain) = compared.unwrap_or_default();
+            let chain = chain.covering_from(start)?;
             let carry = chain.reader_from(Arc::clone(&context.blobs), start)?;
             references.collect_from(
                 context,
@@ -544,7 +548,7 @@ impl FileWork {
         context: &pool::Context,
         source: &Source,
         head: RevisionPoint,
-        chain: &StoredChain,
+        chain: &mut StoredChain,
         stream: &mut Box<dyn BufRead + '_>,
     ) -> Result<Held, EngineError> {
         let blobs = &context.blobs;
@@ -560,6 +564,7 @@ impl FileWork {
             return Ok(held);
         }
         self.file.end_only = None;
+        *chain = chain.covering_from(0)?;
         let (compared, document) = match self.file.named {
             Named::Location { document, .. } => {
                 let present = read::check_present(blobs);

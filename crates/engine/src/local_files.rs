@@ -71,6 +71,7 @@ fn directory_before(
     start: u64,
 ) -> Result<Option<PathBuf>, EngineError> {
     const WINDOW: u64 = 1 << 16;
+    let stored = stored.covering_from(0)?;
     let ranges = stored.ranges(blobs);
     let mut end = start;
     let mut carry = Vec::new();

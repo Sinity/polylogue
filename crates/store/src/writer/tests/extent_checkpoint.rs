@@ -225,7 +225,7 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     let (latest, comparing) = w.archive.open_latest_chain("input").unwrap().unwrap();
     let parsing = w
         .archive
-        .open_chain("input", latest.chain, latest.length)
+        .open_chain_range("input", latest.chain, 4..latest.length)
         .unwrap();
     let db = Connection::open(w.archive.paths.inputs_db()).unwrap();
     // Simulate a replaced mapping. Neither open read may splice in the
@@ -235,6 +235,7 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     assert_eq!(parsing.read_range(&blobs, 4, 6).unwrap(), b"ef");
     assert!(comparing.extents().is_err());
     assert!(parsing.read_range(&blobs, 4, 6).is_err());
+    assert!(parsing.covering_from(0).is_err());
     assert_eq!(stored_bytes(&w), b"abcabc");
 }
 

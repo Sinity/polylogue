@@ -518,10 +518,11 @@ fn appended_references(split: bool) {
         first.push_str(&format!("{filler}\n"));
     }
     if split {
-        // A lookup for the directory must cross several 64 KiB windows.
+        // Grow past the threshold for a tail comparison. Resolving the
+        // directory needs earlier bytes than the checked tail.
         first.push_str(&format!(
             "{{\"type\":\"padding\",\"text\":\"{}\"}}\n",
-            "x".repeat(150_000)
+            "x".repeat(4 << 20)
         ));
     }
     let late = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"late","local_images":["late.png"]}});
@@ -539,6 +540,12 @@ fn appended_references(split: bool) {
         .unwrap();
     let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
+    if split {
+        assert_eq!(
+            p.file_capture.provider_prefix_bytes,
+            crate::read::OWNED_APPEND_TAIL_BYTES
+        );
+    }
     let r = e.reads.reader().unwrap();
     let rows = r
         .query(
