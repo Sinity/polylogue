@@ -224,6 +224,24 @@ fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
     Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
 }
 
+/// Visit every imported input, possibly more than once. During a refill
+/// or a large backlog, visit none and let discovery use archive history.
+pub(crate) fn visit_imports(conn: &Connection, mut visit: impl FnMut(String)) -> Result<bool> {
+    let Some((after, last)) = unfollowed(conn)? else {
+        return Ok(false);
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT input FROM stored_chain WHERE finished
+         UNION ALL
+         SELECT input FROM inputs.revision
+         WHERE commit_number > ?1 AND commit_number <= ?2 AND kind = 'imported'",
+    )?;
+    for input in statement.query_map([after, last], |row| row.get(0))? {
+        visit(input?);
+    }
+    Ok(true)
+}
+
 /// Whether stored_chain covers all capture commits visible in this read.
 pub(crate) fn current(conn: &Connection) -> Result<bool> {
     Ok(unfollowed(conn)?.is_some_and(|(after, last)| after >= last))

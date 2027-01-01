@@ -239,6 +239,7 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> u64 {
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
+    reader.take_page_reads().unwrap();
     let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
         if point {
             let found = reader.known_watched_input_at("m", b"/home/op/session.jsonl");
@@ -247,6 +248,10 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> u64 {
             reader.known_watched_inputs("m").unwrap()
         }
     });
+    eprintln!(
+        "history={history}, point={point}, unrelated={unrelated}, pages={}",
+        reader.take_page_reads().unwrap()
+    );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].stored, history as u64);
     steps
@@ -260,6 +265,14 @@ fn known_inputs_work_scales_with_history_rows() {
         large <= small * 6,
         "64 rows: {small} VM steps; 256 rows: {large}"
     );
+}
+
+#[test]
+fn startup_skips_past_appends_without_observations() {
+    let small = lookup_work(8, false, 32);
+    let large = lookup_work(8, false, 8192);
+    eprintln!("startup with 32 and 8192 appends: {small} and {large} VM steps");
+    assert!(large <= small + 100, "{small} vs {large}");
 }
 
 #[test]
