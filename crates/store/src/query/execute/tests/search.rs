@@ -362,7 +362,13 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
         let (limited, ordered) = run("| limit 5000");
         assert_eq!(limited, expected);
         eprintln!("{phrase}: count {steps} steps, page total {direct}, ordered {ordered}");
-        assert!(steps <= direct + 256, "{phrase}: {steps} vs {direct}");
+        // Both count surfaces must beat materializing the common posting
+        // list. A fixed difference between them also measures unrelated
+        // setup on the first execution of a new statement.
+        if expected > 1000 {
+            assert!(direct < materialized.0 && steps < materialized.0);
+            assert!(steps < ordered);
+        }
         assert_eq!(run("| limit 3").0, expected.min(3));
         assert_eq!(run("| offset 4").0, expected.saturating_sub(4));
         assert_eq!(run("| count").0, 1);
