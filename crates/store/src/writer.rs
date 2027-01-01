@@ -1417,6 +1417,9 @@ impl IndexWriterThread {
                 if self.committed(after) {
                     self.ask_for_summaries();
                 }
+                // Summaries and search settlements can keep committing long
+                // after the last parse batch. They need the same copy policy.
+                self.copy_index_log();
             }
         }
     }
