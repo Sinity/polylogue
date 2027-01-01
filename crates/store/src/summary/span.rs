@@ -47,7 +47,7 @@ pub(crate) struct State {
     events: Option<(i64, i64)>,
 }
 
-use crate::measure::time::intervals::{Events, Rows, call_fact, check, gap};
+use crate::measure::time::intervals::{EventData, Events, Rows, call_fact, check, gap};
 
 /// The only boundary information needed to emit a suffix. An edit that
 /// outlives a check stays pending for the first check after its end.
@@ -137,8 +137,16 @@ impl Stream {
 }
 
 pub(crate) fn read_rows(conn: &rusqlite::Connection, pk: i64) -> Result<Rows> {
+    replay_rows(conn, pk, None)
+}
+
+pub(crate) fn replay_rows(
+    conn: &rusqlite::Connection,
+    pk: i64,
+    saved: Option<&mut EventData>,
+) -> Result<Rows> {
     let mut source = super::ordered::Rows::for_timing(pk);
-    let events = Events::read(conn, pk)?;
+    let events = Events::read(conn, pk, saved)?;
     let mut stream = Stream::default();
     let mut out = Output::default();
     let (mut messages, mut tools) = (Vec::new(), Vec::new());
@@ -509,8 +517,12 @@ impl OrderedSummary for SessionSpan {
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         out.interval_first = state.stream.ordinal - out.intervals.len();
         if let Some(from) = &state.whole_from {
-            let (span, facts) =
-                crate::measure::time::derive(cx.conn, cx.session_pk, CLUSTER_GAP_MS)?;
+            let (span, facts) = crate::measure::time::derive(
+                cx.conn,
+                cx.session_pk,
+                CLUSTER_GAP_MS,
+                cx.timing.borrow_mut().as_mut(),
+            )?;
             out.whole_intervals = Some((from.clone(), facts));
             out.span = Some(Box::new(span));
             return Ok(());
