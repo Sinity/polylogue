@@ -443,7 +443,17 @@ On Morrow the independent label for this query is #2, `toolu_0206` followed by `
 
 A terminal measure uses the sessions left by the preceding pipeline, including any sort and window. Hidden sessions remain eligible. Transfer pages preserve the selected order and share the population used for the summary. A change to the supplying index, inputs or authored state requires starting the measurement again. Message measures count each structural descendant once even when several selected sessions reach it. Source-time bounds include the lower endpoint and exclude the upper endpoint.
 
-**Facet counts with IDF and lift.** Per facet family, `group by F | count` over the selection beside the same count under the unit's defaults alone; IDF = ln(global sessions ÷ global sessions with the value); lift = selected share ÷ global share. A logical session counts once per value that any of its physical sessions carries; a `physical:true` listing counts physical sessions one by one. Values are paged per family. Default families: origin, model, repository, project, tag, logical month, `ends_with`; deep families add every directory's repository, author, block kind, action and flags. An empty selection returns zero counts with outcome `empty`. The model facet includes shown messages written by a model, including user turns authored by another model. A model name on a human turn or harness notice does not count.
+**What distinguishes these sessions?**
+
+`sessions where since:2026-06-01 | measure facets:models` compares the models in the selection with those in the default session listing. Each row gives the number of sessions with that value in each population. If a model appears in 6 of 20 selected sessions and 10 of 100 default sessions, its **lift** is 3. Its **IDF** is ln(100 / 10), about 2.30. Lift compares the two shares. IDF measures how rare the value is in the default population.
+
+A logical session counts once per distinct value across its parts. Two children using the same model contribute one session. A session using two models counts toward both, so shares can add up to more than 100%. A physical session selected with `physical:true` counts for itself. Model names count on messages written by a model, including user turns authored by another model. A name on a human turn or harness notice does not count.
+
+- `measure facets` returns `origins`, `models`, `repositories`, `tags`, `months` and `ends_with`.
+- `measure facets:deep` also returns `roles`, `written_by`, `block_kinds`, `actions` and `flags`.
+- Name one family after `facets:` to request just that family.
+
+Pages follow family and value order. Each page uses counts for the full populations. An empty selection keeps the global counts, reports zero selected sessions and returns `null` for lift. If a value has no global count, both weights are `null`.
 
 **Comparison.** `| measure contrast[:FIELDS]` renders chosen fields of two or more sessions with a "varies" mark per field; reading the sessions themselves side by side is the `compare` view ([reading.md](reading.md)).
 

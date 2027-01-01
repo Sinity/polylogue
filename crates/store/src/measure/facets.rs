@@ -125,14 +125,27 @@ pub(crate) fn query(options: &str) -> Result<String> {
         ));
     }
     let root = crate::query::fields::logical_root("s");
-    Ok(format!("WITH eligible AS MATERIALIZED (SELECT pk FROM temp.measure_member UNION SELECT pk FROM temp.measure_default),
-        members AS MATERIALIZED (SELECT g.family,CASE WHEN g.pk IN (SELECT pk FROM eligible) THEN g.pk ELSE {root} END AS pk,g.value
-          FROM ({}) g JOIN session s ON s.pk=g.pk)
-        SELECT f.family,f.value,
-          count(DISTINCT CASE WHEN f.pk IN (SELECT pk FROM temp.measure_member) THEN f.pk END) AS selected_count,
-          count(DISTINCT CASE WHEN f.pk IN (SELECT pk FROM temp.measure_default) THEN f.pk END) AS global_count
-        FROM members f JOIN eligible e ON e.pk=f.pk
-        GROUP BY f.family,f.value",parts.join(" UNION ALL ")))
+    // Resolve ancestry once across families. A lone sparse family (tags,
+    // for example) can instead drive the join from just its own matches.
+    let materialize = if parts.len() > 1 {
+        "MATERIALIZED"
+    } else {
+        "NOT MATERIALIZED"
+    };
+    Ok(format!(
+        "WITH roots AS {materialize} (
+           SELECT s.pk AS physical, CASE WHEN s.pk IN (SELECT pk FROM temp.measure_member)
+               OR s.pk IN (SELECT pk FROM temp.measure_default) THEN s.pk ELSE {root} END AS owner
+           FROM session s)
+         SELECT f.family,f.value,count(DISTINCT m.pk) AS selected_count,
+                count(DISTINCT d.pk) AS global_count
+         FROM ({}) f JOIN roots r ON r.physical=f.pk
+         LEFT JOIN temp.measure_member m ON m.pk=r.owner
+         LEFT JOIN temp.measure_default d ON d.pk=r.owner
+         WHERE m.pk IS NOT NULL OR d.pk IS NOT NULL
+         GROUP BY f.family,f.value",
+        parts.join(" UNION ALL ")
+    ))
 }
 
 #[derive(schemars::JsonSchema, Debug, Serialize)]

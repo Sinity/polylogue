@@ -917,6 +917,31 @@ fn outcome_counts_use_the_call_clock_and_look_past_the_selection_for_later_evide
 }
 
 #[test]
+fn unreadable_results_do_not_revisit_the_transcript() {
+    let mut w = WriterArchive::new();
+    let id = "claude-code:answered";
+    let mut calls = vec![("ok", Some(0)); 128];
+    calls.extend([("unreadable", None); 128]);
+    w.write_session(session(id), shell_runs(id, "claude-code:run", T0, &calls));
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let run = |start| {
+        let mut selection = only(&w, id);
+        selection.since = Some(start);
+        selection.until = Some(start + 128);
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            tool_calls::outcomes(&reader, &selection).unwrap()
+        })
+    };
+    let (ok, known) = run(T0);
+    let (unknown, recorded) = run(T0 + 128);
+    assert_eq!(ok.ok, 128);
+    assert_eq!(unknown.unknown, 128);
+    eprintln!("outcomes: ok {known} steps, unreadable {recorded}");
+    assert!(recorded < known * 2, "{recorded} vs {known}");
+}
+
+#[test]
 fn transitions_measure_matches_hand_count() {
     let mut w = WriterArchive::new();
     let calls = [
