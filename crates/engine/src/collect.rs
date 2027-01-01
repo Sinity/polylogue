@@ -10,7 +10,7 @@ use polylogue_model::Failure;
 use polylogue_sources::locations::{Matched, OWN_STATE, TOOLS, Tool, unrecognized_pattern};
 use polylogue_sources::{Arrival, Claim, ORIGINS, OriginSpec, Root};
 use polylogue_store::activity;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Bound;
@@ -570,20 +570,31 @@ fn reaches_into(pattern: &str, relative: &Path) -> bool {
 pub fn scan_with_file_counts(config: &Config) -> Scan {
     scan_with_known(config, &KnownFiles::new(), &AtomicBool::new(false))
         .expect("a walk nobody stops")
+        .scan
 }
 
 /// The origin's name and the facts of each file at its last observation.
-pub(crate) type KnownFiles = BTreeMap<PathBuf, (&'static str, polylogue_store::FileFacts)>;
+pub(crate) type KnownFiles = HashMap<PathBuf, (&'static str, polylogue_store::FileFacts)>;
+
+/// The full coverage report and the regular files which matched an
+/// observation. Keep those out of the changed files' ordering and queue.
+/// They still need a fresh look after listing, even without a watch event.
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub scan: Scan,
+    pub matching: Vec<FoundFile>,
+}
 
 /// Every file under every source. `None` when `stop` ended the walk.
 pub(crate) fn scan_with_known(
     config: &Config,
     known: &KnownFiles,
     stop: &AtomicBool,
-) -> Option<Scan> {
+) -> Option<Listing> {
     let stopped = || stop.load(Ordering::Relaxed);
     let sources = Sources::of(config, stop);
     let mut scan = Scan::default();
+    let mut matching = Vec::new();
     for (root, tool) in &sources.areas {
         let _doing: activity::ActivityGuard =
             activity::doing_on("walking source files", root.display().to_string());
@@ -624,6 +635,7 @@ pub(crate) fn scan_with_known(
                     continue;
                 }
             };
+            let mut collected = None;
             let (class, pattern, origin, reason) = match place {
                 Place::Ignored { pattern, reason } => {
                     let reason = Some(reason.to_owned());
@@ -654,10 +666,11 @@ pub(crate) fn scan_with_known(
                     };
                     let (class, reason) = match claim {
                         Ok(Claim::Taken) => {
-                            scan.found.push(FoundFile {
-                                path: path.clone(),
-                                origin,
-                            });
+                            let regular = unchanged_known
+                                && !alias
+                                && !origin.native_documents
+                                && !origin.is_row_dump(&path);
+                            collected = Some((origin, regular));
                             (Class::Collected, None)
                         }
                         Ok(Claim::OtherFormat) => (
@@ -707,6 +720,14 @@ pub(crate) fn scan_with_known(
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|duration| duration.as_millis().try_into().ok());
             row.newest_mtime_ms = row.newest_mtime_ms.max(mtime);
+            if let Some((origin, regular)) = collected {
+                let files = if regular {
+                    &mut matching
+                } else {
+                    &mut scan.found
+                };
+                files.push(FoundFile { path, origin });
+            }
             activity::progressed();
         }
         let unavailable = scan.unreadable[before..].iter().chain(&unchecked);
@@ -745,7 +766,7 @@ pub(crate) fn scan_with_known(
     scan.found.sort_by(|a, b| a.path.cmp(&b.path));
     scan.unreadable.sort();
     scan.unreadable.dedup();
-    (!stopped()).then_some(scan)
+    (!stopped()).then_some(Listing { scan, matching })
 }
 
 /// A file below a git working tree inside the tool's home, the home itself

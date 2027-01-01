@@ -412,6 +412,74 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
     assert_eq!(due, [About::File(one)]);
 }
 
+/// Files matching at listing time need no ordering, but a stale listing
+/// must neither hide a silent change nor discharge a whole comparison.
+#[test]
+fn a_walk_keeps_matching_files_out_of_the_changed_queue_and_checks_them_late() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let append = |n: u32, text: &str| {
+        let session = format!("s{n}");
+        home.append(
+            &format!("{session}.jsonl"),
+            &polylogue_testkit::claude_user(&format!("{session}-{text}"), &session, text),
+        );
+    };
+    let path = |n: u32| home.file(&format!("s{n}.jsonl"));
+    for n in 0..64 {
+        append(n, "first");
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+
+    append(0, "offline");
+    append(64, "new");
+    let capture = &mut engine.capture;
+    let (mut report, mut phases) = (Report::default(), Phases::unseen());
+    capture.walk();
+    capture.look(&mut report, &mut phases).unwrap();
+    while matches!(capture.walk, Walk::Listing(_)) {
+        engine
+            .answered
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        capture.take_results(&mut report);
+    }
+    let Walk::Listed(listing) = &capture.walk else {
+        panic!("walk ended without a listing");
+    };
+    assert_eq!(listing.matching.len(), 63);
+    assert_eq!(listing.scan.found.len(), 2);
+
+    // None of these post-listing changes is named by a watcher.
+    append(1, "late");
+    std::fs::remove_file(path(2)).unwrap();
+    capture.locations.get_mut(&path(3)).unwrap().due = true;
+    capture.locations.get_mut(&path(4)).unwrap().stored = 1;
+    capture.look(&mut report, &mut phases).unwrap();
+    assert_eq!(capture.found.len(), 2);
+    assert_eq!(capture.found.front().unwrap().file.path, path(0));
+    capture
+        .compare_for(Duration::MAX, &mut report, &mut phases)
+        .unwrap();
+    assert_eq!((report.full_scans, report.inputs_seen), (1, 64));
+    assert_eq!(report.inputs_changed, 5);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(capture.locations[&path(2)].facts.is_none());
+    let changed: BTreeSet<_> = capture
+        .waiting
+        .changed
+        .iter()
+        .map(|k| k.path.clone())
+        .collect();
+    assert_eq!(
+        changed,
+        BTreeSet::from([path(0), path(1), path(3), path(4)])
+    );
+    assert_eq!(capture.waiting.new.len(), 1);
+    assert_eq!(capture.waiting.new[0].path, path(64));
+    eprintln!("walk: 65 listed, 2 ordered, 63 rechecked after listing, 5 queued, 1 gone");
+}
+
 /// A path the watcher names is looked at while a walk's files are still
 /// being compared, ahead of them.
 #[test]
@@ -675,7 +743,7 @@ fn a_named_file_goes_ahead_of_the_look_for_gone_files() {
     }
     let capture = &mut engine.capture;
     capture.walk_wanted = false;
-    capture.walk = Walk::Comparing(HashSet::new());
+    capture.walk = Walk::Comparing(Comparison::default());
     let gone = |capture: &Capture| {
         let gone = |name: &&str| capture.locations[&home.file(name)].facts.is_none();
         names.iter().filter(|name| gone(name)).count()

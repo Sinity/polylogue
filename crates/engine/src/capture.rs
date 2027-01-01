@@ -11,7 +11,7 @@
 //! ([`Location`]): a copy of archive rows that the writer's answers keep
 //! current, read again whenever a write it relied on is not confirmed.
 
-use crate::collect::{self, FoundFile, Scan};
+use crate::collect::{self, FoundFile, Listing};
 use crate::databases::Databases;
 use crate::file_capture::{
     CapturedFile, EndOnly, FileCapture, FileWork, Framing, LONG_READ_BYTES, Named,
@@ -63,15 +63,21 @@ const SOURCE_WALK: &str = "source walk";
 enum Walk {
     None,
     /// The thread gives what it found when it ends.
-    Listing(Receiver<Scan>),
-    Listed(Scan),
+    Listing(Receiver<Listing>),
+    Listed(Listing),
     /// The found files are compared with the archive. A location that is not
     /// among these paths is checked for having gone.
-    Comparing(HashSet<PathBuf>),
+    Comparing(Comparison),
     /// The locations the walk did not find, still to be looked at. There can
     /// be many: every file below a folder that has since become a link is
     /// there and listed under its other path only.
     Unseen(Vec<PathBuf>),
+}
+
+#[derive(Default)]
+struct Comparison {
+    seen: HashSet<PathBuf>,
+    matching: Vec<FoundFile>,
 }
 
 impl Walk {
@@ -505,7 +511,10 @@ impl Capture {
 
     /// `about` works, or needs nothing any more.
     pub(crate) fn works(&mut self, about: impl Into<About>) {
-        self.retries.ended(&about.into());
+        // Do not copy each walked path to clear an empty retry list.
+        if self.retries.keys().next().is_some() {
+            self.retries.ended(&about.into());
+        }
     }
 
     /// A failure ends when its cause is gone. A step's ends when the step
@@ -990,12 +999,12 @@ impl Capture {
         self.start(
             SOURCE_WALK,
             move |stop| {
-                let Some(mut scan) = collect::scan_with_known(&config, &known, stop) else {
+                let Some(mut listing) = collect::scan_with_known(&config, &known, stop) else {
                     return Vec::new();
                 };
-                let errors = std::mem::take(&mut scan.errors);
+                let errors = std::mem::take(&mut listing.scan.errors);
                 // A loop that has ended takes no walk.
-                give.send(scan).ok();
+                give.send(listing).ok();
                 errors
             },
             report,
@@ -1010,7 +1019,8 @@ impl Capture {
     }
 
     /// Takes the files a walk listed.
-    fn take_walk(&mut self, mut scan: Scan, report: &mut Report) -> Result<(), EngineError> {
+    fn take_walk(&mut self, listing: Listing, report: &mut Report) -> Result<(), EngineError> {
+        let Listing { mut scan, matching } = listing;
         if let Some(watcher) = &self.watcher {
             watcher.coverage(&mut scan.roots);
         }
@@ -1054,9 +1064,10 @@ impl Capture {
         self.unreadable = scan.unreadable.into_iter().collect();
         report.unreadable_roots = self.unreadable.iter().cloned().collect();
         self.capture_databases(&scan.found, true, report)?;
-        let (found, seen) = self.in_order(scan.found, false);
+        let (found, mut seen) = self.in_order(scan.found, false);
+        seen.reserve(matching.len());
         self.found.extend(found);
-        self.walk = Walk::Comparing(seen);
+        self.walk = Walk::Comparing(Comparison { seen, matching });
         if let Some([whole, part]) = &mut self.walk_stage {
             *part = whole.child("comparing them with the archive");
         }
@@ -1102,7 +1113,7 @@ impl Capture {
         named: bool,
     ) -> (VecDeque<Found>, HashSet<PathBuf>) {
         found.retain(|file| !file.origin.is_row_dump(&file.path));
-        found.sort_by(|a, b| a.path.cmp(&b.path));
+        // Both discovery paths return these files in path order.
         found.dedup_by(|a, b| a.path == b.path);
         let seen: HashSet<PathBuf> = found.iter().map(|file| file.path.clone()).collect();
         // A watched file that changed goes ahead of files never read, and
@@ -1213,29 +1224,55 @@ impl Capture {
         }
         phases.enter("comparing source files");
         let started = Instant::now();
-        while let Some(Found { file, ahead }) = self.found.pop_front() {
-            activity::progressed();
-            let meta = std::fs::metadata(&file.path);
-            if meta.is_err()
-                && let Walk::Comparing(seen) = &mut self.walk
+        loop {
+            // Watched paths and known changes go first. Check the files
+            // that matched during listing before starting never-read ones.
+            let (file, ahead, matching) = if self.found.front().is_none_or(|f| !f.ahead)
+                && let Walk::Comparing(comparison) = &mut self.walk
+                && let Some(file) = comparison.matching.pop()
             {
-                // It went after it was listed: the walk's end looks whether
-                // it is gone.
-                seen.remove(&file.path);
-            }
-            if let Ok(meta) = meta {
+                (file, true, true)
+            } else if let Some(Found { file, ahead }) = self.found.pop_front() {
+                (file, ahead, false)
+            } else {
+                break;
+            };
+            activity::progressed();
+            // The file may have changed, disappeared or become an alias
+            // since listing, including when the watcher missed that change.
+            // One fresh lstat gives both the kind and a regular file's facts.
+            let meta = std::fs::symlink_metadata(&file.path).and_then(|meta| {
+                if meta.is_symlink() {
+                    std::fs::metadata(&file.path).map(|target| (target, true))
+                } else {
+                    Ok((meta, false))
+                }
+            });
+            if let Ok((meta, alias)) = meta {
                 report.inputs_seen += 1;
                 self.know(&file.path)?;
-                let capture = self.compare_file(&file, FileFacts::of(&meta), ahead, report)?;
+                let now = FileFacts::of(&meta);
+                let capture = if alias {
+                    self.compare_file(&file, now, ahead, report)?
+                } else {
+                    self.compare_regular(&file, now, ahead, report)?
+                };
                 if let Some(capture) = capture {
                     self.queue(capture, ahead, report);
                 }
+                if matching && let Walk::Comparing(comparison) = &mut self.walk {
+                    comparison.seen.insert(file.path);
+                }
+            } else if let Walk::Comparing(comparison) = &mut self.walk {
+                // It went after it was listed: the walk's end looks whether
+                // it is gone.
+                comparison.seen.remove(&file.path);
             }
             if started.elapsed() >= slice {
                 return Ok(());
             }
         }
-        if let Walk::Comparing(seen) = &self.walk {
+        if let Walk::Comparing(Comparison { seen, .. }) = &self.walk {
             let unseen = self
                 .locations
                 .iter()
@@ -1312,6 +1349,16 @@ impl Capture {
             }
             return Ok(None);
         }
+        self.compare_regular(file, now, at_once, report)
+    }
+
+    fn compare_regular(
+        &mut self,
+        file: &FoundFile,
+        now: FileFacts,
+        at_once: bool,
+        report: &mut Report,
+    ) -> Result<Option<FileCapture>, EngineError> {
         if file.origin.native_document(&file.path).is_some()
             && self
                 .locations
