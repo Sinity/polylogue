@@ -523,7 +523,9 @@ impl OrderedSummary for SessionSpan {
                 CLUSTER_GAP_MS,
                 cx.timing.borrow_mut().as_mut(),
             )?;
-            out.whole_intervals = Some((from.clone(), facts));
+            let (first, changed) =
+                crate::measure::time::intervals::changed_suffix(cx.conn, cx.session_pk, facts)?;
+            out.whole_intervals = Some((from.clone(), first, changed));
             out.span = Some(Box::new(span));
             return Ok(());
         }

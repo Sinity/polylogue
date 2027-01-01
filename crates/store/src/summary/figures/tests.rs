@@ -145,11 +145,11 @@ fn a_process_has_one_row_whatever_its_lines_arrive_in() {
         ("process_ended", 4, process(11, json!({}))),
     ];
     let later = [
-        // The same process after it replaced its program.
+        // The same process after it changed parent and replaced its program.
         (
             "process_started",
             5,
-            process(11, json!({"ppid": 10, "comm": "bash"})),
+            process(11, json!({"ppid": 27, "comm": "bash"})),
         ),
         ("process_ended", 6, process(99, json!({}))),
         ("process_started", 7, json!({"pid": 13, "start": 7})),
@@ -160,7 +160,7 @@ fn a_process_has_one_row_whatever_its_lines_arrive_in() {
     let expected = [
         json!({"pid": 10, "parent_pid": null, "comm": "claude", "argv": r#"["claude","-c"]"#,
                "cwd": "/w", "role": "harness", "started": 1, "ended": 8}),
-        json!({"pid": 11, "parent_pid": 10, "comm": "bash", "argv": null,
+        json!({"pid": 11, "parent_pid": 27, "comm": "bash", "argv": null,
                "cwd": null, "role": "child", "started": 2, "ended": 3}),
         json!({"pid": 12, "parent_pid": 1, "comm": null, "argv": null,
                "cwd": null, "role": "child", "started": 9, "ended": 10}),

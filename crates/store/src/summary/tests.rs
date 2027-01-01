@@ -2377,3 +2377,48 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
     assert_eq!(after, before);
     assert!(combined < separate);
 }
+
+#[test]
+fn a_small_append_leaves_the_process_prefix_off_the_writer() {
+    use super::{live, ordered::Key};
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 100, "question"));
+    w.writer.summarize().unwrap();
+    w.writer.flush().unwrap();
+    let pk = w.session_pk("claude-code:s");
+    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO live_process(session_pk,boot_id,pid,start,parent_pid,role,opened)
+         SELECT ?1,'test',i,1,1,'child',x'01' FROM n",
+        [pk],
+    )
+    .unwrap();
+    let after = Key(vec![2]);
+    let emitted = live::LiveSummaryOutput::default();
+    let apply = |replace| {
+        crate::fixture::steps(&conn, |db| {
+            live::apply(db, pk, &after, replace, &emitted, 1).unwrap()
+        })
+        .1
+    };
+    let old = apply(true);
+    let (tail, read) =
+        crate::fixture::steps(&conn, |db| live::processes_after(db, pk, &after).unwrap());
+    assert!(!tail);
+    let writer = apply(tail);
+    eprintln!("process writer steps {old} -> {writer}, worker {read}");
+    assert!(writer * 10 < old);
+    assert!(writer + read < old);
+    conn.execute(
+        "UPDATE live_process SET ended=x'03',ended_by='exit',ended_at=99 WHERE pid=1",
+        [],
+    )
+    .unwrap();
+    assert!(live::processes_after(&conn, pk, &after).unwrap());
+    conn.execute("UPDATE live_process SET opened=x'04' WHERE pid=2", [])
+        .unwrap();
+    apply(true);
+    assert_eq!(conn.query_row("SELECT count(*) FROM live_process WHERE ended IS NULL AND ended_at IS NULL AND ended_by IS NULL", [], |r| r.get::<_,usize>(0)).unwrap(), 4095);
+    assert!(!live::processes_after(&conn, pk, &after).unwrap());
+}

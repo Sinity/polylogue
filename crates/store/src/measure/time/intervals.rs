@@ -335,6 +335,20 @@ fn unchanged(conn: &Connection, pk: i64, first: usize, facts: &[Interval]) -> Re
     Ok(same)
 }
 
+/// Compare a full replay while the worker still holds the session and its
+/// read snapshot. Only the changed suffix needs to cross to the writer.
+pub(crate) fn changed_suffix(
+    conn: &Connection,
+    pk: i64,
+    mut facts: Vec<Interval>,
+) -> Result<(usize, Vec<Interval>)> {
+    let first = unchanged(conn, pk, 0, &facts)?;
+    if first == 0 {
+        return Ok((0, facts));
+    }
+    Ok((first, facts.split_off(first)))
+}
+
 /// Replaces the session's intervals from ordinal `first` on.
 pub(crate) fn write_intervals(
     conn: &Connection,
