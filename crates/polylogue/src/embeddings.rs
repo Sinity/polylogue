@@ -570,6 +570,17 @@ impl Provider {
         result
     }
 
+    // A later turn cannot change the credential captured at startup.
+    fn voyage_key(&self) -> Result<&str, EmbedError> {
+        self.credentials
+            .voyage
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                EmbedError::Halted("the startup Voyage credential is unavailable".into())
+            })
+    }
+
     async fn request(
         &self,
         model: &Model,
@@ -599,14 +610,7 @@ impl Provider {
                 ))
                 .into());
             }
-            let key = self
-                .credentials
-                .voyage
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    EmbedError::Config("the startup Voyage credential is unavailable".into())
-                })?;
+            let key = self.voyage_key()?;
             request = request.bearer_auth(key);
         }
         if self.kind == ProviderKind::Local && !is_loopback(&self.endpoint) {

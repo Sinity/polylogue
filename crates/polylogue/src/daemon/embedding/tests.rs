@@ -475,6 +475,37 @@ fn the_background_fill_embeds_what_arrives_while_calls_are_on() {
     );
 }
 
+#[test]
+fn missing_startup_credential_stops_before_the_first_request() {
+    let daemon = crate::test_daemon::start(STORED_RIVER);
+    daemon.set("embed.provider", "voyage");
+    daemon.set("embed.calls", "on");
+    let mut stage = Stage::default();
+    for _ in 0..2 {
+        let Turn::Stopped(reason) = fill(&mut stage, &daemon) else {
+            panic!("missing startup configuration cannot change on retry");
+        };
+        assert!(reason.contains("startup Voyage credential"));
+        assert_eq!(stage.sent.requests, 0);
+        assert_eq!(stage.sent.tokens, 0);
+    }
+    let status = crate::test_answers::degraded(crate::test_daemon::call(
+        &daemon.daemon,
+        "status",
+        json!({}),
+    ))
+    .0;
+    assert_eq!(status["embedding"]["state"], "stopped");
+    assert!(
+        status["embedding"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("polylogue set embed.calls off")
+    );
+    daemon.set("embed.calls", "off");
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Off(_)));
+}
+
 /// A daemon over the seeded session with model calls on, every free token
 /// stated, and nothing embedded yet.
 fn voyage_daemon(
