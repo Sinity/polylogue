@@ -171,6 +171,18 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
             .unwrap();
     }
 
+    // The third row is already committed. Only searches can miss it.
+    // wait_for would flush search as well as summaries.
+    while daemon.daemon.writer().summaries_pending().unwrap() != 0 {
+        commits
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+    let plain = crate::test_answers::ok(listing("messages where role:user | sort by id", None));
+    assert_eq!(plain["count"], 3);
+    assert_eq!(plain["count_exact"], true);
+    assert!(plain["next"].is_string());
+
     let (first, _) = crate::test_answers::degraded(listing(ordered, None));
     let (ranked_first, _) = crate::test_answers::degraded(listing(ranked, None));
     let derived_cursors = [

@@ -1510,8 +1510,7 @@ fn rows_page<'daemon>(
     let context = call.context()?;
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
-    let missing = d.missing(&reader)?;
-    let current = missing.is_empty();
+    let mut missing = d.missing(&reader)?;
     crate::daemon::query::with_ranking(
         &reader,
         &d.warm,
@@ -1527,6 +1526,8 @@ fn rows_page<'daemon>(
                     .ranked(ranking_identity, near)
             };
             crate::daemon::query::listing(&reader, ask, call, fixed, started, |prepared| {
+                prepared.retain_relevant_gaps(&mut missing);
+                let current = missing.is_empty();
                 let wait_again = rows.wait.is_some() && prepared.is_empty();
                 let mut answer = if wait_again {
                     prepared.without_exact_count()?

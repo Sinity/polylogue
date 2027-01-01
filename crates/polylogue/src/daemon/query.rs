@@ -159,6 +159,8 @@ pub struct PreparedQuery<'read, 'pool> {
     query_id: query_language::identity::QueryId,
     here: Option<polylogue_model::query_objects::HereScope>,
     count_program: Option<Program>,
+    /// Recorded before a complete page can discard its count program.
+    uses_postings: bool,
     /// The counts that explain the answer, when `--why` or an empty first
     /// page asks for them.
     explanations: Option<Explanations>,
@@ -170,6 +172,12 @@ pub struct PreparedQuery<'read, 'pool> {
     similarity: Option<std::sync::Arc<polylogue_store::vectors::Similarity>>,
 }
 impl PreparedQuery<'_, '_> {
+    pub(super) fn retain_relevant_gaps(&self, gaps: &mut Vec<polylogue_model::missing::Missing>) {
+        if !self.uses_postings {
+            gaps.retain(|gap| gap.kind != polylogue_model::missing::MissingKind::SearchText);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.answer.value.is_empty()
     }
@@ -666,6 +674,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }
             _ => false,
         };
+        let uses_postings = program.uses_search_postings();
         let count_program = if fixed.is_some()
             || (call.is_some() && ask.cursor.is_some())
             || counted
@@ -681,6 +690,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             query_id,
             here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
+            uses_postings,
             explanations,
             why,
             empty,
