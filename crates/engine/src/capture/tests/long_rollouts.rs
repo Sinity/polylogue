@@ -143,11 +143,15 @@ impl Long {
 
     /// Whether the newest chain holds what the file does.
     fn holds_the_file(&mut self) -> bool {
+        self.input_holds_file(INPUT)
+    }
+
+    fn input_holds_file(&mut self, input: &str) -> bool {
         let engine = self.engine();
         let reader = engine.reads.reader().unwrap();
-        let newest = reader.latest_chain(INPUT).unwrap().unwrap();
+        let newest = reader.latest_chain(input).unwrap().unwrap();
         let stored = reader
-            .stored_range(INPUT, newest.chain, 0, newest.stored, &engine.blobs)
+            .stored_range(input, newest.chain, 0, newest.stored, &engine.blobs)
             .unwrap();
         drop(reader);
         stored == self.bytes.as_bytes()
@@ -190,7 +194,8 @@ fn an_append_is_routed_once_but_only_its_header_can_name_the_input() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.inputs_changed, 1);
     assert_eq!(engine.capture.locations[&path].input_id, next);
-    assert_eq!(report.bytes_stored, long.length());
+    // The new input can share unchanged chunks with the original.
+    assert!(long.input_holds_file(next));
     assert!(long.end_only(), "the old input's debt is still recorded");
 }
 
