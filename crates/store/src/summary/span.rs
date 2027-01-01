@@ -47,7 +47,7 @@ pub(crate) struct State {
     events: Option<(i64, i64)>,
 }
 
-use crate::measure::time::intervals::{EventData, Events, Rows, call_fact, check, gap};
+use crate::measure::time::intervals::{Events, ReplayData, Rows, call_fact, check, gap};
 
 /// The only boundary information needed to emit a suffix. An edit that
 /// outlives a check stays pending for the first check after its end.
@@ -59,9 +59,117 @@ struct Stream {
     edits: Vec<(usize, i64)>,
 }
 
+/// The inputs to a timing replay, before any late event is applied.
+/// Keep the derived command key and classifications, never the command
+/// body or the message's blocks.
+#[derive(Clone)]
+struct ClockMessage {
+    message: Message,
+    coarse: bool,
+    tokens: Option<i64>,
+    calls: Vec<(Tool, ClockCall)>,
+    turn: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ClockCall {
+    pub position: i64,
+    pub call_id: Option<String>,
+    pub result: Option<String>,
+    pub background: bool,
+    pub poll: bool,
+    pub result_at: bool,
+    edit: bool,
+    check: bool,
+}
+
+impl ClockMessage {
+    fn new(m: &MessageRow, turn: Option<String>, replay: bool) -> Self {
+        Self {
+            message: timed_message(m),
+            coarse: coarse_clock(m),
+            tokens: m.output_tokens,
+            calls: m
+                .calls
+                .iter()
+                .filter(|c| !replay || c.counted)
+                .map(|c| {
+                    (
+                        timed_call(c, 0),
+                        ClockCall {
+                            position: c.position,
+                            call_id: c.call_id.clone(),
+                            result: c.result.as_ref().map(|r| r.id.clone()),
+                            background: c.background,
+                            poll: c.poll,
+                            result_at: c.result_at.is_some(),
+                            edit: matches!(c.action.as_deref(), Some("file_edit" | "file_write")),
+                            check: c.command.as_deref().is_some_and(check),
+                        },
+                    )
+                })
+                .collect(),
+            turn,
+        }
+    }
+
+    fn heap(&self) -> usize {
+        let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let m = &self.message;
+        m.id.capacity()
+            + m.author.capacity()
+            + bytes(&m.prompt)
+            + bytes(&m.stop)
+            + bytes(&m.last_block)
+            + bytes(&self.turn)
+            + self.calls.capacity() * size_of::<(Tool, ClockCall)>()
+            + self
+                .calls
+                .iter()
+                .map(|(tool, c)| tool.key.capacity() + bytes(&c.call_id) + bytes(&c.result))
+                .sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClockMessages {
+    rows: Vec<ClockMessage>,
+    after: Option<Key>,
+    has_items: bool,
+    heap: usize,
+}
+
+impl ClockMessages {
+    pub(crate) fn size(&self) -> usize {
+        self.heap
+            + self.rows.capacity() * size_of::<ClockMessage>()
+            + self.after.as_ref().map_or(0, |key| key.0.capacity())
+    }
+
+    /// Keep a contiguous prefix. The next replay can still start at its
+    /// last row if the rest of a long session would exceed the budget.
+    fn keep(&mut self, row: &ClockMessage, key: Key, limit: usize) -> bool {
+        let extra = if self.rows.len() == self.rows.capacity() {
+            self.rows.len().clamp(4, 4096)
+        } else {
+            0
+        };
+        let heap = self.heap + row.heap();
+        if heap + (self.rows.capacity() + extra) * size_of::<ClockMessage>() + key.0.capacity()
+            > limit
+        {
+            return false;
+        }
+        self.rows.reserve_exact(extra);
+        self.rows.push(row.clone());
+        self.heap = heap;
+        self.after = Some(key);
+        true
+    }
+}
+
 struct Replay<'a> {
     events: &'a Events,
-    turn: Option<String>,
     messages: &'a mut Vec<Message>,
     tools: &'a mut Vec<Tool>,
 }
@@ -74,14 +182,14 @@ fn coarse_clock(m: &MessageRow) -> bool {
 }
 
 impl Stream {
-    fn push(&mut self, m: &MessageRow, mut replay: Option<Replay<'_>>, out: &mut Output) {
-        let message = timed_message(m);
-        let coarse = coarse_clock(m);
+    fn push(&mut self, m: ClockMessage, mut replay: Option<Replay<'_>>, out: &mut Output) {
+        let message = &m.message;
+        let coarse = m.coarse;
         if let Some(previous) = &self.previous {
             let completion = replay
                 .as_ref()
                 .and_then(|r| r.events.completed.get(&previous.id).copied());
-            let mut fact = gap(previous, &message, m.output_tokens, completion);
+            let mut fact = gap(previous, message, m.tokens, completion);
             if self.coarse || coarse {
                 fact.party = crate::measure::time::Party::Unattributed;
                 fact.activity = "unobserved".into();
@@ -91,20 +199,17 @@ impl Stream {
             out.intervals.push(fact);
             self.ordinal += 1;
         }
-        for call in &m.calls {
-            if replay.is_some() && !call.counted {
-                continue;
-            }
-            let mut tool = timed_call(call, replay.as_ref().map_or(0, |r| r.messages.len()));
+        for (mut tool, call) in m.calls {
+            tool.message_index = replay.as_ref().map_or(0, |r| r.messages.len());
             let item = replay
                 .as_ref()
-                .and_then(|r| r.events.item(r.turn.clone(), call, &message.id));
-            let mut fact = call_fact(&message, &mut tool, call, item);
+                .and_then(|r| r.events.item(m.turn.clone(), &call, &message.id));
+            let mut fact = call_fact(message, &mut tool, &call, item);
             if coarse && item.is_none() {
                 fact.evidence = "coarse_clock".into();
                 tool.start = None;
             }
-            if call.command.as_deref().is_some_and(check)
+            if call.check
                 && let Some(start) = fact.start
             {
                 self.edits.retain(|&(ordinal, end)| {
@@ -116,7 +221,7 @@ impl Stream {
                     false
                 });
             }
-            if matches!(call.action.as_deref(), Some("file_edit" | "file_write"))
+            if call.edit
                 && fact.duration_ms().is_some()
                 && let Some(end) = fact.end
             {
@@ -131,7 +236,7 @@ impl Stream {
         if let Some(r) = replay {
             r.messages.push(message.clone());
         }
-        self.previous = Some(message);
+        self.previous = Some(m.message);
         self.coarse = coarse;
     }
 }
@@ -143,32 +248,60 @@ pub(crate) fn read_rows(conn: &rusqlite::Connection, pk: i64) -> Result<Rows> {
 pub(crate) fn replay_rows(
     conn: &rusqlite::Connection,
     pk: i64,
-    saved: Option<&mut EventData>,
+    saved: Option<&mut ReplayData>,
 ) -> Result<Rows> {
-    let mut source = super::ordered::Rows::for_timing(pk);
-    let events = Events::read(conn, pk, saved)?;
+    let mut saved = saved;
+    let events = Events::read(conn, pk, saved.as_deref_mut())?;
+    let mut prefix = saved.as_deref_mut().and_then(ReplayData::take_messages);
     let mut stream = Stream::default();
     let mut out = Output::default();
     let (mut messages, mut tools) = (Vec::new(), Vec::new());
+    let mut push = |m: ClockMessage| {
+        stream.push(
+            m,
+            Some(Replay {
+                events: &events,
+                messages: &mut messages,
+                tools: &mut tools,
+            }),
+            &mut out,
+        )
+    };
+    let mut source = super::ordered::Rows::for_timing(pk);
+    if let Some(prior) = &mut prefix {
+        // A first item clock makes the original turn IDs relevant.
+        if events.has_items() && !prior.has_items {
+            *prior = ClockMessages::default();
+        }
+        prior.has_items = events.has_items();
+        if let Some(after) = &prior.after {
+            source = super::ordered::Rows::for_timing_after(pk, after);
+        }
+        for m in &prior.rows {
+            push(m.clone());
+        }
+    }
     let mut turn = conn.prepare_cached(
         "SELECT json_extract(attrs_json,'$.attrs.turn_id') FROM message WHERE pk=?",
     )?;
+    let mut filling = prefix.as_mut();
     while let Some(m) = source.next_message(conn)? {
         let turn = if m.calls.is_empty() || !events.has_items() {
             None
         } else {
             turn.query_row([m.pk], |row| row.get(0))?
         };
-        stream.push(
-            &m,
-            Some(Replay {
-                events: &events,
-                turn,
-                messages: &mut messages,
-                tools: &mut tools,
-            }),
-            &mut out,
-        );
+        let row = ClockMessage::new(&m, turn, true);
+
+        if let Some(prior) = &mut filling
+            && !prior.keep(&row, m.key, 16 << 20)
+        {
+            filling = None;
+        }
+        push(row);
+    }
+    if let Some(data) = saved {
+        data.messages = prefix.unwrap_or_default();
     }
     for (ordinal, target) in out.check_links {
         out.intervals[ordinal].next_check = target;
@@ -501,7 +634,9 @@ impl OrderedSummary for SessionSpan {
                 }
                 if m.own {
                     if state.whole_from.is_none() {
-                        state.stream.push(m, None, out);
+                        state
+                            .stream
+                            .push(ClockMessage::new(m, None, false), None, out);
                     }
                     return Ok(state.with_code.add(m, |_| true));
                 }

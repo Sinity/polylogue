@@ -13,7 +13,7 @@
 use super::lines;
 use super::suffix::Suffix;
 use crate::Result;
-use crate::measure::time::intervals::EventData;
+use crate::measure::time::intervals::ReplayData;
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -106,7 +106,7 @@ struct SessionEnd {
     version: EndStateVersion,
     last_message: Option<Vec<u8>>,
     states: Vec<ResumeState>,
-    timing: EventData,
+    timing: ReplayData,
 }
 
 impl SessionEnd {
@@ -143,9 +143,9 @@ impl EndStates {
 
     // Move the previous bytes into the replay. A competing fold or a
     // cancelled replay can only lose reuse, never change the answer.
-    fn take_timing(&mut self, session_pk: i64) -> EventData {
+    fn take_timing(&mut self, session_pk: i64) -> ReplayData {
         let Some(saved) = self.states.get_mut(&session_pk) else {
-            return EventData::default();
+            return ReplayData::default();
         };
         self.bytes -= saved.timing.size();
         std::mem::take(&mut saved.timing)
@@ -157,7 +157,7 @@ impl EndStates {
         &mut self,
         session_pk: i64,
         states: Vec<ResumeState>,
-        timing: EventData,
+        timing: ReplayData,
         last_message: Option<Vec<u8>>,
     ) -> u64 {
         self.next_candidate += 1;
@@ -334,7 +334,7 @@ pub(crate) struct Context<'c> {
     pub conn: &'c Connection,
     pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
-    pub(super) timing: RefCell<Option<EventData>>,
+    pub(super) timing: RefCell<Option<ReplayData>>,
     pub(super) timing_unchanged: bool,
 }
 
@@ -748,7 +748,7 @@ impl OrderedSummaryDriver<'_> {
                 SessionRow::Event(e) if !e.times_messages() => {}
                 SessionRow::Event(e) => {
                     events_only = false;
-                    if self.end_states.is_some() && clocks.len() <= EventData::MAX_MEMBERS {
+                    if self.end_states.is_some() && clocks.len() <= ReplayData::MAX_MEMBERS {
                         clocks.push(e.pk);
                     }
                 }
@@ -1038,9 +1038,13 @@ impl Rows {
     /// Replaying intervals has no input attribution to publish. Select the
     /// active messages before reading their blocks and calls.
     pub(super) fn for_timing(session_pk: i64) -> Self {
+        Self::for_timing_after(session_pk, &Key::start())
+    }
+
+    pub(super) fn for_timing_after(session_pk: i64, after: &Key) -> Self {
         Self {
             timing_only: true,
-            ..Self::after(session_pk, &Key::start())
+            ..Self::after(session_pk, after)
         }
     }
 

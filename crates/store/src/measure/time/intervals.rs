@@ -3,23 +3,28 @@ use super::*;
 use crate::content::ContentRange;
 use serde_json::Value;
 
-use crate::summary::ordered::CallRow;
-/// The data of timing events in the last replay. Content group IDs never
-/// repeat within a physical index. Every replay still reads the current
-/// event order, ranges, attribution and message clocks from its snapshot.
-/// Only the exact bytes at an unchanged range can be reused.
+use crate::summary::span::{ClockCall, ClockMessages};
+
+/// Only a published append can retain the timing inputs of prior messages.
+/// Recompute intervals with the snapshot's current clocks on every replay.
+/// Content ranges have a separate proof: group IDs never repeat in an index.
 #[derive(Default)]
-pub(crate) struct EventData {
+pub(crate) struct ReplayData {
     pieces: Vec<(ContentRange, Box<[u8]>)>,
     bytes: usize,
     // Membership is reusable only across the ordered fold's published cut.
     // The byte ranges above have their own, independent identity check.
     members: Option<Vec<i64>>,
     appended: bool,
+    pub(crate) messages: ClockMessages,
 }
 
-impl EventData {
+impl ReplayData {
     pub(crate) fn size(&self) -> usize {
+        self.events_size() + self.messages.size()
+    }
+
+    fn events_size(&self) -> usize {
         self.bytes
             + self
                 .members
@@ -44,6 +49,11 @@ impl EventData {
 
     pub(crate) const MAX_MEMBERS: usize = 1 << 17;
 
+    pub(crate) fn take_messages(&mut self) -> Option<ClockMessages> {
+        self.members.as_ref()?;
+        Some(std::mem::take(&mut self.messages))
+    }
+
     fn truncate(&mut self, count: usize) {
         while self.pieces.len() > count {
             self.bytes -= self.pieces.pop().unwrap().1.len();
@@ -67,7 +77,7 @@ impl EventData {
         self.truncate(i);
         // Keep only a prefix, charging these bytes to the end states of
         // this index. One very large record must not displace every session.
-        if self.pieces.len() == i && self.size() + bytes.len() <= 8 << 20 {
+        if self.pieces.len() == i && self.events_size() + bytes.len() <= 8 << 20 {
             self.pieces.push((range, bytes.into()));
             self.bytes += bytes.len();
         }
@@ -84,7 +94,7 @@ impl Events {
     pub(crate) fn read(
         conn: &Connection,
         pk: i64,
-        mut saved: Option<&mut EventData>,
+        mut saved: Option<&mut ReplayData>,
     ) -> Result<Self> {
         let mut events = Self::default();
         let mut content = crate::content::Reader::with_group_cache();
@@ -125,7 +135,7 @@ impl Events {
         let mut count = 0;
         while let Some(row) = rows.next()? {
             if let Some(ids) = &mut found {
-                if ids.len() < EventData::MAX_MEMBERS {
+                if ids.len() < ReplayData::MAX_MEMBERS {
                     ids.push(row.get(7)?);
                 } else {
                     found = None;
@@ -170,6 +180,7 @@ impl Events {
         if let Some(cache) = saved {
             cache.truncate(count);
             if discover {
+                cache.messages = ClockMessages::default();
                 cache.members = found;
             }
         }
@@ -183,7 +194,7 @@ impl Events {
     pub(crate) fn item(
         &self,
         turn: Option<String>,
-        call: &CallRow,
+        call: &ClockCall,
         message: &str,
     ) -> Option<&Value> {
         let items = self.items.get(&(turn, call.call_id.clone()?))?;
@@ -261,7 +272,7 @@ pub(crate) fn gap(
 pub(crate) fn call_fact(
     message: &Message,
     tool: &mut Tool,
-    call: &CallRow,
+    call: &ClockCall,
     item: Option<&Value>,
 ) -> Interval {
     let evidence = if call.background {
@@ -274,7 +285,7 @@ pub(crate) fn call_fact(
         tool.end = item["completed_at_ms"].as_i64();
         tool.paired |= tool.end.is_some();
         "item_time"
-    } else if call.result_at.is_some() && tool.end.is_some() {
+    } else if call.result_at && tool.end.is_some() {
         "result_at"
     } else {
         "message_pair"
@@ -298,7 +309,7 @@ pub(crate) fn call_fact(
         start: tool.start,
         end: tool.end,
         evidence: evidence.into(),
-        cause: call.result.as_ref().map(|r| r.id.clone()),
+        cause: call.result.clone(),
         tokens: None,
         censored: !tool.paired,
         next_check: None,
@@ -335,7 +346,7 @@ pub(crate) fn derive(
     conn: &Connection,
     pk: i64,
     gap_ms: i64,
-    saved: Option<&mut EventData>,
+    saved: Option<&mut ReplayData>,
 ) -> Result<Derived> {
     let rows = crate::summary::span::replay_rows(conn, pk, saved)?;
     let (span, parties) = if rows.messages.is_empty() {
