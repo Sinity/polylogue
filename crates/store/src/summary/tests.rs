@@ -1550,6 +1550,19 @@ fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
             )
             .unwrap();
         super::mark(&index, pk, &super::Key::start(), None).unwrap();
+        let marks = || {
+            index
+                .query_row(
+                    "SELECT count(*) FROM summary_mark WHERE session_pk=?1",
+                    [pk],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(marks(), 0);
+        // A later mark can be needed to salvage a fold taken at zero.
+        super::mark(&index, pk, &super::Key::past_every_row(), None).unwrap();
+        assert_eq!(marks(), 1);
     }
     let pause = w.writer.sender().pause_summary_for_test();
     w.write_underived("s", prose("s", 3_000, 500_000, "one more question"));

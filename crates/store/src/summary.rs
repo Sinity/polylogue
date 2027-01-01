@@ -221,6 +221,13 @@ pub(crate) fn mark(
     )?
     .query_row(params![session_pk, from.0, observed_at], |r| r.get::<_, i64>(0))
     .and_then(|marked| {
+        // The pending row already carries the first change. No fold can
+        // ask for marks after a counter smaller than zero. An edit past
+        // the last row still needs a witness to distinguish it from a
+        // version-only refresh (session_sql::VERSION_ONLY).
+        if marked == 0 && *from != Key::past_every_row() {
+            return Ok(0);
+        }
         conn.prepare_cached(
             "INSERT OR REPLACE INTO summary_mark(session_pk, marked, from_order) VALUES (?1, ?2, ?3)",
         )?
@@ -1412,7 +1419,10 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             applied.push(false);
             continue;
         }
-        forget_marks(tx, session)?;
+        // The final step removes all marks together with the pending row.
+        if !write.finish {
+            forget_marks(tx, session)?;
+        }
         let counter = match commit {
             Some(counter) => counter,
             None => *commit.insert(crate::archive::bump_counter(tx)?),

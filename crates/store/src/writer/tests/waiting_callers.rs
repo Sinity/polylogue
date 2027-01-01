@@ -271,3 +271,53 @@ fn a_log_copy_lets_settles_go_to_a_caller_waiting_for_search() {
         [IndexWriterMessage::Batch(_)]
     ));
 }
+
+#[test]
+fn ready_rows_share_a_background_summary_but_do_not_cross_a_flush() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use crate::summary::{self, Pass, VERSIONS};
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 1000, "open"));
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    summary::mark(&db, pk, &summary::Key::start(), None).unwrap();
+    for (waited, barrier) in [(false, false), (true, false), (false, true)] {
+        let mut turn = Turn::new(Hold::Nothing, false, false);
+        let mut held = HeldBack::new();
+        let (sender, ready) = sync_channel(2);
+        if barrier {
+            sender
+                .send(IndexWriterMessage::Flush {
+                    reply: sync_channel(1).0,
+                    search: None,
+                    archive_report: None,
+                })
+                .unwrap();
+        }
+        sender.send(some_rows(Waits::Reader)).unwrap();
+        let result = Pass::new(&VERSIONS).run(
+            &db,
+            &mut |write| {
+                assert!(write.finishes());
+                turn.fill(
+                    IndexWriterMessage::SummaryWrite(Box::new(write), waited, sync_channel(1).0),
+                    usize::MAX,
+                    &ready,
+                    &mut held,
+                );
+                Err(StoreError::WriterGone)
+            },
+            &|| false,
+            true,
+            &mut || Ok(()),
+        );
+        assert!(matches!(result, Err(StoreError::WriterGone)));
+        assert_eq!(turn.group.len(), usize::from(!waited && !barrier));
+        assert_eq!(
+            matches!(held.front(), Some(IndexWriterMessage::Flush { .. })),
+            barrier
+        );
+        assert_eq!(ready.try_recv().is_ok(), waited || barrier);
+    }
+}

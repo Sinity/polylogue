@@ -327,8 +327,8 @@ pub fn display_title(s: &str) -> String {
 }
 
 /// A mark from [`crate::summary::mark_moved_versions`] alone. The first
-/// row change also starts at marked=0 and can be past the last ordered row,
-/// but leaves a summary_mark. Further marks advance the counter. Publishing
+/// row change also starts at marked=0. If it is past the last ordered
+/// row it leaves a summary_mark. Further marks advance the counter. Publishing
 /// changed command normalization moves the restart key to the beginning.
 pub(crate) const VERSION_ONLY: &str = "(dd.from_order=X'FF' AND dd.marked=0 AND dd.lineage=0
       AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";

@@ -682,7 +682,10 @@ inside one transaction.
   all of it at once: never part of a group. A batch's session rows commit
   with it or its sessions read as pending until a later commit composes
   them ([composition](#composition)). Summaries and search entries are
-  computed from committed rows, so they follow a batch by one commit.
+  computed from committed rows. A finished background summary can share
+  the next batch when its rows are already queued. The writer checks
+  the summary against those changes before publishing it. A flush or a
+  waiting reader ends the batch as usual.
 - **When a batch commits.** At once when someone waits for it: a live
   capture, an import finishing or failing, a flush, a waiting reader, a
   stop. A live change arriving during catch-up joins the open batch and
