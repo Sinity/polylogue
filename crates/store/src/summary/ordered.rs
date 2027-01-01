@@ -1252,7 +1252,11 @@ impl OrderedSummaryDriver<'_> {
             let saved = locked.published(session_pk, resume_at);
             let prior = saved.and_then(|saved| saved.messages_before(from));
             let bound = locked.process_bound(session_pk, resume_at);
-            let processes_intact = bound.is_some_and(|key| key <= &after);
+            // The chosen checkpoint can precede unchanged process events.
+            // Only a publication certifies that these lines were applied.
+            // A retry can carry an upper bound but not that guarantee.
+            let replayed = saved.is_some() && bound.is_some_and(|key| &after < key && key < from);
+            let processes_intact = replayed || bound.is_some_and(|key| key <= &after);
             // Keep a tighter upper bound across successive rewinds that
             // emit no process lines. A new line is necessarily after it.
             let process_bound = output
@@ -1261,6 +1265,9 @@ impl OrderedSummaryDriver<'_> {
             let mut prefix = locked.message_prefix(session_pk, resume_at, from);
             let prior = prior.map(<[u8]>::to_vec);
             drop(locked);
+            if replayed {
+                output.live.skip_published_processes(from);
+            }
             let messages = match (prior, last_message.as_ref()) {
                 (Some(old), Some(new)) if &old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if &old < new => MessageChange::Appended {

@@ -50,6 +50,13 @@ impl LiveSummaryOutput {
             .map_or_else(|| after.clone(), |line| line.3.clone())
     }
 
+    /// Process lines depend on the event alone. Keep replaying the other
+    /// live outputs from the checkpoint, including interval and usage state.
+    pub(super) fn skip_published_processes(&mut self, from: &Key) {
+        let n = self.lines.partition_point(|line| &line.3 < from);
+        self.lines.drain(..n);
+    }
+
     /// The interval and process streams each follow session order.
     pub(super) fn first_row(&self) -> Option<&Key> {
         self.intervals
@@ -66,12 +73,16 @@ fn a_process_or_session_end_advances_the_process_bound() {
     let mut out = LiveSummaryOutput::default();
     let before = Key(vec![1]);
     assert_eq!(out.process_bound(&before), before);
-    for (n, kind) in [(2, "process.started"), (3, SESSION_END)] {
+    for (n, kind) in [(2, "process_started"), (3, SESSION_END)] {
         let key = Key(vec![n]);
         out.lines
             .push((kind.to_owned(), 42, Json::Null, key.clone()));
         assert_eq!(out.process_bound(&before), key);
     }
+    let changed = Key(vec![3]);
+    out.skip_published_processes(&changed);
+    assert_eq!(out.first_row(), Some(&changed));
+    assert_eq!(out.process_bound(&before), changed);
 }
 
 impl OrderedSummary for Live {

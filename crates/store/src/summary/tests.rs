@@ -2967,3 +2967,53 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         w.writer.summarize().unwrap();
     }
 }
+
+#[test]
+fn a_rewind_past_published_processes_only_writes_changed_lines() {
+    use super::ordered::{Key, OrderedSummaryDriver};
+    let mut w = WriterArchive::new();
+    let mut start = event("claude-code:s", "process_started", 100, None);
+    start.data = json!({"pid": 7, "start": 10, "boot_id": "test"});
+    w.events.push(start);
+    w.events.push(event("claude-code:s", "queue", 300, None));
+    w.write("s", prose("s", 1, 50, "question"));
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    db.execute("DELETE FROM summary_resume WHERE session_pk=?1", [pk])
+        .unwrap();
+    let cache = std::sync::Mutex::default();
+    let driver = OrderedSummaryDriver {
+        conn: &db,
+        end_states: Some(&cache),
+    };
+    let key = |kind: &str| {
+        db.query_row(
+            "SELECT session_order,id FROM event WHERE session_pk=?1 AND kind=?2",
+            rusqlite::params![pk, kind],
+            |r| {
+                Ok(Key::event(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let opening = key("process_started");
+    let late = key("queue");
+    let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+    assert_eq!(seed.output.live.first_row(), Some(&opening));
+    cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
+    let unchanged = driver.resume(pk, &late, Some(1), None).unwrap();
+    assert!(unchanged.after < opening);
+    assert!(unchanged.processes_intact);
+    assert!(unchanged.output.live.first_row().is_none());
+    cache.lock().unwrap().publish(pk, unchanged.end.unwrap(), 2);
+    for (from, commit) in [(&opening, 2), (&late, 1)] {
+        let replay = driver.resume(pk, from, Some(commit), None).unwrap();
+        assert!(!replay.processes_intact);
+        assert_eq!(replay.output.live.first_row(), Some(&opening));
+    }
+}
