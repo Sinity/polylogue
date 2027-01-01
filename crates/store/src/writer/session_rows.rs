@@ -103,6 +103,38 @@ fn visit_copy_origins(
     }
 }
 
+/// A result can also answer a call in another conversation, but only
+/// through the original of the message containing that call (see the
+/// candidate sessions in `pair_calls`). Start at sessions showing copies,
+/// then seek the changed call IDs. Starting at the original session walks
+/// its entire history on each result, even when nobody copied anything.
+/// Only the initial changes propagate: a copy does not forward results.
+fn include_copied_calls(tx: &Connection, calls: &mut BTreeSet<(i64, String)>) -> Result<()> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let mut statement = tx.prepare_cached(
+        "WITH changed AS MATERIALIZED (
+             SELECT value ->> 0 AS origin, value ->> 1 AS id FROM json_each(?1)
+         )
+         SELECT DISTINCT s.session_pk, t.call_id
+         FROM (SELECT DISTINCT session_pk FROM message INDEXED BY message_copy
+               WHERE copy_of IS NOT NULL) s
+         CROSS JOIN changed x
+         CROSS JOIN tool_call t ON t.session_pk=s.session_pk AND t.call_id=x.id
+         CROSS JOIN block b ON b.pk=t.call_block_pk
+         CROSS JOIN message c ON c.pk=b.message_pk
+         CROSS JOIN message o ON o.id=c.copy_of
+         WHERE s.session_pk<>x.origin AND o.session_pk=x.origin",
+    )?;
+    for row in statement.query_map([serde_json::to_string(calls)?], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })? {
+        calls.insert(row?);
+    }
+    Ok(())
+}
+
 /// Which messages can read a changed fact, in increasing order of scope.
 /// A statement in another session can supply a parent only if it resolves there.
 /// Comparing several parents within one session also reads raw ancestry.
@@ -1123,34 +1155,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 calls.insert((pk, call));
             }
         }
-        // A conversation's own message for an ID its origin shows otherwise
-        // can make a call whose result the copied prefix holds in the
-        // origin's session: pair it there too.
-        // The sessions copying a session's messages are read once per
-        // session, not once per call: the read visits every message of it.
-        let mut copies = BTreeMap::<i64, Vec<i64>>::new();
-        for (session_pk, call_id) in calls.clone() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = copies.entry(session_pk) {
-                let found = self
-                    .tx()
-                    .prepare_cached(
-                        "SELECT DISTINCT c.session_pk FROM message c INDEXED BY message_copy
-                         JOIN message o ON o.id=c.copy_of
-                         WHERE c.copy_of IS NOT NULL AND o.session_pk=?1 AND c.session_pk<>?1",
-                    )?
-                    .query_map([session_pk], |row| row.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                entry.insert(found);
-            }
-            for &copy in &copies[&session_pk] {
-                if self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2)",
-                    params![copy, call_id],
-                )? {
-                    calls.insert((copy, call_id.clone()));
-                }
-            }
-        }
+        include_copied_calls(self.tx(), &mut calls)?;
         for (session_pk, call_id) in calls {
             let session: Option<String> = self
                 .tx()

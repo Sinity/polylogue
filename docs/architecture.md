@@ -456,7 +456,11 @@ store's module documentation, not of this page.
   follows the keys they affect and their dependencies, including alias and
   parent lookups and readers in other sessions, and reuses a result whose
   inputs and rules still agree. Where a smaller scope cannot be proved, it
-  composes the whole session. A shared message whose owner supplies a
+  composes the whole session. When a tool result arrives late, only a
+  copy of the message containing the call can inherit it. The writer
+  seeks changed call IDs in sessions showing copies and checks the
+  original message, without walking the original conversation.
+  A shared message whose owner supplies a
   parent cannot borrow one from another session. Appending a prompt in
   that other session therefore leaves this message alone. The statement
   still counts toward the messages shown elsewhere. A change to the
