@@ -331,13 +331,22 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
             assert_eq!(n, expected);
             (work, read.take_page_reads().unwrap())
         };
-        let direct_plan = measure(&program.statements.count(false));
+        let count = program.statements.count(false);
+        let direct_plan = measure(&count);
+        let posted = &program.statements.candidates[0].named;
+        let materialized = measure(&count.replace(
+            posted,
+            &format!("WITH hits(id) AS MATERIALIZED ({posted}) SELECT id AS rowid FROM hits"),
+        ));
         let joined = measure(&format!(
             "SELECT count(*),0 FROM ({})",
             program.statements.members(false)
         ));
-        eprintln!("{phrase}: count steps/pages {direct_plan:?}, joined {joined:?}");
+        eprintln!(
+            "{phrase}: count steps/pages {direct_plan:?}, materialized {materialized:?}, joined {joined:?}"
+        );
         if expected > 1000 {
+            assert!(direct_plan.0 < materialized.0);
             assert!(direct_plan.1 < joined.1);
         }
         let (total, direct) = counted(&reader, || reader.query_count(&program).unwrap());
@@ -353,7 +362,13 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
         let (limited, ordered) = run("| limit 5000");
         assert_eq!(limited, expected);
         eprintln!("{phrase}: count {steps} steps, page total {direct}, ordered {ordered}");
-        assert!(steps <= direct + 256, "{phrase}: {steps} vs {direct}");
+        // Both count surfaces must beat materializing the common posting
+        // list. A fixed difference between them also measures unrelated
+        // setup on the first execution of a new statement.
+        if expected > 1000 {
+            assert!(direct < materialized.0 && steps < materialized.0);
+            assert!(steps < ordered);
+        }
         assert_eq!(run("| limit 3").0, expected.min(3));
         assert_eq!(run("| offset 4").0, expected.saturating_sub(4));
         assert_eq!(run("| count").0, 1);
@@ -2689,6 +2704,8 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
     for (condition, expected) in [
         (r#"command:"git status""#, 6),
         (r#"path:"git status""#, 6),
+        ("command:(git|status)", 6),
+        ("path:(git|status)", 6),
         (r#"command:"git status" session:claude-code:marked"#, 2),
         (r#"command:"git status" command:short"#, 4),
         (r#"command:"status --short""#, 4),

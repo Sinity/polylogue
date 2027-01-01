@@ -48,22 +48,29 @@ struct Population {
 
 /// A plain command or path count needs no message body or session
 /// columns. Only a marked session can hide the message owning the call.
-/// Leave the candidate test intact so the postings still drive the count.
-fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option<String> {
+/// Stream a single trigram cursor: each rowid occurs at most once.
+fn count_call_matches(
+    selection: &Selection,
+    parts: &SelectionSql<'_>,
+    candidates: &[Candidates],
+) -> Option<String> {
     use polylogue_query::fields::FieldId;
     use units::DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
-    if selection.unit != Unit::ToolCalls
-        || parts.measured
-        || !matches!(
-            selection.conjuncts().as_slice(),
-            [Filter::Field(FieldTest {
-                field: FieldId::ToolCallsCommand | FieldId::ToolCallsPath,
-                ..
-            })]
-        )
-    {
+    if selection.unit != Unit::ToolCalls || parts.measured {
         return None;
     }
+    let [candidate] = candidates else { return None };
+    let filters = selection.conjuncts();
+    let [
+        Filter::Field(FieldTest {
+            field: FieldId::ToolCallsCommand | FieldId::ToolCallsPath,
+            test: Test::Special(test),
+            ..
+        }),
+    ] = filters.as_slice()
+    else {
+        return None;
+    };
     let [
         (NotDuplicate, _),
         (OnActivePath, _),
@@ -83,8 +90,20 @@ fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option
     let visible = fields::visible_session_key(&session);
     let unmarked = crate::session_sql::unmarked(&session);
     let own = crate::session_sql::own_messages("m", None);
+    // A set can name the same call via multiple terms. Keep the
+    // membership test for that case, so a call still counts only once.
+    let (from, matches) = match test {
+        SpecialCondition::One { .. } | SpecialCondition::Parameter(_) => (
+            format!(
+                "({}) hit CROSS JOIN tool_call {t} ON {t}.pk=hit.rowid",
+                candidate.named
+            ),
+            matches.clone(),
+        ),
+        _ => (format!("tool_call {t}"), candidate.drive(matches)),
+    };
     Some(format!(
-        "SELECT count(*), 0 FROM tool_call {t}
+        "SELECT count(*), 0 FROM {from}
          WHERE ({visible}) AND ({action}) AND ({matches})
            AND ({unmarked} OR EXISTS (
              SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk
@@ -586,7 +605,7 @@ impl<'a> Compiler<'a> {
                         text.leg.hits(&text.leg.shown, false, None)
                     )),
                     None if similarity.is_none() && !self.candidates.is_empty() => {
-                        count_call_matches(selection, parts)
+                        count_call_matches(selection, parts, &self.candidates)
                     }
                     _ => None,
                 },
@@ -773,7 +792,13 @@ impl<'a> Compiler<'a> {
                 candidates.drive(&statement)
             })
         };
-        let (count, members) = (count.map(whole), whole(members));
+        // A hit count already starts from its own postings.
+        let count = if by_hits.is_some() {
+            count
+        } else {
+            count.map(whole)
+        };
+        let members = whole(members);
         let (mut hidden, mut keys) = self.selection_order(&order);
         // A repository comparison must sort all the matching keys. Count
         // them in the same pass, before a cursor or page limit is applied.

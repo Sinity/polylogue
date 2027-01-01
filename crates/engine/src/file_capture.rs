@@ -302,7 +302,7 @@ impl FileWork {
         again: bool,
     ) -> Result<Option<FileOutcome<CaptureWrite>>, EngineError> {
         context.archive.stop().check()?;
-        let source = match self.source.take() {
+        let mut source = match self.source.take() {
             Some(source) => source,
             None => {
                 self.next = None;
@@ -323,6 +323,12 @@ impl FileWork {
                         return Ok(Some(FileOutcome::Redirect(named)));
                     }
                     return Err(StoreError::SourceChanged("the file names another input").into());
+                }
+                // Do not hold a live sample open across archive reads. The
+                // retry pins the file instead, including when a mismatch
+                // takes us outside this bounded window.
+                if !again && self.file.end_only.is_some() {
+                    source.keep_append(self.file.held, self.file.references.is_some())?;
                 }
             }
             let counted = pool::Work::bytes(self);
@@ -369,7 +375,10 @@ impl FileWork {
                 source.check()?;
                 held?
             }
-            _ => Held::Nothing,
+            _ => {
+                source.needs_whole_file()?;
+                Held::Nothing
+            }
         };
         if self.start.is_some()
             && (!matches!(held, Held::Beginning { .. }) || self.reached != self.head)
@@ -576,6 +585,7 @@ impl FileWork {
             return Ok(held);
         }
         self.file.end_only = None;
+        source.needs_whole_file()?;
         *chain = chain.covering_from(0)?;
         let (compared, document) = match self.file.named {
             Named::Location { document, .. } => {

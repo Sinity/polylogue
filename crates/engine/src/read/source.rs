@@ -1,5 +1,5 @@
 //! One version of a source file, held while its bytes are compared with
-//! the archive and stored: a private clone of them, or the open file whose
+//! the archive and stored: a checked suffix, a private clone, or the open file whose
 //! facts are checked after every read.
 
 use super::{File, FileFacts, check_source, open_source};
@@ -7,14 +7,17 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
+enum Sample {
+    Live(File, FileFacts),
+    Clone(File),
+    End { from: u64, bytes: Vec<u8> },
+}
+
 pub(crate) struct Source {
-    file: File,
+    sample: Sample,
     path: PathBuf,
     /// How many of its bytes are read: the file may have grown past them.
     pub(crate) length: u64,
-    /// The facts the file must keep while it is read; `None` for a clone,
-    /// which nothing else writes.
-    live: Option<FileFacts>,
     compressed: bool,
 }
 
@@ -53,8 +56,10 @@ impl Source {
             }
         }
         Ok(Self {
-            live: clone.is_none().then_some(facts),
-            file: clone.unwrap_or(file),
+            sample: match clone {
+                Some(copy) => Sample::Clone(copy),
+                None => Sample::Live(file, facts),
+            },
             path: path.to_path_buf(),
             length: expected.size,
             compressed,
@@ -64,16 +69,40 @@ impl Source {
     /// Fails when the file is no longer the version that was opened: what
     /// was read of it since says nothing.
     pub(crate) fn check(&self) -> io::Result<()> {
-        match self.live {
-            Some(facts) => check_source(&self.file, &self.path, facts),
-            None => Ok(()),
+        match &self.sample {
+            Sample::Live(file, facts) => check_source(file, &self.path, *facts),
+            Sample::End { .. } | Sample::Clone(_) => Ok(()),
         }
+    }
+
+    /// Finish reading a provisional append while the header's facts still
+    /// hold. Any need for earlier bytes must reopen and compare afresh.
+    pub(crate) fn keep_append(&mut self, held: u64, needs_line: bool) -> io::Result<()> {
+        if !(1..=65536).contains(&self.length.saturating_sub(held)) {
+            return Ok(());
+        }
+        let from = held.saturating_sub(super::OWNED_APPEND_TAIL_BYTES);
+        let bytes = self.range(from, self.length)?;
+        // Reference capture can need the start of an unfinished record.
+        // Leave that unbounded read on the ordinary checked file.
+        if needs_line && !bytes[..(held - from) as usize].contains(&b'\n') {
+            return Ok(());
+        }
+        self.sample = Sample::End { from, bytes };
+        Ok(())
+    }
+
+    pub(crate) fn needs_whole_file(&self) -> io::Result<()> {
+        if matches!(self.sample, Sample::End { .. }) {
+            return Err(super::source_changed("the comparison needs the whole file"));
+        }
+        Ok(())
     }
 
     /// The file's own bytes from `from` on.
     pub(crate) fn bytes(&self, from: u64) -> impl Read + '_ {
         Bytes {
-            file: &self.file,
+            sample: &self.sample,
             at: from,
             end: self.length,
         }
@@ -119,7 +148,7 @@ impl Source {
 
 /// Reads by position, so readers of one file do not move each other.
 struct Bytes<'a> {
-    file: &'a File,
+    sample: &'a Sample,
     at: u64,
     end: u64,
 }
@@ -127,7 +156,16 @@ struct Bytes<'a> {
 impl Read for Bytes<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let most = (self.end.saturating_sub(self.at)).min(out.len() as u64) as usize;
-        let read = self.file.read_at(&mut out[..most], self.at)?;
+        let out = &mut out[..most];
+        let read = match self.sample {
+            Sample::Live(file, _) | Sample::Clone(file) => file.read_at(out, self.at)?,
+            Sample::End { from, bytes } => {
+                let offset = self.at.checked_sub(*from).ok_or_else(|| {
+                    super::source_changed("the comparison needs an earlier part of the file")
+                })?;
+                bytes.get(offset as usize..).unwrap_or_default().read(out)?
+            }
+        };
         self.at += read as u64;
         Ok(read)
     }

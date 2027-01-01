@@ -234,6 +234,26 @@ fn an_incomplete_or_rotated_header_cannot_clear_a_pending_comparison() {
 }
 
 #[test]
+fn a_changed_tail_reopens_the_rollout_for_a_whole_comparison() {
+    let mut long = Long::stored();
+    let last = long.bytes.len() - 64;
+    assert!(long.bytes.as_bytes()[last].is_ascii_hexdigit());
+    let new = if long.bytes.as_bytes()[last] == b'a' {
+        "b"
+    } else {
+        "a"
+    };
+    long.bytes.replace_range(last..=last, new);
+    std::fs::write(&long.path, &long.bytes).unwrap();
+    long.append(&answer("a0", "after edit"));
+    let report = long.pass();
+    assert!(report.file_capture.provider_prefix_bytes > END);
+    assert_eq!(long.chains(), 2);
+    assert!(long.holds_the_file());
+    assert!(!long.end_only());
+}
+
+#[test]
 fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
     let mut long = Long::stored();
     long.append(&answer("a0", "one"));
