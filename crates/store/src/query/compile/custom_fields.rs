@@ -1112,15 +1112,22 @@ pub(crate) fn session_tool_call(
 /// the trigram index names them, or `None` when a value has no sequence of
 /// three characters. The caller tests the text itself.
 pub(super) fn calls_holding<V: AsRef<str>>(c: &mut Compiler<'_>, values: &[V]) -> Option<String> {
-    let mut named = vec![];
+    // One MATCH emits a rowid once, even if several alternatives match.
+    // FTS5 flattens adjacent ORs and ANDs. Balance the input to keep the
+    // parser stack shallow as well. Limit the optional expansion to one
+    // MiB, falling back to exact comparisons for oversized expressions.
+    let mut budget = 1024 * 1024_usize;
+    let mut alternatives = Vec::new();
     for value in values {
-        let sequences = crate::search::holds_every_sequence(value.as_ref())?;
-        let sequences = c.text_param(&sequences);
-        named.push(format!(
-            "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {sequences}"
-        ));
+        let term = crate::search::holds_every_sequence(value.as_ref())?;
+        // Reserve space for OR and grouping parentheses.
+        budget = budget.checked_sub(term.len() + 8)?;
+        alternatives.push(term);
     }
-    Some(named.join(" UNION ALL "))
+    let sequences = c.text_param(&chain(&alternatives, " OR "));
+    Some(format!(
+        "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {sequences}"
+    ))
 }
 
 /// `command:` and `path:` on tool calls: a substring, whatever the case of
@@ -1140,13 +1147,14 @@ pub(crate) fn tool_call_text(
     // Under a time window the window's calls are few: testing them
     // directly reads them alone, where the trigram list would be built
     // for every call in the archive's history.
+    let values = x.values();
     let named = if c.time_windowed {
         None
     } else {
-        calls_holding(c, &x.values())
+        calls_holding(c, &values)
     };
     let mut exact = vec![];
-    for v in x.values() {
+    for v in values {
         // The postings only narrow the candidates. Compare the same
         // lowercased text even for a short or NUL-containing needle.
         let lowered = c.text_param(&v.to_lowercase());
