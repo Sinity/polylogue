@@ -264,6 +264,41 @@ fn a_response_that_two_copies_of_a_session_hold_is_in_every_total_once() {
 }
 
 #[test]
+fn the_copy_that_connects_two_pages_need_not_hold_the_shared_response() {
+    let shared = [
+        ("answer", "claude-3-haiku-20240307", 4, 2),
+        ("unpriced", "synthetic-unpriced", 1, 9),
+    ];
+    let mut bridge = copied_out("test:bridge", &[]);
+    let mut other = copied_out("test:z", &shared);
+    let next = serde_json::json!({"url":"https://claude.ai/code/session_01SyntheticTwoCopies02"});
+    other.events[0].event.data = next.clone();
+    let mut link = event(
+        "test:bridge",
+        polylogue_model::SESSION_URL_EVENT,
+        1_500,
+        None,
+    );
+    link.data = next;
+    bridge.events.push(link.into());
+    let mut f = WriterArchive::new();
+    for (name, output) in [
+        ("test:z", other),
+        ("test:a", copied_out("test:a", &shared)),
+        ("test:bridge", bridge),
+    ] {
+        f.write_output(name, "test", &format!("/{name}.jsonl"), output, 4);
+    }
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    for unit in ["sessions", "messages"] {
+        let total = &group_rows(&r, &format!("{unit} | agg sum(cost)"))[0];
+        assert_eq!(total["sum_cost"], 0.000_003_5, "{unit}: {total}");
+        assert_eq!(total["unpriced_cost"], 1, "{unit}: {total}");
+    }
+}
+
+#[test]
 fn a_one_turn_session_costs_what_its_turn_costs() {
     // The built-in price of this model: 250 nano-USD an input token, 1 250
     // an output token.

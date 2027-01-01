@@ -258,17 +258,16 @@ pub(super) fn responses_query(selection: &Selection<'_>, model: &str) -> (String
 static TOKEN_SUMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "
-    count(*), count(DISTINCT m.session_pk),
+    count(*),
     coalesce(sum(m.input_tokens), 0), sum(m.input_tokens IS NULL),
     coalesce(sum(m.cache_read_tokens), 0), sum(m.cache_read_tokens IS NULL),
     coalesce(sum(m.cache_write_tokens), 0), sum(m.cache_write_tokens IS NULL),
     coalesce(sum(m.output_tokens), 0), sum(m.output_tokens IS NULL),
     coalesce(sum(m.reasoning_tokens), 0), sum(m.reasoning_tokens IS NULL),
-    sum({cost}), count({cost}),
+    sum({cost}) AS api_cost, count({cost}),
     count(*) FILTER (WHERE m.cache_write_tokens>0 AND m.cache_write_long_tokens IS NULL
         AND m.cache_write_5m_tokens IS NULL) AS assumed_cache_lifetime,
-    sum(m.provider_cost_nusd), sum(m.provider_cost_nusd IS NOT NULL),
-    sum(m.provider_cost_nusd IS NULL)",
+    sum(m.provider_cost_nusd), count(m.provider_cost_nusd)",
         cost = crate::cost::COST
     )
 });
@@ -278,12 +277,52 @@ static TOKEN_SUMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 const SESSION_TIMES: &str =
     "(SELECT session_pk,at FROM message UNION ALL SELECT session_pk,at FROM event)";
 
+#[derive(Default)]
 struct Row {
     assumed_cache_lifetime: u64,
     messages: u64,
     tokens: TokensByKind,
     api: Money,
     reported: Money,
+}
+
+impl Row {
+    /// Model groups partition the same responses, including the group
+    /// without a model name. Add known amounts before marking uncertainty
+    /// that belongs to the entire selection.
+    fn include(&mut self, group: &Self) -> Result<()> {
+        self.messages += group.messages;
+        self.assumed_cache_lifetime += group.assumed_cache_lifetime;
+        let (a, b) = (&mut self.tokens, &group.tokens);
+        for (total, part) in [
+            (&mut a.input, &b.input),
+            (&mut a.cached_input, &b.cached_input),
+            (&mut a.cache_write, &b.cache_write),
+            (&mut a.output, &b.output),
+            (&mut a.reasoning, &b.reasoning),
+        ] {
+            total.tokens = total
+                .tokens
+                .checked_add(part.tokens)
+                .ok_or_else(|| crate::StoreError::stored_data("token total overflow"))?;
+            total.unknown_messages += part.unknown_messages;
+        }
+        for (total, part) in [
+            (&mut self.api, &group.api),
+            (&mut self.reported, &group.reported),
+        ] {
+            if let Some(Amount(value)) = part.known {
+                let previous = total.known.map_or(0, |amount| amount.0);
+                total.known =
+                    Some(Amount(previous.checked_add(value).ok_or_else(|| {
+                        crate::StoreError::stored_data("usage cost overflow")
+                    })?));
+            }
+            total.priced_messages += part.priced_messages;
+            total.unpriced_messages += part.unpriced_messages;
+        }
+        Ok(())
+    }
 }
 
 fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
@@ -302,7 +341,7 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
         Ok(Money {
             known: r.get::<_, Option<i64>>(at + i)?.map(Amount),
             priced_messages: priced,
-            unpriced_messages: u(i + 2)?,
+            unpriced_messages: u(0)? - priced,
             response_total_unknown: false,
         })
     };
@@ -310,17 +349,14 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
         assumed_cache_lifetime: r.get("assumed_cache_lifetime")?,
         messages: u(0)?,
         tokens: TokensByKind {
-            input: token_count(2)?,
-            cached_input: token_count(4)?,
-            cache_write: token_count(6)?,
-            output: token_count(8)?,
-            reasoning: token_count(10)?,
+            input: token_count(1)?,
+            cached_input: token_count(3)?,
+            cache_write: token_count(5)?,
+            output: token_count(7)?,
+            reasoning: token_count(9)?,
         },
-        api: Money {
-            unpriced_messages: u(0)? - u(13)?,
-            ..money(12)?
-        },
-        reported: money(15)?,
+        api: money(11)?,
+        reported: money(14)?,
     })
 }
 
@@ -329,19 +365,11 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
 pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
-    let mut total = conn.query_row(
-        &format!(
-            "SELECT {} FROM message m WHERE {} AND {cond}",
-            *TOKEN_SUMS,
-            own_responses()
-        ),
-        rusqlite::params_from_iter(params.iter()),
-        |r| row(r, 0),
-    )?;
+    let mut total = Row::default();
     let mut by_model = vec![];
     let mut stmt = conn.prepare(&format!(
         "SELECT m.model, {} FROM message m WHERE {} AND {cond}
-         GROUP BY m.model ORDER BY 14 DESC NULLS LAST, count(*) DESC",
+         GROUP BY m.model ORDER BY api_cost DESC NULLS LAST, count(*) DESC",
         *TOKEN_SUMS,
         own_responses()
     ))?;
@@ -350,6 +378,7 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
     })?;
     for x in rows {
         let (model, x) = x?;
+        total.include(&x)?;
         by_model.push(ModelUsage {
             model,
             messages: x.messages,

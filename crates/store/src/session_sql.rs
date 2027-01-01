@@ -800,6 +800,29 @@ fn page_is_shared(session_pk: &str) -> String {
 /// without a common page are never compared: what one of them continued from
 /// the other is found by its records or its links.
 pub(crate) fn counted_in_another_copy(m: &str) -> String {
+    format!(
+        "({shared} AND EXISTS (
+           {copies} SELECT 1 FROM copies c {earlier}))",
+        shared = page_is_shared(&format!("{m}.session_pk")),
+        copies = copies(&format!("{m}.session_pk")),
+        earlier = earlier_copy(m),
+    )
+}
+
+fn copies(owner: &str) -> String {
+    format!(
+        "WITH RECURSIVE copies(pk) AS (
+           SELECT {owner}
+           UNION SELECT o.session_pk FROM copies c
+             CROSS JOIN session_url u ON u.session_pk=c.pk CROSS JOIN {pages}
+             WHERE o.url=u.url)",
+        pages = pages("o"),
+    )
+}
+
+/// Seek the provider's response within the other copy, using the same
+/// ordering for a single message and for a complete session.
+fn earlier_copy(m: &str) -> String {
     let place = |x: &str, session: &str| {
         format!(
             "(coalesce(json_extract({x}.attrs_json,'$.attrs.{}'),0), {x}.at IS NULL,
@@ -808,28 +831,38 @@ pub(crate) fn counted_in_another_copy(m: &str) -> String {
         )
     };
     format!(
-        "({shared} AND EXISTS (
-           WITH RECURSIVE copies(pk) AS (
-             SELECT {m}.session_pk
-             UNION SELECT o.session_pk FROM copies c
-               CROSS JOIN session_url u ON u.session_pk=c.pk CROSS JOIN {pages}
-               WHERE o.url=u.url)
-           SELECT 1 FROM message_parse stated
-             CROSS JOIN session own ON own.pk={m}.session_pk
-             CROSS JOIN copies c ON c.pk<>own.pk
-             CROSS JOIN session copy ON copy.pk=c.pk
-             CROSS JOIN session_parse held ON held.session_id=copy.id
-             CROSS JOIN message_parse same ON same.input_pk=held.input_pk AND same.chain=held.chain
-               AND same.response_key=stated.response_key
-             CROSS JOIN message x ON x.pk=same.message_pk AND x.statement_pk=same.pk
-               AND x.session_pk=copy.pk
-           WHERE stated.pk={m}.statement_pk AND stated.response_key IS NOT NULL
-             AND x.duplicate_of IS NULL AND {response} AND {other} < {this}))",
-        shared = page_is_shared(&format!("{m}.session_pk")),
-        pages = pages("o"),
-        response = response_row("x"),
-        other = place("x", "copy"),
+        "CROSS JOIN session own ON own.pk={m}.session_pk AND own.pk<>c.pk
+         CROSS JOIN message_parse stated ON stated.pk={m}.statement_pk
+         CROSS JOIN session copy ON copy.pk=c.pk
+         CROSS JOIN session_parse held ON held.session_id=copy.id
+         CROSS JOIN message_parse same ON same.input_pk=held.input_pk AND same.chain=held.chain
+           AND same.response_key=stated.response_key
+         CROSS JOIN message peer ON peer.pk=same.message_pk AND peer.statement_pk=same.pk
+           AND peer.session_pk=copy.pk
+         WHERE stated.response_key IS NOT NULL AND peer.duplicate_of IS NULL
+           AND {response} AND {other} < {this}",
+        response = response_row("peer"),
+        other = place("peer", "copy"),
         this = place(m, "own"),
+    )
+}
+
+/// When the token rows cannot answer, walk the pages once for session x.
+/// A child may cite its parent's page without being a copy of it.
+fn response_keys() -> String {
+    format!(
+        "{copies}
+         SELECT a.pk FROM message a WHERE a.session_pk=x.pk
+           AND a.duplicate_of IS NULL AND {response}
+         EXCEPT
+         SELECT a.pk FROM copies c
+           CROSS JOIN message a ON a.session_pk=x.pk AND c.pk<>x.pk
+             AND x.kind='{main}'
+           {earlier}",
+        copies = copies("x.pk"),
+        response = response_row("a"),
+        main = polylogue_model::SessionKind::Main.as_str(),
+        earlier = earlier_copy("a"),
     )
 }
 
@@ -852,9 +885,10 @@ fn from_tokens(sessions: &str, rows: &str, messages: &str) -> String {
     format!(
         "(SELECT sum(CASE WHEN {}
                        THEN (SELECT {rows} FROM session_tokens t WHERE t.session_pk = x.pk)
-                       ELSE (SELECT {messages} FROM message m WHERE m.session_pk = x.pk) END)
+                       ELSE (SELECT {messages} FROM message m WHERE m.pk IN ({})) END)
           FROM session x WHERE x.pk IN ({sessions}))",
-        tokens_answer("x")
+        tokens_answer("x"),
+        response_keys(),
     )
 }
 
@@ -869,7 +903,7 @@ pub(crate) fn unpriced_in(sessions: &str) -> String {
                 "sum(t.responses) FILTER (WHERE t.state <> 2 AND {} IS NULL)",
                 crate::cost::TOKENS_COST
             ),
-            &format!("count(*) FILTER (WHERE {})", response_unpriced()),
+            &format!("count(*) FILTER (WHERE {} IS NULL)", crate::cost::COST),
         )
     )
 }
@@ -883,7 +917,7 @@ pub(crate) fn cost_of(sessions: &str) -> String {
         from_tokens(
             sessions,
             &format!("sum({})", crate::cost::TOKENS_COST),
-            &format!("sum({})", response_value(crate::cost::EXACT_COST)),
+            &format!("sum({})", crate::cost::EXACT_COST),
         )
     )
 }
