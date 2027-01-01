@@ -1249,7 +1249,7 @@ impl OrderedSummaryDriver<'_> {
                 (Some(old), Some(new)) if &old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if &old < new => MessageChange::Appended {
                     after: old,
-                    triage: triage.from_published(self.conn, session_pk)?,
+                    triage: triage.extend_published(self.conn, session_pk)?,
                 },
                 _ => MessageChange::Replay,
             };
