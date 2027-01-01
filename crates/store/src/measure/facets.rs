@@ -58,7 +58,13 @@ pub fn families(options: &str) -> Result<Vec<&'static str>> {
 /// including abandoned branches. With one distinct model, a single active
 /// assistant response proves that model belongs. With several, read the
 /// messages directly. A NULL decision also covers stale token groups.
-/// Model-authored user turns always need their own active-path check.
+///
+/// On an unmarked path message_told contains exactly human prompts, human
+/// commands and model delegations (WrittenBy::of). Subtracting both human
+/// counts proves whether a delegation exists. If all user rows have the
+/// same model, even NULL, this also proves its value. Compare the encoded
+/// [role, model] pairs so NULL and an empty string remain distinct. Only
+/// amortize the extra summary probes over long prompt lists.
 fn models(own: &str) -> String {
     format!(
         "WITH source AS MATERIALIZED (
@@ -70,7 +76,19 @@ fn models(own: &str) -> String {
                WHEN 0 THEN 'none'
                WHEN 1 THEN 'single'
              END
-           END AS assistants FROM session s)
+           END AS assistants FROM session s),
+         prompts AS (
+           SELECT session_pk, count(*) AS n FROM message INDEXED BY message_told
+           WHERE role='user' AND written_by IN ('human','model') AND duplicate_of IS NULL
+           GROUP BY session_pk HAVING count(*)>=16),
+         resolved AS MATERIALIZED (
+           SELECT s.pk, p.n > s.human_prompt_count+s.human_command_count AS delegated,
+                  json_extract(min(v.value),'$[1]') AS model
+           FROM prompts p CROSS JOIN session s ON s.pk=p.session_pk
+           CROSS JOIN session_field_count v ON v.session_pk=s.pk
+           WHERE {} AND {} AND s.human_prompt_count+s.human_command_count<=p.n
+             AND v.field IN ('own','own_undated') AND json_extract(v.value,'$[0]')='user'
+           GROUP BY s.pk HAVING min(v.value)=max(v.value))
          SELECT s.pk, t.model AS value FROM source s
            CROSS JOIN session_tokens t ON t.session_pk=s.pk WHERE s.assistants='all'
          UNION SELECT s.pk, witness.model FROM source s
@@ -79,14 +97,18 @@ fn models(own: &str) -> String {
              WHERE m.session_pk=s.pk AND {own} AND m.role='assistant' AND m.written_by='model'
              LIMIT 1)
            WHERE s.assistants='single'
+         UNION SELECT pk, model FROM resolved WHERE delegated
          UNION SELECT s.pk, m.model FROM source s
            CROSS JOIN message m INDEXED BY message_told ON m.session_pk=s.pk
-           WHERE s.assistants IS NOT NULL AND m.role='user' AND m.written_by IN ('human','model')
+           WHERE s.assistants IS NOT NULL AND s.pk NOT IN (SELECT pk FROM resolved)
+             AND m.role='user' AND m.written_by IN ('human','model')
              AND {own} AND m.written_by='model'
          UNION SELECT s.pk, m.model FROM source s
            CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
            WHERE s.assistants IS NULL AND {own} AND m.written_by='model'",
         session_sql::current("s", "tokens"),
+        session_sql::unmarked("s.pk"),
+        session_sql::current("s", "values"),
         session_sql::unmarked("s.pk"),
     )
 }

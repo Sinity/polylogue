@@ -494,3 +494,62 @@ fn origin_follows_the_shown_session_even_with_aliases_and_internal_ids() {
         assert_eq!(find(&rows, "origins", Some(origin))["selected_count"], n);
     }
 }
+
+#[test]
+fn long_prompt_lists_preserve_delegation_authorship_and_null_models() {
+    use polylogue_model::PromptKind;
+    let mut f = WriterArchive::new();
+    for (label, model) in [
+        ("human", Some("human-only")),
+        ("missing", None),
+        ("empty", Some("")),
+        ("mixed", Some("shared")),
+    ] {
+        let id = format!("codex:{label}");
+        let rows = (0..256)
+            .map(|i| {
+                let mut m = message_in(&id, &format!("{id}-{i}"), Role::User, i, vec![]);
+                m.model = model.map(String::from);
+                m.prompt_kind = Some(match i {
+                    1 if label != "human" => PromptKind::Model,
+                    2 => PromptKind::Harness,
+                    3 => PromptKind::Command,
+                    _ => PromptKind::Prose,
+                });
+                if i == 1 && label == "mixed" {
+                    m.model = Some("delegated".into());
+                }
+                m
+            })
+            .collect();
+        f.write_session(session(&id, SessionKind::Main), rows);
+    }
+    f.writer.summarize().unwrap();
+    f.writer.stop();
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    let read = || {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            all(&reader, "SELECT pk AS _pk FROM session", "models").0
+        })
+    };
+    let (fast, steps) = read();
+    assert_eq!(fast.len(), 3, "{fast:?}");
+    for model in [None, Some(""), Some("delegated")] {
+        assert_eq!(find(&fast, "models", model)["global_count"], 1);
+    }
+    db.execute_batch("UPDATE message SET on_active_path=1")
+        .unwrap();
+    let (marked, direct) = read();
+    assert_eq!(fast, marked);
+    eprintln!("delegated prompt facets: resolved {steps} steps, marked {direct}");
+    assert!(steps < direct, "{steps} vs {direct}");
+    db.execute_batch(
+        "UPDATE message SET on_active_path=NULL;
+        DELETE FROM summary_state WHERE name='ordered';
+        UPDATE session SET human_prompt_count=0",
+    )
+    .unwrap();
+    assert_eq!(read().0, fast);
+}
