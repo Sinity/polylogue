@@ -409,7 +409,14 @@ impl ArchiveLock {
             if schema == crate::source::ArchiveSchema::Authored && !json.files.contains(&schema) {
                 create_checksummed(&schema.path(&archive.paths))?;
             }
+            let missing_index = inspected.missing_index;
             let conn = inspected.finish(&json.archive_id)?;
+            if let Some(sql) = missing_index {
+                // One atomic CREATE INDEX over extent metadata only. A
+                // stopped build leaves the original layout readable.
+                step("indexing long extents");
+                conn.execute_batch(sql)?;
+            }
             if schema == crate::source::ArchiveSchema::Inputs {
                 ensure_cursor_key(&conn)?;
             }
