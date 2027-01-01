@@ -419,3 +419,32 @@ fn files_are_counted_alike_in_whatever_order_commits_and_parses_come() {
         "{after:?}"
     );
 }
+
+#[test]
+fn an_unread_tail_can_narrow_the_walk_until_a_parser_changes() {
+    let cases = [
+        case("active", TWENTY, vec![(1, read_to("v", 10, 10))], vec![]),
+        case("complete", TWENTY, vec![(1, read_to("v", 20, 20))], vec![]),
+    ];
+    let (_archive, index, last) = archive_of(&cases);
+    take_in(&index, 0, i64::try_from(last).unwrap()).unwrap();
+    write_parses(&index, &cases);
+    let mut versions = [
+        ("active".into(), "v".into()),
+        ("complete".into(), "v".into()),
+    ];
+    let pending = |versions: &[(String, String)]| {
+        let mut files = pending_inputs(&index, versions).unwrap().unwrap();
+        files.sort();
+        files
+    };
+    assert!(
+        lagging(&index, &contracts(&cases))
+            .unwrap()
+            .unwrap()
+            .all_grew
+    );
+    assert_eq!(pending(&versions), ["active"]);
+    versions[1].1 = "new".into();
+    assert_eq!(pending(&versions), ["active", "complete"]);
+}

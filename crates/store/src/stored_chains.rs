@@ -332,19 +332,39 @@ pub(crate) const ALIKE: &str =
          SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4,
              value ->> 5, value ->> 6, value ->> 7, value ->> 8 FROM json_each(?1))";
 
+pub(crate) struct MatchingChains {
+    pub(crate) keys: String,
+    all_grew: bool,
+}
+
+impl MatchingChains {
+    /// Only restrict a walk to stored_chain_unread when the totals prove
+    /// that every matching chain has unseen bytes. A new parser or a newly
+    /// finished import can require work at the same byte position.
+    fn walk(&self) -> String {
+        if self.all_grew {
+            format!("c.seen_to < c.stored AND {ALIKE}")
+        } else {
+            ALIKE.to_owned()
+        }
+    }
+}
+
 /// The keys of the totals whose chains `contracts` puts in a state that
 /// `wanted` accepts, for [`ALIKE`]; `None` when there are none.
 fn alike(
     conn: &Connection,
     contracts: &[ParserContract],
     wanted: impl Fn(FileState) -> bool,
-) -> Result<Option<String>> {
+) -> Result<Option<MatchingChains>> {
     let mut keys = Vec::new();
+    let mut all_grew = true;
     for total in conn.all(&ChainTotal::ALL, [])? {
         let contract = contracts
             .iter()
             .find(|contract| contract.origin() == total.format);
         if wanted(total.state(contract)?) {
+            all_grew &= total.grew;
             keys.push(serde_json::json!([
                 total.format,
                 i64::from(total.reads),
@@ -361,7 +381,10 @@ fn alike(
     Ok(if keys.is_empty() {
         None
     } else {
-        Some(serde_json::to_string(&keys)?)
+        Some(MatchingChains {
+            keys: serde_json::to_string(&keys)?,
+            all_grew,
+        })
     })
 }
 
@@ -390,8 +413,11 @@ pub(crate) fn pending_inputs(
         })
         .collect();
     let lagging = lagging(conn, &contracts)?;
-    let chains = if lagging.is_some() {
-        format!("SELECT c.input FROM main.stored_chain c WHERE {ALIKE} UNION")
+    let chains = if let Some(matching) = &lagging {
+        format!(
+            "SELECT c.input FROM main.stored_chain c WHERE {} UNION",
+            matching.walk()
+        )
     } else {
         String::new()
     };
@@ -403,13 +429,16 @@ pub(crate) fn pending_inputs(
              LEFT JOIN main.catch_up_order w ON w.input = p.input
              ORDER BY w.observed_at DESC, p.input DESC"
         ),
-        rusqlite::params![lagging, crate::assets::RULES],
+        rusqlite::params![lagging.map(|matching| matching.keys), crate::assets::RULES],
     )?;
     Ok(Some(inputs))
 }
 
 /// The same pending states for the walk and for a foreground request.
-pub(crate) fn lagging(conn: &Connection, contracts: &[ParserContract]) -> Result<Option<String>> {
+pub(crate) fn lagging(
+    conn: &Connection,
+    contracts: &[ParserContract],
+) -> Result<Option<MatchingChains>> {
     alike(conn, contracts, |state| state.missing().is_some())
 }
 
@@ -417,7 +446,7 @@ pub(crate) fn lagging(conn: &Connection, contracts: &[ParserContract]) -> Result
 /// to the files of subagents in the directory named after it.
 pub(crate) fn unparsed_naming(
     conn: &Connection,
-    lagging: &str,
+    lagging: &MatchingChains,
     origin: &str,
     ids: &[String],
 ) -> Result<Vec<String>> {
@@ -427,13 +456,14 @@ pub(crate) fn unparsed_naming(
              SELECT c.input, (SELECT o.path_bytes FROM inputs.observation o
                  WHERE o.input = c.input AND o.path_bytes IS NOT NULL
                  ORDER BY o.number DESC LIMIT 1) AS path
-             FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE c.format = ?3 AND {ALIKE}) c
+             FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE c.format = ?3 AND {}) c
              LIMIT -1
          ) c CROSS JOIN json_each(?2) i
-         WHERE instr(c.input, i.value) > 0 OR instr(c.path, CAST(i.value AS BLOB)) > 0"
+         WHERE instr(c.input, i.value) > 0 OR instr(c.path, CAST(i.value AS BLOB)) > 0",
+        lagging.walk()
     ))?;
     let mut rows = statement.query(rusqlite::params![
-        lagging,
+        lagging.keys,
         serde_json::to_string(ids)?,
         origin
     ])?;
@@ -487,7 +517,7 @@ pub(crate) fn parsed_through(
                        WHERE e.input = c.input AND e.chain = c.chain
                          AND e.chain_offset + e.length > c.seen_to AND e.commit_number <= ?2))"
         ),
-        rusqlite::params![behind, through],
+        rusqlite::params![behind.keys, through],
     )?;
     Ok(!waiting)
 }
