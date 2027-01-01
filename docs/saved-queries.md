@@ -1,6 +1,38 @@
 # Saved queries
 
-A query and its reply are stored objects with identities, so they can be cited, reused and compared over time. This page owns those objects: queries, runs, saved queries, saved results, figures, findings, pre-registration and watches, and the verb `save` that writes them and rows on a page included. The query language is [query.md](query.md); the reference grammar is [references.md](references.md); notice rules and notices are [operations.md](operations.md#notices); the line grammar and the `--all` rule are [interfaces.md](interfaces.md#steps).
+Save a query to ask the same question again. Read its saved result to see
+what you knew when you asked it. Each has a reference you can cite.
+
+## What changed if the count stayed the same?
+
+Someone challenges a decision. A count of decisions still shows one.
+To see the objection, include the links when you save the evidence.
+
+Start a fresh [Morrow demo](../README.md) and run these commands from its
+`morrow` directory with the sample daemon running. They write to the sample
+archive. The example uses `jq` to take the exact revision from the reply.
+
+```sh
+session=session:claude-code:7f3a2c10-0002-4000-8000-000000000002
+question='annotations where kind:decision current:* value:retired with links(record,role,target,record_value)'
+polylogue --archive ./archive "$session" note 'retired wording' --as decision
+revision=$(polylogue --archive ./archive --json "$question" | jq -er '.value.reply.rows[0].reference')
+polylogue --archive ./archive "$question" save firstset --all
+
+polylogue --archive ./archive "$session" note 'contrary evidence' --challenges "$revision"
+polylogue --archive ./archive "$question" save lastset --all
+polylogue --archive ./archive 'result:lastset | diff (result:firstset)'
+```
+
+Both results contain the same decision. The diff reports one changed row
+and names `links` as the changed field. Read `result:lastset` to see the
+challenge, its wording and the revision it targets. Even after a restart,
+`result:firstset` still shows the decision before the challenge.
+[Attached rows](query.md#attached-rows) explains how to follow later revisions.
+
+For syntax see [queries](query.md), [references](references.md) and
+[when to use `--all`](interfaces.md#steps). For watch delivery see
+[notices](operations.md#notices).
 
 Designs not built are in [unbuilt.md](unbuilt.md#saved-queries).
 
@@ -137,7 +169,7 @@ The repository comparison is shared by filtering, ranking, displaying and counti
 - **Shapes.** A saved query whose text is a relation (a unit and conditions, no transforms) can stand where a condition can, over the same unit: at the top level it is the source, bound with its own defaults and times; under OR or NOT it means membership. A saved query with transforms or `similar:` is a shaped result, which can be read and followed by transforms only.
 - **Parameters:** `$word` in the text is a parameter, given as `'query:NAME(word=VALUE)'`. Values substitute in the parsed tree, never as text; a missing or unused parameter is an error naming it.
 - **A stored query names its dependencies by hash.** Every saved query it names is a stored query of its own. Running a saved hash loads its text and theirs; it does not resolve its old dependency names against their current revisions. Saving `query:mine` again therefore never changes a saved query that uses it. Execution requires the query and every query it names to be stored.
-- **Only named definitions are read.** A query reads the saved queries, saved queries and saved results it names (and those their definitions name), never the others, so its cost does not grow with how many are stored. A damaged stored definition fails the queries that name it with its storage error; it is never read as empty.
+- **Only named definitions are read.** A query reads the saved queries and saved results it names (and those their definitions name), never the others, so its cost does not grow with how many are stored. A damaged stored definition fails the queries that name it with its storage error; it is never read as empty.
 - **Recorded definitions:** every reply and saved result names each name it used, with the hash and revision it resolved to (`definitions`). A new revision never changes what an earlier saved result says it ran.
 
 ## Saved results

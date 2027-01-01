@@ -221,8 +221,8 @@ qualifications, support, revisions and withdrawals that name it exactly.
 Each `record` names the revision making the link, and `target` is the revision
 it actually names. Ask for `record_value` to read what the writer said in
 that revision. It is omitted by default. Several branches can stand at once.
-A challenge does not
-replace a decision. A `seen_by:` cutoff applies to this traversal too.
+A challenge leaves the decision in place. A `seen_by:` cutoff applies to this
+traversal too. Try [comparing the evidence before and after a challenge](saved-queries.md#what-changed-if-the-count-stayed-the-same).
 
 ### Combining queries
 
