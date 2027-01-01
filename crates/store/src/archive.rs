@@ -98,6 +98,7 @@ pub(crate) struct OpenState {
     /// Why an archive writer of this open stopped while the process went on.
     pub(crate) writer_exits: crate::writer_exit::WriterExits,
     pub(crate) write_hold: write_hold::WriteHold,
+    pub(crate) quota_rows: Mutex<Option<String>>,
 }
 
 impl OpenState {
@@ -294,6 +295,7 @@ impl Archive {
                 owner: Mutex::default(),
                 writer_exits: Default::default(),
                 write_hold: Default::default(),
+                quota_rows: Default::default(),
             }),
         }
     }

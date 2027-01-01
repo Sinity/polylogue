@@ -587,3 +587,119 @@ fn quota_reports_are_read_from_where_the_last_read_ended() {
     assert_eq!(read(T0 + 8 * DAY).0, None);
     assert_eq!(read(T0 + 10).0, Some(10.0));
 }
+
+#[test]
+fn restarting_quota_opens_winners_new_events_and_changed_sessions() {
+    let mut fixture = WriterArchive::new();
+    let report = |i: i64, percent| QuotaReport {
+        report_id: format!("reading-{i}"),
+        sample: serde_json::from_value(sample(
+            "seven_day",
+            10_080,
+            false,
+            Some(percent),
+            T0 + 9 * DAY,
+            None,
+        ))
+        .unwrap(),
+        measured_at: None,
+    };
+    fixture.events = (1..=1024)
+        .map(|i| event("quota_report", T0 - i, report(i, 10.0)))
+        .collect();
+    // When the winning report leaves the time span, this later record
+    // of an older measurement must be found again.
+    let mut delayed = report(-1, 5.0);
+    delayed.measured_at = Timestamp::from_unix_ms(T0 - 20);
+    fixture.events.push(event("quota_report", T0, delayed));
+    fixture.write(
+        "observed",
+        vec![message("start", "observed", Role::User, T0, vec![])],
+    );
+    fixture.write(
+        "long",
+        (0..1024)
+            .map(|i| message(&format!("item-{i}"), "long", Role::User, T0 + i, vec![]))
+            .collect(),
+    );
+    let read = |fixture: &WriterArchive, now| {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let (windows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            quota::current_cached(&reader, now, KNOWN, &mut Default::default()).unwrap()
+        });
+        (windows, steps, reader.take_page_reads().unwrap())
+    };
+    let (first, whole, pages) = read(&fixture, T0);
+    // Losing the next batch before commit must leave the previous cut intact.
+    let db = crate::archive::open_write(&fixture.archive.paths().index_db(), 16).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    quota::resume::save(&fixture.archive, &tx).unwrap();
+    tx.rollback().unwrap();
+    let (unsaved, retry, _) = read(&fixture, T0);
+    assert_eq!(unsaved, first);
+    assert!(retry >= whole);
+    fixture.write(
+        "other",
+        vec![message("other", "other", Role::User, T0 - 9 * DAY, vec![])],
+    );
+    fixture.restart();
+    let (again, restarted, reopened) = read(&fixture, T0);
+    assert_eq!(again, first);
+    eprintln!("quota restart full {whole}/{pages}, unchanged {restarted}/{reopened}");
+    assert!(restarted * 10 < whole && reopened * 3 < pages);
+
+    assert!(read(&fixture, T0 + 7 * DAY).0.iter().any(|w| matches!(
+        w.state,
+        quota::CurrentUse::Measured {
+            used_percent: 5.0,
+            ..
+        }
+    )));
+    assert_eq!(read(&fixture, T0).0, first);
+    fixture.events = vec![event("quota_report", T0 + 1, report(0, 25.0))];
+    fixture.write(
+        "observed",
+        vec![message("another", "observed", Role::User, T0, vec![])],
+    );
+    let (delta, added, touched) = read(&fixture, T0 + 1);
+    eprintln!("quota restart delta {added}/{touched}");
+    assert!(delta.iter().any(|w| matches!(
+        w.state,
+        quota::CurrentUse::Measured {
+            used_percent: 25.0,
+            ..
+        }
+    )));
+    assert!(added * 10 < whole && touched * 3 < pages);
+
+    let mut changed = message("changed", "long", Role::Assistant, T0 + 2, vec![]);
+    changed.production.quota = Some(report(0, 75.0).sample);
+    fixture.write("long", vec![changed]);
+    let (updated, changed_steps, changed_pages) = read(&fixture, T0 + 2);
+    eprintln!("quota restart long session changed {changed_steps}/{changed_pages}");
+    assert!(updated.iter().any(|w| matches!(
+        w.state,
+        quota::CurrentUse::Measured {
+            used_percent: 75.0,
+            ..
+        }
+    )));
+
+    // A cached winner is invalid once removed, even though its event key
+    // lies below the high-water mark. A malformed record also falls back.
+    db.execute(
+        "DELETE FROM event WHERE kind='quota_report' AND at=?1",
+        [T0 + 1],
+    )
+    .unwrap();
+    let (after_delete, checked, _) = read(&fixture, T0 + 2);
+    assert!(checked > added * 10);
+    db.execute(
+        "UPDATE meta SET value=substr(value,1,80) WHERE key='quota_rows_v1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read(&fixture, T0 + 2).0, after_delete);
+}

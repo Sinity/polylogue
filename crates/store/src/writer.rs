@@ -1250,6 +1250,7 @@ impl IndexWriterThread {
         let compose = |writer: &mut Self| {
             let (messages, foreground) =
                 pending.finish(&writer.index, &writer.foreground_summaries)?;
+            crate::measure::quota::resume::save(&writer.location, &writer.index)?;
             writer.foreground_summaries.extend(foreground);
             Ok(messages)
         };
