@@ -1004,6 +1004,35 @@ fn citations_keep_each_hits_spans_together_and_leave_out_unmatched_messages() {
                 let expected = expected(first, second);
                 assert_eq!(cite(word), expected);
                 assert_eq!(cite(&format!("messages where {word}")), expected);
+
+                let out = cli(fixture, &["--json", word, "read", "--format", "citation"]);
+                assert!(out.status.success(), "{out:?}");
+                let frames: Vec<Value> = String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(frames[0]["event"], "begin");
+                assert_eq!(frames.last().unwrap()["event"], "answer");
+                let quotes: Vec<_> = frames
+                    .iter()
+                    .filter_map(|frame| {
+                        let quotes = frame.get("citations")?;
+                        assert_eq!(frame["event"], "record");
+                        assert!(frame["data"]["parts"].is_array());
+                        Some(quotes.as_array().unwrap().iter())
+                    })
+                    .flatten()
+                    .collect();
+                assert_eq!(
+                    quotes,
+                    vec![
+                        &json!({"number":1,"span":"span:block:claude-code:u1#0#b=0-9",
+                        "b3":polylogue_model::BlobHash::of("needle λ".as_bytes()),"selected":!first.is_empty()}),
+                        &json!({"number":1,"span":"span:block:claude-code:u1#1#b=0-11",
+                        "b3":polylogue_model::BlobHash::of(b"second\nline"),"selected":!second.is_empty()}),
+                    ]
+                );
             }
             let expected = expected("", "");
             let all = cite("session:claude-code:stored");
