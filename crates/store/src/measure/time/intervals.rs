@@ -47,8 +47,7 @@ impl Clock {
 /// a content range identifies immutable bytes in this index.
 #[derive(Default)]
 pub(crate) struct ReplayData {
-    pieces: Vec<(ContentRange, Box<[u8]>)>,
-    bytes: usize,
+    pieces: ClockPieces,
     members: Option<Vec<Clock>>,
     key_bytes: usize,
     reuse: Reuse,
@@ -103,13 +102,19 @@ impl ReplayData {
     }
 
     fn events_size(&self) -> usize {
-        self.bytes
+        self.pieces.size()
             + self.key_bytes
             + self
                 .members
                 .as_ref()
                 .map_or(0, |ids| ids.capacity() * size_of::<Clock>())
-            + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
+    }
+
+    /// Only a complete membership list can rule out a withdrawn clock.
+    pub(crate) fn clocks_before(&self, from: &Key) -> bool {
+        self.members
+            .as_ref()
+            .is_some_and(|clocks| clocks.last().is_none_or(|last| last.key < *from))
     }
 
     /// Keep exactly the clocks through the chosen state. The ordered
@@ -140,35 +145,149 @@ impl ReplayData {
         self.members.as_ref()?;
         Some(std::mem::take(&mut self.messages))
     }
+}
 
-    fn truncate(&mut self, count: usize) {
-        while self.pieces.len() > count {
-            self.bytes -= self.pieces.pop().unwrap().1.len();
+/// Immutable clock payloads in event order. A long session can have a
+/// separate content group for every clock. Pack consecutive bytes together
+/// without changing how a clock is interpreted, including unknown fields.
+#[derive(Default)]
+struct ClockPieces {
+    ranges: Vec<ContentRange>,
+    pages: Vec<Box<[u8]>>,
+    packed: usize,
+    tail: Vec<u8>,
+}
+
+/// A replay visits each page once. Leave no decoded pages in the end state.
+#[derive(Default)]
+struct PageRead {
+    decoded: Vec<u8>,
+    offset: usize,
+}
+
+impl ClockPieces {
+    const PAGE: usize = 256;
+    const LIMIT: usize = 8 << 20;
+
+    fn size(&self) -> usize {
+        self.packed
+            + self.tail.capacity()
+            + self.pages.capacity() * size_of::<Box<[u8]>>()
+            + self.ranges.capacity() * size_of::<ContentRange>()
+    }
+
+    // Only the bytes already consumed belong to the unchanged prefix.
+    fn truncate(&mut self, count: usize, page: &mut PageRead) {
+        if count >= self.ranges.len() {
+            return;
         }
+        let full = count / Self::PAGE;
+        if count.is_multiple_of(Self::PAGE) {
+            self.tail.clear();
+        } else {
+            if full < self.pages.len() {
+                self.tail = std::mem::take(&mut page.decoded);
+            }
+            self.tail.truncate(page.offset);
+        }
+        for old in self.pages.drain(full..) {
+            self.packed -= old.len();
+        }
+        self.ranges.truncate(count);
     }
 
     fn read(
         &mut self,
         i: usize,
         range: ContentRange,
+        page: &mut PageRead,
         content: &mut crate::content::Reader,
         conn: &Connection,
     ) -> Result<Value> {
-        if let Some((at, bytes)) = self.pieces.get(i)
-            && *at == range
-        {
-            return crate::encoding::read_json(bytes);
+        let start = i.is_multiple_of(Self::PAGE);
+        if start {
+            page.offset = 0;
+        }
+        if self.ranges.get(i) == Some(&range) {
+            let bytes = if let Some(packed) = self.pages.get(i / Self::PAGE) {
+                if start {
+                    page.decoded = crate::encoding::unpack_bytes(packed)?;
+                }
+                &page.decoded
+            } else {
+                &self.tail
+            };
+            let at = page.offset;
+            // Each length was checked against its group on the first read.
+            page.offset += range.length as usize;
+            return crate::encoding::read_json(&bytes[at..page.offset]);
         }
         let bytes = content.bytes(conn, range)?;
         let value = crate::encoding::read_json(bytes)?;
-        self.truncate(i);
-        // Keep only a prefix, charging these bytes to the end states of
-        // this index. One very large record must not displace every session.
-        if self.pieces.len() == i && self.events_size() + bytes.len() <= 8 << 20 {
-            self.pieces.push((range, bytes.into()));
-            self.bytes += bytes.len();
+        self.truncate(i, page);
+        if self.ranges.len() == i && self.size() + bytes.len() <= Self::LIMIT {
+            self.ranges.push(range);
+            self.tail.extend_from_slice(bytes);
+            if self.ranges.len().is_multiple_of(Self::PAGE) {
+                let packed = crate::encoding::pack_bytes(&self.tail)?.into_boxed_slice();
+                self.packed += packed.len();
+                self.pages.push(packed);
+                self.tail = Vec::new();
+            }
         }
         Ok(value)
+    }
+}
+
+#[test]
+fn clock_pages_keep_the_exact_prefix_after_edits_and_withdrawals() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::content::register_group_body(&conn).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE content_group(id INTEGER PRIMARY KEY,body BLOB,at INTEGER,length INTEGER)",
+    )
+    .unwrap();
+    let mut pieces = ClockPieces::default();
+    let mut ranges: Vec<_> = (0..ClockPieces::PAGE * 3 + 12)
+        .map(|i| {
+            let group = i as i64 + 1;
+            let body = format!(r#"{{"item_id":"clock-{group}","other":[null,{group}]}}"#);
+            conn.execute(
+                "INSERT INTO content_group(id,body) VALUES(?1,?2)",
+                rusqlite::params![group, crate::encoding::pack_bytes(body.as_bytes()).unwrap()],
+            )
+            .unwrap();
+            ContentRange {
+                group,
+                start: 0,
+                length: body.len() as i64,
+            }
+        })
+        .collect();
+    let mut check = |ranges: &[ContentRange]| {
+        let mut reader = crate::content::Reader::default();
+        let mut page = PageRead::default();
+        for (i, &range) in ranges.iter().enumerate() {
+            let item = pieces
+                .read(i, range, &mut page, &mut reader, &conn)
+                .unwrap();
+            assert_eq!(item["other"][1], range.group);
+        }
+        pieces.truncate(ranges.len(), &mut page);
+    };
+    check(&ranges);
+    let (_, hot) = crate::fixture::steps(&conn, |_| check(&ranges));
+    assert_eq!(hot, 0);
+    ranges.swap(ClockPieces::PAGE + 3, ClockPieces::PAGE * 2);
+    check(&ranges);
+    for end in [
+        ClockPieces::PAGE * 2 + 1,
+        ClockPieces::PAGE * 2,
+        ClockPieces::PAGE - 1,
+        0,
+    ] {
+        check(&ranges[..end]);
+        check(&ranges);
     }
 }
 
@@ -203,9 +322,12 @@ impl Events {
         )?;
         let keep = saved.is_some();
         let mut count = 0;
+        let mut page = PageRead::default();
         let mut apply = |clock: &Clock| -> Result<()> {
             let mut read = |range| match &mut saved {
-                Some(cache) => cache.read(count, range, &mut content, conn),
+                Some(cache) => cache
+                    .pieces
+                    .read(count, range, &mut page, &mut content, conn),
                 None => content.json(conn, range),
             };
             match clock.source {
@@ -283,7 +405,7 @@ impl Events {
             (found.len() == count).then_some(found)
         };
         if let Some(cache) = saved {
-            cache.truncate(count);
+            cache.pieces.truncate(count, &mut page);
             cache.key_bytes = if members.is_some() { key_bytes } else { 0 };
             cache.members = members;
         }

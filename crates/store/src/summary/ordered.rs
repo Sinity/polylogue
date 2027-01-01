@@ -1016,7 +1016,7 @@ impl OrderedSummaryDriver<'_> {
             sparse,
         } = initial;
         let mut cx = Context::new(self.conn, session_pk);
-        let mut events_only = true;
+        let mut timing_changed = false;
         let mut triage = super::triage::Append::default();
         let mut clocks = Vec::new();
         let mut output = super::Output::default();
@@ -1043,13 +1043,13 @@ impl OrderedSummaryDriver<'_> {
             match &row {
                 SessionRow::Event(e) if !e.times_messages() => {}
                 SessionRow::Event(e) => {
-                    events_only = false;
+                    timing_changed |= e.key >= *from;
                     if self.end_states.is_some() && clocks.len() <= ReplayData::MAX_MEMBERS {
                         clocks.push(Clock::new(e.key.clone(), &e.kind, e.data, e.pk));
                     }
                 }
                 SessionRow::Message(m) => {
-                    events_only = false;
+                    timing_changed |= m.key >= *from;
                     // The run can start at a checkpoint before the dirty key.
                     // In a proven append only the suffix can change triage.
                     if m.order.as_slice() >= from.order() {
@@ -1204,7 +1204,12 @@ impl OrderedSummaryDriver<'_> {
                             .and_then(|saved| saved.states.last())
                             .is_some_and(|end| end.after == after);
                         let mut timing = cache.take_timing(session_pk, resume_at);
-                        cx.timing_unchanged = appended && events_only;
+                        // An untimed tail can force the same rewind on every
+                        // append. Rows revisited before the dirty key cannot
+                        // change the published timing. Check both cuts for
+                        // messages and clocks, including withdrawn ones.
+                        cx.timing_unchanged = !timing_changed
+                            && (appended || (messages_intact && timing.clocks_before(from)));
                         if !appended && !messages_intact {
                             timing.messages.before(from);
                         }

@@ -2708,14 +2708,27 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         }
         assert!(append.output.span.is_none() && append.output.whole_intervals.is_none());
         cache.lock().unwrap().publish(pk, append.end.unwrap(), 2);
+        // A new side record arrives between the final clock and the
+        // previously published queue event. A rewind can revisit that
+        // clock, but its contribution is already in the published span.
+        w.events
+            .push(event("claude-code:s", "notice", 25_000, None));
+        w.write_from("notice", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let notice = key("notice");
+        let (rewound, revisited) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &notice, Some(2), None).unwrap());
+        assert!(rewound.read >= 2);
+        assert!(rewound.output.span.is_none() && rewound.output.whole_intervals.is_none());
+        cache.lock().unwrap().publish(pk, rewound.end.unwrap(), 2);
         let (stale, full) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+            crate::fixture::steps(&db, |_| driver.resume(pk, &notice, Some(1), None).unwrap());
         assert_eq!(
             serde_json::to_value(stale.output.span.as_deref()).unwrap(),
             prior
         );
         assert!(stale.output.whole_intervals.is_some());
-        eprintln!("event append versus replay: {short}/{full} steps");
+        eprintln!("event append, rewind and full replay: {short}/{revisited}/{full} steps");
+        assert!(revisited < full);
         assert!(short < full / 2);
         cache.lock().unwrap().publish(pk, stale.end.unwrap(), 3);
         w.events
@@ -2747,6 +2760,26 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         );
         eprintln!("late event, published messages {kept} vs {rebuilt} steps");
         assert!(kept < rebuilt);
+        cache.lock().unwrap().publish(pk, late.end.unwrap(), 5);
+        // A dropped completion leaves no new clock at its old key.
+        // Its old membership still invalidates the interval proof.
+        let dropped = key("task_complete");
+        w.writer.stop();
+        let write = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+        write
+            .execute(
+                "DELETE FROM event WHERE session_pk=?1 AND kind='task_complete'",
+                [pk],
+            )
+            .unwrap();
+        let withdrawal = driver.resume(pk, &dropped, Some(5), None).unwrap();
+        assert!(withdrawal.output.whole_intervals.is_some());
+        let oracle = driver.resume(pk, &dropped, None, None).unwrap();
+        assert_eq!(
+            withdrawal.output.whole_intervals,
+            oracle.output.whole_intervals
+        );
+        assert_eq!(withdrawal.output.span, oracle.output.span);
     }
 }
 
