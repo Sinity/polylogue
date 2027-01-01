@@ -699,6 +699,9 @@ impl Reader<'_> {
         excluded: &[polylogue_model::SessionId],
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let terms = words
             .iter()
             .filter_map(|word| polylogue_model::text::fts_phrase(word))
@@ -707,22 +710,31 @@ impl Reader<'_> {
         // The prose table streams in rank order. Once enough distinct
         // visible submissions qualify, finish that rank only: ties need
         // stable message identities, not physical block numbers.
-        let hits = crate::search::prose_hits(
+        let source = crate::search::prose_source(
             crate::search::prose::Kind::Text,
             "?1",
-            " AND prose_hit.own=1 AND prose_hit.eligible=1",
-            true,
-            Some("-1"),
+            "CROSS JOIN message m ON m.pk=prose_hit.message
+             CROSS JOIN session s ON s.pk=m.session_pk",
         );
         let conn = self.conn()?;
-        let mut lookup = conn.prepare_cached(&format!(
-            "SELECT s.id,m.id,m.at FROM message m JOIN session s ON s.pk=m.session_pk
-             WHERE m.pk=?1 AND m.written_by='human' AND NOT ({}) AND s.id NOT IN (SELECT value FROM json_each(?2))",
-            crate::query::fields::hidden("s")
+        // One ranked cursor lets SQLite build the hidden and excluded
+        // sets once, even when a large tie has to be read to its end.
+        // Project visibility rather than filtering away the next rank.
+        // Its first hit ends a full page even if every later hit is hidden.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT prose_hit.rank,prose_hit.message,
+                    CASE WHEN m.written_by='human' AND NOT ({})
+                         AND s.id NOT IN (SELECT value FROM json_each(?2))
+                         THEN s.id END, m.id, m.at
+             {source} AND prose_hit.own=1 AND prose_hit.eligible=1
+             ORDER BY {}",
+            crate::query::fields::hidden("s"),
+            crate::search::PROSE_ORDER
         ))?;
-        let excluded = serde_json::to_string(excluded)?;
-        let mut stmt = conn.prepare_cached(&hits)?;
-        let mut rows = stmt.query([expression])?;
+        let mut rows = stmt.query(rusqlite::params![
+            expression,
+            serde_json::to_string(excluded)?
+        ])?;
         let mut seen = std::collections::HashSet::new();
         let mut ids = Vec::new();
         let mut last = None;
@@ -736,18 +748,11 @@ impl Reader<'_> {
             if !seen.insert(key) {
                 continue;
             }
-            let Some((session, id, at)) = lookup
-                .query_row(rusqlite::params![key, excluded], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                    ))
-                })
-                .optional()?
-            else {
+            let Some(session) = row.get::<_, Option<String>>(2)? else {
                 continue;
             };
+            let id: String = row.get(3)?;
+            let at: Option<i64> = row.get(4)?;
             last = Some(rank);
             ids.push((rank, std::cmp::Reverse(at), id, session));
         }
