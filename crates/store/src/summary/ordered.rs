@@ -575,7 +575,7 @@ impl std::fmt::Display for RunStart {
 pub(super) enum MessageChange {
     Replay,
     Unchanged,
-    Appended(Vec<u8>),
+    Appended { after: Vec<u8>, calls: bool },
 }
 
 /// What a run folded: from where, every fold's output and the states to
@@ -722,6 +722,7 @@ impl OrderedSummaryDriver<'_> {
         } = initial;
         let mut cx = Context::new(self.conn, session_pk);
         let mut events_only = true;
+        let mut new_calls = false;
         let mut clocks = Vec::new();
         let mut output = super::Output::default();
         let mut kept = Vec::new();
@@ -752,7 +753,12 @@ impl OrderedSummaryDriver<'_> {
                         clocks.push(e.pk);
                     }
                 }
-                SessionRow::Message(_) => events_only = false,
+                SessionRow::Message(m) => {
+                    events_only = false;
+                    // The run can start at a checkpoint before the dirty key.
+                    // In a proven append only the suffix can change triage.
+                    new_calls |= !m.calls.is_empty() && m.order.as_slice() >= from.order();
+                }
             }
             // A run can resume immediately before the same tail on every
             // publication. Its first row still has a predecessor: the
@@ -936,7 +942,10 @@ impl OrderedSummaryDriver<'_> {
                 .filter(|old| *old < from.order());
             let messages = match (prior, last_message.as_deref()) {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
-                (Some(old), Some(new)) if old < new => MessageChange::Appended(old.to_vec()),
+                (Some(old), Some(new)) if old < new => MessageChange::Appended {
+                    after: old.to_vec(),
+                    calls: new_calls,
+                },
                 _ => MessageChange::Replay,
             };
             let id = cache.put(

@@ -2629,3 +2629,90 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
     eprintln!("call and triage replay vs compaction: {full}/{fast} steps");
     assert!(fast < full / 2);
 }
+
+#[test]
+fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
+    use super::{
+        Kind, counts,
+        ordered::{Key, MessageChange, OrderedSummaryDriver},
+    };
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=128)
+            .flat_map(|i| {
+                bash(
+                    "s",
+                    i,
+                    1000 + i64::from(i) * 50,
+                    "cargo build",
+                    i % 3 == 0,
+                    "result",
+                )
+            })
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    let mut more = bash("s", 129, 30000, "cargo build", false, "result");
+    more.extend(call(
+        "s",
+        130,
+        31000,
+        "Read",
+        None,
+        Json::Null,
+        Ok("result"),
+    ));
+    for (calls, messages) in [(true, more), (false, prose("s", 131, 32000, "next step"))] {
+        let cache = std::sync::Mutex::default();
+        let driver = OrderedSummaryDriver {
+            conn: &db,
+            end_states: Some(&cache),
+        };
+        let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let commit = db
+            .query_row(
+                "SELECT summary_commit_number FROM session WHERE pk=?1",
+                [pk],
+                |row| row.get(0),
+            )
+            .unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .publish(pk, seeded.end.unwrap(), commit);
+        let pause = w.writer.sender().pause_summary_for_test();
+        w.write_underived("s", messages);
+        pause.wait().unwrap();
+        let (token, pending) = super::Token::read(&db, pk).unwrap().unwrap();
+        let next = driver
+            .resume(pk, &pending.from, token.summary, None)
+            .unwrap();
+        assert!(matches!(next.messages,MessageChange::Appended { calls:found,.. } if calls==found));
+        let measure = |change| {
+            let mut out = driver.resume(pk, &Key::start(), None, None).unwrap().output;
+            let steps = |rule: super::Summary, out: &mut super::Output| {
+                let Kind::AfterOrdered(compute) = rule.kind else {
+                    unreachable!()
+                };
+                crate::fixture::steps(&db, |_| compute(&db, pk, out, &change).unwrap()).1
+            };
+            let groups = steps(counts::TOOL_COUNTS, &mut out);
+            let triage = steps(super::triage::SUMMARY, &mut out);
+            ((out.counts.unwrap(), out.triage.unwrap().0), groups, triage)
+        };
+        let (merged, fast, triage) = measure(next.messages);
+        let (expected, full, replay) = measure(MessageChange::Replay);
+        assert_eq!(merged, expected);
+        eprintln!("new calls {calls}, groups {full}->{fast}, triage {replay}->{triage}");
+        assert!(fast < full / 2);
+        if !calls {
+            assert_eq!(merged.1[0], 1);
+            assert!(triage < replay / 2);
+        }
+        pause.release();
+        w.writer.summarize().unwrap();
+    }
+}
