@@ -33,7 +33,12 @@ WITH walked AS (
 -- One new session without messages is ordinary, and an origin of metadata
 -- has no sessions of its own.
 SELECT f.*, row_number() OVER (ORDER BY f.name) AS pk, CASE WHEN problem IS NOT NULL THEN problem
-    WHEN NOT EXISTS (
+    -- A refusal only matters here if this origin has sessions. Metadata
+    -- can describe many sessions of other origins. The ID prefix is the
+    -- origin (insert_session), even for a session without a transcript.
+    WHEN (f.sessions > 0 OR EXISTS (
+      SELECT 1 FROM main.session WHERE id >= f.name || ':' AND id < f.name || ';'
+    )) AND NOT EXISTS (
       SELECT 1 FROM main.catch_up_order a CROSS JOIN main.input_key k ON k.id=a.input
       CROSS JOIN main.message_parse m ON m.input_pk=k.pk
       WHERE a.format=f.name AND a.seen_at > f.newest - 3600000

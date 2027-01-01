@@ -172,3 +172,27 @@ fn an_origin_without_messages_is_degraded_but_not_by_one_empty_session() {
     let row = &rows(&archive, walked(), 60_000)[0];
     assert_eq!(row.reason.as_deref(), Some("no_messages"));
 }
+
+#[test]
+fn metadata_about_other_origins_cannot_trigger_a_missing_message_warning() {
+    let mut archive = WriterArchive::new();
+    for n in 0..8 {
+        archive.write_session(
+            polylogue_model::Session::new(
+                sid(&format!("other-{n}")),
+                polylogue_model::SessionKind::Main,
+            ),
+            vec![],
+        );
+    }
+    let db = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
+    db.execute_batch(
+        "UPDATE catch_up_order SET format='codex';
+        UPDATE parse_state SET unreadable=1",
+    )
+    .unwrap();
+    let result = rows(&archive, walk(60_000), 60_000);
+    let metadata = result.iter().find(|r| r.origin == "codex").unwrap();
+    assert_eq!(metadata.sessions, 0);
+    assert_eq!(metadata.reason, None);
+}
