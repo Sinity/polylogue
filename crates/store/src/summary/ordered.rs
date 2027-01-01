@@ -10,6 +10,8 @@
 //! after a state gives what folding every row from the start gives, which
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
+mod restart;
+
 use super::lines;
 use super::suffix::Suffix;
 use crate::Result;

@@ -10,14 +10,21 @@ use crate::summary::Key;
 /// The ordered reader already resolved each item to an immutable piece.
 /// Task completions need a fresh join: a later message may now supply
 /// a turn, even though the completion itself precedes the change.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Clock {
+    #[serde(with = "ClockKey")]
     key: Key,
     source: Source,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Source {
     Item(ContentRange),
     Completion(i64),
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "Key")]
+struct ClockKey(#[serde(with = "crate::encoding::bytes_as_text")] Vec<u8>);
 
 impl Clock {
     pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -45,17 +52,22 @@ impl Clock {
 
 /// A published prefix proves clock membership. Even without that proof,
 /// a content range identifies immutable bytes in this index.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReplayData {
     pieces: ClockPieces,
     members: Option<Vec<Clock>>,
+    #[serde(skip)]
     key_bytes: usize,
+    #[serde(skip)]
     reuse: Reuse,
     pub(crate) messages: ClockMessages,
     /// Only a published end can offer these as previous output.
+    #[serde(skip)]
     span: Option<std::sync::Arc<Timing>>,
+    #[serde(skip)]
     span_bytes: usize,
     // Final rows from a publication or compared with that publication.
+    #[serde(skip)]
     intervals: Vec<blake3::Hash>,
 }
 
@@ -68,6 +80,26 @@ enum Reuse {
 }
 
 impl ReplayData {
+    /// Only timing inputs travel across a clean restart. Incomplete message
+    /// pages and every publication are recomputed by the ordered fold.
+    pub(crate) fn restart_bytes(&self) -> usize {
+        if self.pieces.pages.is_empty() && self.messages.page_bytes() == 0 {
+            return 0;
+        }
+        self.events_size() + self.messages.page_bytes()
+    }
+
+    pub(crate) fn restored(&mut self) {
+        self.pieces.packed = self.pieces.pages.iter().map(|p| p.0.len()).sum();
+        self.key_bytes = self
+            .members
+            .iter()
+            .flatten()
+            .map(|c| c.key.0.capacity())
+            .sum();
+        self.messages.before(&Key::past_every_row());
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.events_size()
             + self.span_bytes
@@ -150,13 +182,18 @@ impl ReplayData {
 /// Immutable clock payloads in event order. A long session can have a
 /// separate content group for every clock. Pack consecutive bytes together
 /// without changing how a clock is interpreted, including unknown fields.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ClockPieces {
     ranges: Vec<ContentRange>,
-    pages: Vec<Box<[u8]>>,
+    pages: Vec<PackedClocks>,
+    #[serde(skip)]
     packed: usize,
+    #[serde(with = "crate::encoding::bytes_as_text")]
     tail: Vec<u8>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PackedClocks(#[serde(with = "crate::encoding::bytes_as_text")] Box<[u8]>);
 
 /// A replay visits each page once. Leave no decoded pages in the end state.
 #[derive(Default)]
@@ -172,7 +209,7 @@ impl ClockPieces {
     fn size(&self) -> usize {
         self.packed
             + self.tail.capacity()
-            + self.pages.capacity() * size_of::<Box<[u8]>>()
+            + self.pages.capacity() * size_of::<PackedClocks>()
             + self.ranges.capacity() * size_of::<ContentRange>()
     }
 
@@ -191,7 +228,7 @@ impl ClockPieces {
             self.tail.truncate(page.offset);
         }
         for old in self.pages.drain(full..) {
-            self.packed -= old.len();
+            self.packed -= old.0.len();
         }
         self.ranges.truncate(count);
     }
@@ -211,7 +248,7 @@ impl ClockPieces {
         if self.ranges.get(i) == Some(&range) {
             let bytes = if let Some(packed) = self.pages.get(i / Self::PAGE) {
                 if start {
-                    page.decoded = crate::encoding::unpack_bytes(packed)?;
+                    page.decoded = crate::encoding::unpack_bytes(&packed.0)?;
                 }
                 &page.decoded
             } else {
@@ -231,7 +268,7 @@ impl ClockPieces {
             if self.ranges.len().is_multiple_of(Self::PAGE) {
                 let packed = crate::encoding::pack_bytes(&self.tail)?.into_boxed_slice();
                 self.packed += packed.len();
-                self.pages.push(packed);
+                self.pages.push(PackedClocks(packed));
                 self.tail = Vec::new();
             }
         }

@@ -575,7 +575,7 @@ impl<'g> StoredGroupRows<'g> {
 }
 
 /// A stored piece: its group's row, start and length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ContentRange {
     pub(crate) group: i64,
     pub(crate) start: i64,

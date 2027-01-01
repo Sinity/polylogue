@@ -643,6 +643,7 @@ impl IndexWriter {
             // An earlier wake also covers this initial position.
             wake.try_send(IndexWriterMessage::Follow).ok();
         }
+        let ends = crate::summary::ordered::EndStates::restore(&index, path);
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
             batch: None,
@@ -682,6 +683,7 @@ impl IndexWriter {
                 crate::memory::mib(crate::memory::SEARCH_CACHE),
             )?,
             summaries: summary_thread::SummaryThread::start(
+                ends,
                 Arc::clone(&files),
                 queue.clone(),
                 stop.child(),
@@ -1731,6 +1733,12 @@ impl IndexWriterThread {
         self.search.stop();
         let closed = self.follow_archive_fully();
         self.published.close();
+        if closed.is_ok()
+            && !self.unread_fill
+            && let Ok(ends) = self.summaries.end_states.try_lock()
+        {
+            ends.save(&self.index, &self.files.path);
+        }
         if let Err(error) = closed {
             crate::log!(error, "writer: following the archive: {error}");
         }

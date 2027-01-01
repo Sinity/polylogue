@@ -148,22 +148,29 @@ impl ClockMessage {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct ClockMessages {
     pages: Vec<ClockPage>,
+    #[serde(skip)]
     packed_bytes: usize,
+    #[serde(skip)]
     through: Vec<u8>,
+    #[serde(skip)]
     rows: Vec<ClockMessage>,
+    #[serde(skip)]
     after: Option<Key>,
     has_items: bool,
+    #[serde(skip)]
     heap: usize,
 }
 
 // Keep old rows in bounded groups. A script's membership depends on
 // every message through its result, including ones outside this group.
+#[derive(Serialize, Deserialize)]
 struct ClockPage {
     after: Key,
     through: Vec<u8>,
+    #[serde(with = "crate::encoding::bytes_as_text")]
     data: Box<[u8]>,
 }
 
@@ -174,6 +181,10 @@ impl ClockPage {
 }
 
 impl ClockMessages {
+    pub(crate) fn page_bytes(&self) -> usize {
+        self.packed_bytes
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.pages.capacity() * size_of::<ClockPage>()
             + self.packed_bytes

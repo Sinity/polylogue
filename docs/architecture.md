@@ -299,7 +299,9 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 A new index is created empty in its own directory under `index/`.
 The daemon syncs the catalog and its search files, then atomically replaces
 `index/index.db` with a relative link to the catalog. The content file, WAL
-and search files are beside that catalog.
+and search files are beside that catalog. A clean stop may also leave a
+disposable [timing input file](measures.md) there for the next writer.
+It needs no sync and never participates in recovery.
 
 The index writer and its parser's reads use the same files for the life of
 the writer. A serving read opens the selected files, and an unused

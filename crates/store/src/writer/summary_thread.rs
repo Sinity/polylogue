@@ -95,6 +95,7 @@ pub(super) struct SummaryThread {
 
 impl SummaryThread {
     pub(super) fn start(
+        ends: crate::summary::ordered::EndStates,
         files: Arc<IndexFiles>,
         queue: Arc<WriterQueue>,
         stopping: crate::cancellation::Cancellation,
@@ -108,7 +109,7 @@ impl SummaryThread {
         let work_kib = queue.location.summary_work_kib();
         let foreground_kib = (work_kib / 8).max(1);
         let interrupt = Arc::new(Mutex::new(Vec::new()));
-        let end_states = Arc::default();
+        let end_states = Arc::new(Mutex::new(ends));
         let worker = |cache_mib, work_kib| Worker {
             cache_mib,
             work_kib,
