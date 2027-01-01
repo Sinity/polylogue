@@ -393,6 +393,25 @@ fn a_segment_range_decodes_only_its_selected_frame() {
 }
 
 #[test]
+fn comparing_uses_the_validation_pass_and_releases_the_catalog() {
+    let w = Fixture::new(6);
+    w.add(0, 3, 0, b"abc");
+    w.add(3, 3, 1, b"_def");
+    let mut conn = extents::open(&w.catalog()).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    let mut listing = Vec::new();
+    let chain =
+        StoredChain::capture(&conn, &w.catalog(), "input", 1, 0..6, Some(&mut listing)).unwrap();
+    // Reject even one more SQL instruction on the checked snapshot.
+    conn.progress_handler(1, Some(|| true)).unwrap();
+    chain.begin_read(conn, Some(listing));
+    let first = chain.extents().unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(chain.extents.as_ref().unwrap().connection().is_none());
+    assert_eq!(first, chain.extents().unwrap());
+}
+
+#[test]
 fn an_open_file_reader_needs_no_extent_list_lock() {
     let w = Fixture::new(64 << 10);
     let bytes = vec![b'q'; 64 << 10];

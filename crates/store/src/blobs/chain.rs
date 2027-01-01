@@ -121,18 +121,38 @@ impl crate::Archive {
         self.open_latest_tail(input, u64::MAX)
     }
 
+    /// A comparison needs the entire listing immediately. Collect it during
+    /// validation, on the snapshot that selected the revision.
+    pub fn open_latest_comparison(
+        &self,
+        input: &str,
+    ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
+        self.latest_chain(input, u64::MAX, Some(Vec::new()))
+    }
+
     /// The last `bytes` of the latest revision, selected and checked together.
     pub fn open_latest_tail(
         &self,
         input: &str,
         bytes: u64,
     ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
+        self.latest_chain(input, bytes, None)
+    }
+
+    fn latest_chain(
+        &self,
+        input: &str,
+        bytes: u64,
+        mut listing: Option<Vec<ChainExtent>>,
+    ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
         self.chain_snapshot(|conn, catalog| {
             let Some(latest) = crate::read::RevisionPoint::latest(&conn, input)? else {
                 return Ok(None);
             };
             let range = latest.length.saturating_sub(bytes)..latest.length;
-            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, range)?;
+            let stored =
+                StoredChain::capture(&conn, catalog, input, latest.chain, range, listing.as_mut())?;
+            stored.begin_read(conn, listing);
             Ok(Some((latest, stored)))
         })
     }
@@ -179,12 +199,15 @@ impl StoredChain {
         range: Range<u64>,
     ) -> Result<Self> {
         let stored = Self::load_on(&conn, catalog, input, chain, range)?;
-        stored
-            .extents
+        stored.begin_read(conn, None);
+        Ok(stored)
+    }
+
+    fn begin_read(&self, conn: Connection, listing: Option<Vec<ChainExtent>>) {
+        self.extents
             .as_ref()
             .expect("just loaded")
-            .begin_read(conn);
-        Ok(stored)
+            .begin_read(conn, listing);
     }
 
     /// Include earlier bytes if a tail comparison needs a longer record
@@ -218,11 +241,23 @@ impl StoredChain {
         chain: i64,
         range: Range<u64>,
     ) -> Result<Self> {
+        Self::capture(conn, catalog, input, chain, range, None)
+    }
+
+    fn capture(
+        conn: &Connection,
+        catalog: &Path,
+        input: &str,
+        chain: i64,
+        range: Range<u64>,
+        listing: Option<&mut Vec<ChainExtent>>,
+    ) -> Result<Self> {
         let Range { start, end: length } = range;
         if start > length || length > i64::MAX as u64 {
             return Err(StoreError::stored_data("invalid stored range"));
         }
-        let (extents, single) = ExtentList::capture(conn, catalog, input, chain, start..length)?;
+        let (extents, single) =
+            ExtentList::capture(conn, catalog, input, chain, start..length, listing)?;
         Ok(Self {
             length,
             extents: Some(Arc::new(extents)),

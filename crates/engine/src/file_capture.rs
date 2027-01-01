@@ -339,7 +339,7 @@ impl FileWork {
         (self.head, chain) = if self.file.end_only.is_some() {
             archive.open_latest_tail(&self.file.input.id, read::OWNED_APPEND_TAIL_BYTES)?
         } else {
-            archive.open_latest_chain(&self.file.input.id)?
+            archive.open_latest_comparison(&self.file.input.id)?
         }
         .unzip();
         let mut stream = source.stream()?;
