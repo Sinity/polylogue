@@ -2582,8 +2582,9 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
     };
     let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
     cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
-    w.events
-        .push(event("claude-code:s", "compaction", 30_000, None));
+    let mut compaction = event("claude-code:s", "compaction", 30_000, None);
+    compaction.data = serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap();
+    w.events.push(compaction);
     w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
     let from = db
         .query_row(
