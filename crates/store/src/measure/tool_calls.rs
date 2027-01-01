@@ -45,11 +45,8 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
     // Only an unresolved call can need the rest of the transcript.
     let (cond, params) = selection.condition();
     let mut stmt = reader.conn()?.prepare(&format!(
-        "SELECT m.outcome, CASE WHEN m.outcome='unknown' THEN
-            (SELECT {} FROM block b JOIN message parent ON parent.pk=b.message_pk
-             WHERE b.pk=m.call_block_pk) END
-         FROM tool_call m WHERE {cond}",
-        crate::session_sql::call_reason("m", "parent")
+        "SELECT m.outcome, CASE WHEN m.outcome='unknown' THEN {} END FROM tool_call m WHERE {cond}",
+        crate::session_sql::unknown_call_reason("m", None)
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut counts = Outcomes::default();

@@ -228,16 +228,33 @@ pub fn own_messages(x: &str, join: Option<&str>) -> String {
 /// nothing else writes it, so a call's reason never depends on when a
 /// summary ran.
 pub(crate) fn call_reason(t: &str, m: &str) -> String {
-    format!(
-        "CASE WHEN {t}.outcome = 'unknown' AND {t}.result_message_id IS NULL AND {t}.outcome_reason IS NULL THEN
-           CASE WHEN NOT {own_unknown} AND EXISTS(SELECT 1 FROM message later INDEXED BY message_session
+    let unknown = unknown_call_reason(t, Some(m));
+    format!("CASE WHEN {t}.outcome='unknown' THEN {unknown} ELSE {t}.outcome_reason END")
+}
+
+/// Without a joined message, look up the parent only for an unanswered
+/// call. An unreadable result, for example, already carries its reason.
+pub(crate) fn unknown_call_reason(t: &str, message: Option<&str>) -> String {
+    let m = message.unwrap_or("parent");
+    let missing = format!(
+        "CASE WHEN NOT {own_unknown} AND EXISTS(SELECT 1 FROM message later INDEXED BY message_session
                   WHERE later.session_pk = {m}.session_pk
                     AND (later.session_order, later.id) > ({m}.session_order, {m}.id)
                     AND later.role = 'assistant' AND later.written_by = 'model' AND NOT {later_unknown})
-                THEN 'passed_without_result' ELSE 'no_result' END
-         ELSE {t}.outcome_reason END",
+                THEN 'passed_without_result' ELSE 'no_result' END",
         own_unknown = response_boundary_unknown(m),
         later_unknown = response_boundary_unknown("later"),
+    );
+    let evidence = if message.is_some() {
+        missing
+    } else {
+        format!(
+            "(SELECT {missing} FROM block b JOIN message {m} ON {m}.pk=b.message_pk
+                  WHERE b.pk={t}.call_block_pk)"
+        )
+    };
+    format!(
+        "coalesce({t}.outcome_reason,CASE WHEN {t}.result_message_id IS NULL THEN {evidence} END)"
     )
 }
 
