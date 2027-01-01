@@ -12,18 +12,43 @@ fn codex_usage_and_rate_only_quota_reach_mcp() {
     std::fs::write(&path, &original).unwrap();
     let id = polylogue_model::SessionId::parse(&format!("codex:{thread}")).unwrap();
     daemon.wait_for(|_| {
-        daemon
+        let events = daemon
             .daemon
             .reads
             .reader()
             .unwrap()
             .events(&id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|e| e.kind == "usage_report")
-            .count()
-            == 2
+            .unwrap_or_default();
+        events.iter().filter(|e| e.kind == "usage_report").count() == 2
+            && events.iter().any(|e| e.kind == "quota_report")
     });
+    let embedded = crate::daemon::measure::embedded_quota_limits();
+    assert!(embedded.iter().any(|(name, _)| *name == "claude-code"));
+    assert!(!embedded.iter().any(|(name, _)| *name == "codex"));
+    {
+        use polylogue_store::measure::quota::{CurrentUse, current_cached};
+        let reader = daemon.daemon.reads.reader().unwrap();
+        // Just after the rate-only record in the fixture, inside its window.
+        let windows = current_cached(
+            &reader,
+            1_792_749_610_000,
+            &embedded,
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert!(
+            windows.iter().any(|w| w.tool == "codex"
+                && w.window_minutes == 300
+                && matches!(
+                    w.state,
+                    CurrentUse::Measured {
+                        used_percent: 12.0,
+                        ..
+                    }
+                )),
+            "{windows:?}"
+        );
+    }
     let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let usage = crate::test_answers::ok(crate::mcp::tests::structured_call_as(
         &archive,

@@ -59,7 +59,9 @@ pub(crate) mod tracelab;
 mod walk;
 
 pub use lines::Record;
-pub use origin::{Arrival, Capture, Claim, InputIdentity, ORIGINS, OriginSpec, Root, Support};
+pub use origin::{
+    Arrival, Capture, Claim, InputIdentity, ORIGINS, OriginSpec, QuotaSource, Root, Support,
+};
 pub use parse::{
     BackgroundUpdate, DocumentParser, ExtractedBlob, MessageRow, Output, Parse, ParseError,
     ParseStep, Parser, run,

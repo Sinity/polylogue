@@ -514,12 +514,33 @@ pub fn find_checked(what: &str) -> Result<(&'static Measure, &str), Failure> {
     Ok((m, metric))
 }
 
-/// The origins that run under a subscription quota, with the limits each
-/// always has.
-pub(crate) fn quota_limits() -> Vec<(&'static str, &'static [polylogue_model::QuotaLimit])> {
+fn quota_sources() -> impl Iterator<Item = (&'static str, polylogue_sources::QuotaSource)> {
     polylogue_sources::ORIGINS
         .iter()
         .filter_map(|origin| Some((origin.name, origin.quota?)))
+}
+
+/// List subscribed tools even when their first report has yet to arrive.
+fn quota_limits() -> Vec<(&'static str, &'static [polylogue_model::QuotaLimit])> {
+    quota_sources()
+        .map(|(name, source)| {
+            let limits = match source {
+                polylogue_sources::QuotaSource::Reports => &[][..],
+                polylogue_sources::QuotaSource::Messages(limits) => limits,
+            };
+            (name, limits)
+        })
+        .collect()
+}
+
+/// Status reads all report events independently of these message lookups.
+pub(crate) fn embedded_quota_limits() -> Vec<(&'static str, &'static [polylogue_model::QuotaLimit])>
+{
+    quota_sources()
+        .filter_map(|(name, source)| match source {
+            polylogue_sources::QuotaSource::Reports => None,
+            polylogue_sources::QuotaSource::Messages(limits) => Some((name, limits)),
+        })
         .collect()
 }
 
