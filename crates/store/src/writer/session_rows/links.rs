@@ -96,42 +96,49 @@ impl CompositionWork<'_, '_> {
     /// reason from every statement of them, so a reader reads the relations
     /// as rows.
     pub(super) fn compose_relation(&mut self, key: RelationKey) -> Result<()> {
-        let resolved = self.relation_rows(&key)?;
+        let mut added: BTreeSet<_> = self.relation_rows(&key)?.into_iter().collect();
+        let linked = !added.is_empty();
         let (parent, child, kind, reason) = key;
-        let stored: Vec<crate::lineage::Relation> = self
-            .tx()
-            .prepare_cached(
-                "SELECT branch_point, spawning_call, copies_prefix, evidence, source_chain, input_pk
-                 FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4
-                 ORDER BY branch_point, spawning_call",
-            )?
-            .query_map(params![parent, child, kind, reason], |r| {
-                Ok(crate::lineage::Relation {
+        let mut removed = Vec::new();
+        let mut was_linked = false;
+        // A statement can complete several partial coordinates. Keep each
+        // resolved row whose coordinates, evidence and owner still agree.
+        {
+            let mut query = self.tx().prepare_cached(
+                "SELECT branch_point, spawning_call, copies_prefix, evidence, source_chain, input_pk, pk
+                 FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4",
+            )?;
+            let mut rows = query.query(params![parent, child, kind, reason])?;
+            while let Some(r) = rows.next()? {
+                was_linked = true;
+                if !added.remove(&crate::lineage::Relation {
                     branch_point: r.get(0)?,
                     spawning_call: r.get(1)?,
                     copies_prefix: r.get(2)?,
                     evidence: r.get(3)?,
                     source_chain: r.get(4)?,
                     input_pk: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        if stored == resolved {
+                }) {
+                    removed.push(r.get::<_, i64>(6)?);
+                }
+            }
+        }
+        if added.is_empty() && removed.is_empty() {
             return Ok(());
         }
         if crate::lineage::is_lineage(&kind) {
-            if stored.is_empty() != resolved.is_empty() {
+            if was_linked != linked {
                 self.context.changes.linked_sessions_changed();
             }
             crate::lineage::mark_pending(self.tx(), &child)?;
         }
         self.context.changes.link_child(self.tx(), &child)?;
-        self.tx()
-            .prepare_cached(
-                "DELETE FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4",
-            )?
-            .execute(params![parent, child, kind, reason])?;
-        for relation in &resolved {
+        for pk in removed {
+            self.tx()
+                .prepare_cached("DELETE FROM session_link WHERE pk=?1")?
+                .execute([pk])?;
+        }
+        for relation in added {
             self.tx()
                 .prepare_cached(
                     "INSERT INTO session_link(parent_id,child_id,kind,reason,copies_prefix,branch_point,

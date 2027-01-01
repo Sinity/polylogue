@@ -159,7 +159,7 @@ pub(crate) struct LinkStatement {
 }
 
 /// One relation the statements of a (parent, child, kind, reason) give.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Relation {
     pub branch_point: Option<String>,
     pub spawning_call: Option<String>,

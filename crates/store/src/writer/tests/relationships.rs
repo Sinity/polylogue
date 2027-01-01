@@ -538,3 +538,43 @@ fn spawn_links_numbered_in_another_order_compare_as_the_same_index() {
         compared.differences
     );
 }
+
+#[test]
+fn withdrawing_one_branch_keeps_its_inferred_sibling() {
+    let w = test_archive();
+    let mut b = batch("origin", Route::Live, 0, vec![], &["parent", "child"]);
+    let link =
+        || polylogue_model::Link::new(LinkKind::Spawn, sid("parent"), sid("child"), "source");
+    let mut call = link();
+    call.call_id = Some("call".into());
+    b.parse[0].output.links.push(call);
+    for id in ["one", "two"] {
+        let mut point = link();
+        point.branch_point = Some(text_message(id, "parent", Role::User, id, None).id);
+        b.parse[0].output.links.push(point);
+    }
+    let stored = w.store_reading(b.clone(), Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let first = child_relations(&w, "parent");
+    assert_eq!(first.len(), 2);
+    assert!(
+        first
+            .iter()
+            .all(|l| l.spawning_call.as_deref() == Some("call"))
+    );
+    let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER keep_first BEFORE DELETE ON session_link
+         WHEN old.branch_point='claude-code:one'
+         BEGIN SELECT RAISE(ABORT, 'replaced an unchanged sibling'); END;",
+    )
+    .unwrap();
+    b.parse[0].output.links.pop();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(b.parse.remove(0)).unwrap();
+    w.writer
+        .replace_chain(b.input, stored.chain, b.length, replacement)
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(child_relations(&w, "parent"), first[..1]);
+}

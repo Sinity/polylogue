@@ -399,3 +399,55 @@ fn issue_link_keeps_earliest_call_in_either_arrival_order() {
         assert_eq!(w.rows("SELECT repo,number,t.call_id FROM issue_link i JOIN tool_call t ON t.call_block_pk=i.evidence_block_pk"),vec![json!({"repo":"example/morrow","number":42,"call_id":"t1"})]);
     }
 }
+
+#[test]
+fn replay_writes_only_the_links_whose_evidence_changed() {
+    use super::{CallLinks, Key};
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 1, 1_000, "a message"));
+    let mut db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let tx = db.transaction().unwrap();
+    let session = tx
+        .query_row("SELECT pk FROM session", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    let block = tx
+        .query_row("SELECT pk FROM block", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    let first = Key::message(&[1], "a");
+    let later = Key::message(&[2], "b");
+    let mut found = CallLinks::default();
+    found
+        .commits
+        .insert("1234567".into(), (block, first.clone()));
+    found
+        .issues
+        .insert(("example/repo".into(), 1), (block, later.clone()));
+    found.pulls.insert(
+        (
+            "example/repo".into(),
+            2,
+            "https://github.com/example/repo/pull/2".into(),
+        ),
+        later.clone(),
+    );
+    found
+        .urls
+        .insert("https://example.org/page".into(), later.clone());
+    let write = |after: &Key, links: &CallLinks| {
+        let before = tx.total_changes();
+        let (_, steps) =
+            crate::fixture::steps(&*tx, |_| super::apply(&tx, session, after, links).unwrap());
+        let changes = tx.total_changes() - before;
+        eprintln!("link replay: {changes} writes in {steps} steps");
+        changes
+    };
+    assert_eq!(write(&Key::start(), &found), 4);
+    let unchanged = write(&Key::start(), &found);
+    // A resumed fold discovers the same commit later. Its earlier evidence wins.
+    found.commits.insert("1234567".into(), (block, later));
+    found.urls.clear();
+    let suffix = write(&first, &found);
+    assert_eq!(write(&first, &CallLinks::default()), 2);
+    assert_eq!(write(&Key::start(), &CallLinks::default()), 1);
+    assert_eq!((unchanged, suffix), (0, 1));
+}

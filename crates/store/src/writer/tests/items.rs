@@ -1295,3 +1295,81 @@ fn an_unplaced_event_folds_only_the_session_tail() {
     );
     assert_matches_rows(&w, "s");
 }
+
+#[test]
+fn exchanging_two_calls_preserves_later_lines_and_moves_the_spawn_card() {
+    fn reading(swapped: bool, count: u64) -> Batch {
+        let rows = (0..count)
+            .map(|i| {
+                let mut m = message(&format!("entry-{i}"), Role::Assistant, "same");
+                m.at = Timestamp::from_unix_ms(1000 + i as i64);
+                if i < 2 {
+                    let active = (i == 0) != swapped;
+                    m.blocks = vec![Block::ToolCall {
+                        call_id: Some(if active { "active" } else { "other" }.into()),
+                        tool: Some("exec_command".into()),
+                        action: polylogue_model::ToolAction::Shell,
+                        input: Json::Null,
+                        written_text: None,
+                        command: Some("true".into()),
+                        path: None,
+                        run_by_script: false,
+                    }];
+                }
+                row(i, m)
+            })
+            .collect();
+        let mut b = batch("origin", Route::Live, 0, rows, &["s", "child"]);
+        let mut link = Link::new(LinkKind::Spawn, sid("s"), sid("child"), "source");
+        link.call_id = Some("active".into());
+        b.parse[0].output.links.push(link);
+        b
+    }
+    let w = test_archive();
+    let source = w
+        .store_reading(reading(false, 64), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.summarize().unwrap();
+    let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let card = || {
+        db.query_row(
+            "SELECT c.position FROM spawn_card c JOIN spawn_place p USING(link)
+         WHERE c.position=p.position AND c.call_id='active'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let first = card();
+    let before = stored(&w, "s");
+    db.execute_batch(
+        "CREATE TABLE line_deletions(position INTEGER);
+         CREATE TRIGGER count_lines AFTER DELETE ON transcript_line
+         BEGIN INSERT INTO line_deletions VALUES(old.position); END;",
+    )
+    .unwrap();
+    for (count, deleted, inserted) in [(64, 4, 4), (32, 64, 0), (64, 0, 64)] {
+        let mut b = reading(true, count);
+        let mut parse = Replacement::new().unwrap();
+        parse.push(b.parse.remove(0)).unwrap();
+        let (_, counted) = lines_counted(|| {
+            w.writer
+                .replace_chain(b.input, source.chain, b.length, parse)
+                .unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+            w.writer.summarize().unwrap();
+        });
+        assert!(card() > first);
+        assert_matches_rows(&w, "s");
+        let removed = db
+            .query_row("SELECT count(*) FROM line_deletions", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        eprintln!("{count} messages, {removed} transcript lines deleted");
+        assert_eq!((removed, counted[3]), (deleted, inserted));
+        db.execute("DELETE FROM line_deletions", []).unwrap();
+    }
+    assert!(stored(&w, "s").rewrite_version > before.rewrite_version);
+}
