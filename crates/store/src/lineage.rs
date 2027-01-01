@@ -326,6 +326,20 @@ pub(crate) fn lineage_column_sql(session: &str, column: &str) -> String {
     lineage_value_sql(session, &format!("v.{column}"))
 }
 
+/// The logical root's ID, or this session's own ID for unresolved ancestry.
+/// A current row with a NULL root already establishes that answer. Only a
+/// missing or stale row needs the walk. Read the stored row once for both
+/// its validity and its root.
+pub fn logical_root_id(s: &str) -> String {
+    format!(
+        "coalesce((SELECT coalesce(v.root,{s}.id) FROM session_lineage v
+          WHERE v.session_pk={s}.pk AND {}),
+          (SELECT v.root FROM ({}) v), {s}.id)",
+        lineage_current!(),
+        observed_lineage_sql(&format!("{s}.pk"))
+    )
+}
+
 /// Evaluate one expression on the current ancestry, with the same alias
 /// for stored and freshly walked rows.
 pub(crate) fn lineage_value_sql(session: &str, expression: &str) -> String {
@@ -471,7 +485,7 @@ impl crate::read::Reader<'_> {
         let root: Option<String> = conn.value(
             &format!(
                 "SELECT {} FROM session s WHERE s.id=?1",
-                crate::query::fields::logical_root_id("s")
+                logical_root_id("s")
             ),
             [session.to_string()],
         )?;
