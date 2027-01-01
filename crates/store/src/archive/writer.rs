@@ -1473,9 +1473,9 @@ impl WriterThread {
         Ok(Committed { position, outcome })
     }
 
-    /// Keep a small, already synced query log across gaps between reads.
+    /// Keep small, already synced logs across idle gaps (limit zero).
     /// Even a tiny checkpoint can wait on unrelated disk traffic, blocking
-    /// the next question and its history on their only writer.
+    /// the next commit on that file's only writer.
     fn restart_full_log(&mut self, limit: i64) {
         if self.stop.is_cancelled() {
             return;
@@ -1483,7 +1483,7 @@ impl WriterThread {
         let path = self.schema.path(&self.shared.location.paths);
         let schema = self.schema.name();
         let wait = std::time::Duration::from_millis(100);
-        let result = if limit == 0 && self.schema == ArchiveSchema::Queries {
+        let result = if limit == 0 {
             super::restart_log_over(&mut self.conn, schema, &path, super::WAL_FILE_LIMIT, wait)
         } else {
             super::restart_full_log(&mut self.conn, schema, &path, limit, wait)
