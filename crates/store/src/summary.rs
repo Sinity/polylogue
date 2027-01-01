@@ -471,22 +471,27 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         // A session is behind when one of its stamps is not the current
         // one; a session already computed under every current stamp stays
         // as it is.
-        let behind = behind("s.pk");
         let stamps = serde_json::to_string(current)?;
-        let queued = tx.execute(
+        // A conflict preserves the existing mark and its earlier restart
+        // point. Count just those conflicts before inserting, while the
+        // pending set is still small, instead of checking every stamp twice.
+        let existing: usize = tx.scalar(
             &format!(
-                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-                 SELECT s.pk, X'FF', s.last_active_at FROM session s WHERE {behind}
-                 ON CONFLICT(session_pk) DO NOTHING"
+                "SELECT count(*) FROM summary_pending p WHERE {}",
+                behind("p.session_pk")
             ),
             [&stamps],
         )?;
-        // The insert reports only new marks. Every behind session is pending
-        // under the new rules, including already marked ones.
-        let sessions: u64 = tx.scalar(
-            &format!("SELECT count(*) FROM session s WHERE {behind}"),
+        let queued = tx.execute(
+            &format!(
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+                 SELECT s.pk, X'FF', s.last_active_at FROM session s WHERE {}
+                 ON CONFLICT(session_pk) DO NOTHING",
+                behind("s.pk")
+            ),
             [&stamps],
         )?;
+        let sessions = existing + queued;
         crate::meta_set(&tx, "summary_versions", serde_json::to_string(&recorded)?)?;
         tx.commit()?;
         if sessions > 0 {
