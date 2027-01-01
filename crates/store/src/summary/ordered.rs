@@ -139,7 +139,8 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     );
     assert!(cache.message_prefix(pk, Some(7), &later_key).is_none());
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
-    cache.retry(pk, candidate, 7, 0);
+    cache.retry(pk, candidate, 7, 0, false);
+    assert!(cache.process_bound(pk, Some(7)).is_none());
     assert!(Arc::ptr_eq(
         &cache.message_prefix(pk, Some(7), &later_key).unwrap(),
         &prefix
@@ -172,6 +173,20 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     assert!(cache.published(pk, Some(7)).is_none());
     cache.publish(pk, later, 8);
     assert!(cache.published(pk, Some(8)).is_some());
+    let bound = Key(vec![5]);
+    let next = cache.put(
+        pk,
+        Vec::new(),
+        ReplayData::default(),
+        None,
+        None,
+        bound.clone(),
+    );
+    assert!(cache.process_bound(pk, Some(8)).is_none());
+    cache.retry(pk, next, 8, 0, true);
+    assert_eq!(cache.process_bound(pk, Some(8)), Some(&bound));
+    assert!(cache.published(pk, Some(8)).is_none());
+    assert!(cache.process_bound(pk, Some(9)).is_none());
 }
 
 #[test]
@@ -314,12 +329,16 @@ enum EndStateVersion {
     Published(i64),
     // A committed rejection leaves the session pending. Only immutable
     // inputs before that pending change can survive, never its outputs.
-    Retry(i64, usize),
+    Retry {
+        commit: i64,
+        unchanged: usize,
+        processes_intact: bool,
+    },
 }
 
 impl EndStateVersion {
     fn covers_inputs(&self, commit: Option<i64>) -> bool {
-        matches!(self, Self::Published(n) | Self::Retry(n, _) if Some(*n) == commit)
+        matches!(self, Self::Published(n) | Self::Retry { commit: n, .. } if Some(*n) == commit)
     }
 }
 
@@ -330,6 +349,23 @@ impl EndStates {
             return None;
         }
         Some(saved)
+    }
+
+    // A rejected fold never changed the process rows. If none followed
+    // its restart key, the candidate bound still covers the old rows:
+    // any new line could only have advanced that bound. Otherwise the
+    // candidate may have withdrawn a later opening or ending.
+    fn process_bound(&self, pk: i64, commit: Option<i64>) -> Option<&Key> {
+        let saved = self.states.get(&pk)?;
+        match saved.version {
+            EndStateVersion::Published(n)
+            | EndStateVersion::Retry {
+                commit: n,
+                processes_intact: true,
+                ..
+            } if Some(n) == commit => Some(&saved.process_bound),
+            _ => None,
+        }
     }
 
     // A rejected fold cannot attest to any published output. Its command
@@ -358,7 +394,7 @@ impl EndStates {
         }
         self.bytes -= saved.timing.size();
         let mut timing = std::mem::take(&mut saved.timing);
-        if let EndStateVersion::Retry(_, unchanged) = saved.version {
+        if let EndStateVersion::Retry { unchanged, .. } = saved.version {
             timing.keep_verified(unchanged);
         }
         timing
@@ -406,8 +442,23 @@ impl EndStates {
         self.settle(pk, candidate, EndStateVersion::Published(commit));
     }
 
-    pub(super) fn retry(&mut self, pk: i64, candidate: u64, commit: i64, unchanged: usize) {
-        self.settle(pk, candidate, EndStateVersion::Retry(commit, unchanged));
+    pub(super) fn retry(
+        &mut self,
+        pk: i64,
+        candidate: u64,
+        commit: i64,
+        unchanged: usize,
+        processes_intact: bool,
+    ) {
+        self.settle(
+            pk,
+            candidate,
+            EndStateVersion::Retry {
+                commit,
+                unchanged,
+                processes_intact,
+            },
+        );
     }
 
     fn settle(&mut self, session_pk: i64, candidate: u64, version: EndStateVersion) {
@@ -1184,12 +1235,13 @@ impl OrderedSummaryDriver<'_> {
             let locked = polylogue_model::LockExt::locked(cache);
             let saved = locked.published(session_pk, resume_at);
             let prior = saved.and_then(|saved| saved.messages_before(from));
-            let processes_intact = saved.is_some_and(|s| s.process_bound <= after);
+            let bound = locked.process_bound(session_pk, resume_at);
+            let processes_intact = bound.is_some_and(|key| key <= &after);
             // Keep a tighter upper bound across successive rewinds that
             // emit no process lines. A new line is necessarily after it.
             let process_bound = output
                 .live
-                .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
+                .process_bound(bound.map_or(&after, |key| std::cmp::min(key, &after)));
             let mut prefix = locked.message_prefix(session_pk, resume_at, from);
             let prior = prior.map(<[u8]>::to_vec);
             drop(locked);
