@@ -7,6 +7,11 @@ use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test};
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
 
+// Keep the outer scan on its covering ID index. Without unary + SQLite
+// can drive from the transcript set and seek each wide session by rowid.
+const TRANSCRIPT_KEY: &str =
+    "+s.pk IN (SELECT pk FROM session INDEXED BY session_origin_activity WHERE has_transcript=1)";
+
 /// A start inside the window proves overlap even when the end is unknown.
 /// Only earlier starts need the period end from the session row. On broad
 /// ranges test transcript membership from the partial index. An ancestry
@@ -23,7 +28,7 @@ fn activity_roots(scope: &RowContext, since: i64) -> Option<String> {
            AND CASE WHEN EXISTS(
              SELECT 1 FROM session INDEXED BY session_last_active
              WHERE last_active_at>={since} LIMIT 1 OFFSET 1024)
-           THEN +s.pk IN (SELECT pk FROM session INDEXED BY session_origin_activity WHERE has_transcript=1)
+           THEN {TRANSCRIPT_KEY}
            ELSE s.has_transcript=1 END"
     ))
 }
@@ -585,9 +590,21 @@ impl<'a> Compiler<'a> {
         let what = value_text(what)?.to_owned();
         let population_sql = (what.split(':').next() == Some("facets")).then(|| {
             let scope = RowContext::plain(Unit::Sessions);
-            let defaults = selection.defaults.get(true);
+            // The denominator always covers the entire default population,
+            // even for a one-session selection. Read IDs and transcript keys
+            // separately so proving both facts needs no session payloads.
+            let (defaults, by_key) = match selection.defaults.get(true) {
+                [
+                    logical @ units::DefaultId::LogicalSessions,
+                    units::DefaultId::NotStub,
+                ] => (std::slice::from_ref(logical), true),
+                defaults => (defaults, false),
+            };
             let mut conditions = self.defaults(&scope, defaults);
             self.sessions_within_bounds(&scope, defaults, &mut conditions, false);
+            if by_key {
+                conditions.push(TRANSCRIPT_KEY.into());
+            }
             format!(
                 "SELECT s.pk AS _pk FROM session s WHERE {}",
                 and_all(&conditions)
