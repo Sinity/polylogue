@@ -8,6 +8,7 @@ use super::parses::{self, ChangedNames};
 use super::statements::Scope;
 use super::*;
 use crate::change_summary::ChangeSummary;
+use crate::parse_state::Read as StateRead;
 use polylogue_model::chain::ChainState;
 
 mod state;
@@ -31,20 +32,28 @@ pub(crate) struct AppendWrite<'a> {
     pub compared: Option<super::statements::Restated>,
 }
 
+fn before(part: Option<&PreparedPart>) -> StateRead {
+    if part.is_some_and(|p| p.delivery.is_some() && !p.reset) {
+        StateRead::Complete
+    } else {
+        StateRead::Position
+    }
+}
+
 /// The refusals [`write_append`] would meet for `parts` of `chain`, read
 /// from the stored state before the unit changes a row: a part that does
 /// not start where the state ends, or a range outside the stored input.
-pub(crate) fn preflight<'p>(
+pub(crate) fn preflight(
     tx: &Connection,
     b: &ParsedChain,
     chain: i64,
-    parts: impl IntoIterator<Item = &'p PreparedPart>,
+    parts: &[PreparedPart],
 ) -> Result<()> {
-    let mut previous = crate::parse_state::state_of_input(tx, &b.input.id, chain)?;
-    for p in parts {
+    let mut previous = before(parts.first()).recorded(tx, &b.input.id, chain)?;
+    for (i, p) in parts.iter().enumerate() {
         validate_range(b, p)?;
         state::check_start(&b.input.id, chain, b.length, &previous, p)?;
-        previous = state::next(&previous, p, b.length)?;
+        previous = state::next(&previous, p, b.length, before(parts.get(i + 1)))?;
     }
     Ok(())
 }
@@ -78,7 +87,7 @@ pub(crate) fn write_append(
             if route_changed {
                 Scope::Input(pk).affect_call_outcomes(tx, touched)?;
             }
-            (pk, crate::parse_state::state(tx, pk, chain)?)
+            (pk, before(Some(p)).scheduled(tx, pk, chain)?)
         }
         None => {
             let pk = tx
@@ -99,7 +108,7 @@ pub(crate) fn write_append(
     }
     state::check_start(&b.input.id, chain, b.length, &previous, p)?;
     let source_commit = w.source_commit;
-    let next = state::next(&previous, p, b.length)?;
+    let next = state::next(&previous, p, b.length, StateRead::Complete)?;
     // A new input has no parse rows to retract. A known input can have
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {

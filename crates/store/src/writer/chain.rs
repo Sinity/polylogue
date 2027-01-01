@@ -411,7 +411,11 @@ impl IndexWriterThread {
             if let Some(checkpoint) = checkpoint {
                 checkpoint.check_source(archive)?;
             }
-            if crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length {
+            if crate::parse_state::Read::Position
+                .recorded(tx, &input.id, chain)?
+                .seen_to()
+                > length
+            {
                 return Err(StoreError::SourceChanged(
                     "a longer reading of this chain committed before its replacement",
                 ));

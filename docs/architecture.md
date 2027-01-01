@@ -390,8 +390,11 @@ store's module documentation, not of this page.
   thing, the writer keeps the newest chain's statement as that parse
   commits. See [parses](archive.md#parses).
 - **Readers see committed prefixes.** A first parse can publish in parts.
-  Each part commits whole records together with its checkpoint. Between
-  parts an extending record parser budgets its estimated name state against
+  Each part commits whole records together with its checkpoint. A writer
+  checking a byte append needs the parse offset and version. Only a
+  continuation of an export needs to read the old checkpoint for its
+  delivery number. The parser still resumes with the complete checkpoint.
+  Between parts an extending record parser budgets its estimated name state against
   an equal share of the parse pool’s byte allowance. At that threshold it
   releases its names and reader.
   Catch-up waits for publication before resolving earlier references from
