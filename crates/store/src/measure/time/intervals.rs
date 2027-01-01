@@ -53,7 +53,7 @@ pub(crate) struct ReplayData {
     key_bytes: usize,
     reuse: Reuse,
     pub(crate) messages: ClockMessages,
-    // Only the matching publication can vouch for output rows.
+    // Final rows from a publication or compared with that publication.
     intervals: Vec<blake3::Hash>,
 }
 
@@ -72,8 +72,10 @@ impl ReplayData {
             + self.intervals.capacity() * size_of::<blake3::Hash>()
     }
 
-    pub(crate) fn discard_outputs(&mut self) {
-        self.intervals = Vec::new();
+    const PAGE: usize = 256;
+
+    pub(crate) fn keep_verified(&mut self, rows: usize) {
+        self.intervals.truncate(rows / Self::PAGE);
     }
 
     fn events_size(&self) -> usize {
@@ -493,7 +495,7 @@ pub(crate) fn changed_suffix(
     // All endpoints and links have been resolved. Compare complete pages
     // of these final rows, never just their message IDs or input clocks.
     // After the first difference, fall back to the exact stored comparison.
-    const PAGE: usize = 256;
+    const PAGE: usize = ReplayData::PAGE;
     let mut matched = 0;
     if let Some(data) = saved {
         let mut bytes = Vec::new();

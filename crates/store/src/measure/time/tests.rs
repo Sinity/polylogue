@@ -1076,8 +1076,16 @@ fn interval_pages_compare_final_links_and_never_trust_rejected_outputs() {
     assert_eq!(at, 900);
     assert_eq!(suffix, edit[900..]);
     assert!(partial < full / 3);
-    saved.discard_outputs();
-    assert_eq!(measure(edit, &mut saved).0.0, 900);
+    // The failed edit is still absent. Retry can skip three complete
+    // pages checked against the database, never the page containing 900.
+    saved.keep_verified(at);
+    let ((retry, _), steps) = measure(edit.clone(), &mut saved);
+    assert_eq!(retry, 900);
+    assert_eq!(steps, partial);
+    saved.keep_verified(0);
+    let ((retry, _), fresh) = measure(edit, &mut saved);
+    assert_eq!(retry, 900);
+    assert!(fresh > steps * 3);
     eprintln!("interval comparison steps {full} -> {fast}, late edit {partial}");
 }
 

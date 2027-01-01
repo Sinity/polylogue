@@ -1356,8 +1356,8 @@ impl Applied {
             .zip(&self.accepted)
             .filter_map(|(session, &accepted)| {
                 let candidate = session.folded?.end?;
-                let commit = if accepted {
-                    self.commit?
+                let (commit, retry) = if accepted {
+                    (self.commit?, None)
                 } else {
                     // The claim covers the commit. Rejection leaves the
                     // pending key no later than every intervening change
@@ -1366,20 +1366,32 @@ impl Applied {
                     if session.restart.is_some() {
                         return None;
                     }
-                    session.token.summary?
+                    // A replay compared this prefix with stored rows.
+                    // keep_before_recent may still write streaming rows
+                    // or resolve earlier links. Never carry their pages.
+                    let out = &session.output;
+                    let verified = match &out.whole_intervals {
+                        Some((_, first, _))
+                            if out.intervals.is_empty() && out.check_links.is_empty() =>
+                        {
+                            *first
+                        }
+                        _ => 0,
+                    };
+                    (session.token.summary?, Some(verified))
                 };
-                Some((session.pk, candidate, commit, accepted))
+                Some((session.pk, candidate, commit, retry))
             })
             .collect();
         if states.is_empty() {
             return None;
         }
         Some(move |cache: &mut ordered::EndStates| {
-            for (pk, candidate, commit, accepted) in states {
-                if accepted {
-                    cache.publish(pk, candidate, commit);
+            for (pk, candidate, commit, retry) in states {
+                if let Some(verified) = retry {
+                    cache.retry(pk, candidate, commit, verified);
                 } else {
-                    cache.retry(pk, candidate, commit);
+                    cache.publish(pk, candidate, commit);
                 }
             }
         })
