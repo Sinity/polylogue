@@ -1,7 +1,7 @@
 //! A chain's state as `parse_state` stores it: one row for a chain with a
 //! parse, none for one without, and what its parser carries in
 //! `parser_checkpoint`. Every reader reads the row back as the
-//! model's [`ChainState`] through [`state`], and the index writer writes it
+//! model's [`ChainState`] through [`ParseStateRow`], and the index writer writes it
 //! through [`write`], so the columns are interpreted in one place.
 
 use crate::row::{Rows as _, row};
@@ -215,17 +215,50 @@ impl ParseStateRow {
     }
 }
 
-/// The writer's continuation state. A requested reread blocks an older
-/// continuation while leaving the recorded parser version available to readers.
-pub(crate) fn state(conn: &Connection, input_pk: i64, chain: i64) -> Result<ChainState> {
-    conn.maybe(&ParseStateRow::OF_CHAIN, params![input_pk, chain])?
-        .map_or(Ok(ChainState::Unparsed), |row| row.state(conn))
+/// A byte continuation is fenced by version and offset. Export deliveries
+/// also require the previous checkpoint to recover their ordinal.
+#[derive(Clone, Copy)]
+pub(crate) enum Read {
+    Position,
+    Complete,
 }
 
-/// The state of chain `chain` of the archived input named `input`.
+impl Read {
+    fn state(self, conn: &Connection, row: Option<ParseStateRow>) -> Result<ChainState> {
+        let Some(mut row) = row else {
+            return Ok(ChainState::Unparsed);
+        };
+        if matches!(self, Self::Position) {
+            row.resumes = false;
+        }
+        row.state(conn)
+    }
+
+    /// A requested reread blocks an older continuation, while readers of
+    /// the committed rows still see their original parser version.
+    pub(crate) fn scheduled(
+        self,
+        conn: &Connection,
+        input_pk: i64,
+        chain: i64,
+    ) -> Result<ChainState> {
+        self.state(
+            conn,
+            conn.maybe(&ParseStateRow::OF_CHAIN, params![input_pk, chain])?,
+        )
+    }
+
+    pub(crate) fn recorded(self, conn: &Connection, input: &str, chain: i64) -> Result<ChainState> {
+        self.state(
+            conn,
+            conn.maybe(&ParseStateRow::OF_INPUT_CHAIN, params![input, chain])?,
+        )
+    }
+}
+
+/// The complete state of chain `chain` of the archived input named `input`.
 pub(crate) fn state_of_input(conn: &Connection, input: &str, chain: i64) -> Result<ChainState> {
-    conn.maybe(&ParseStateRow::OF_INPUT_CHAIN, params![input, chain])?
-        .map_or(Ok(ChainState::Unparsed), |row| row.state(conn))
+    Read::Complete.recorded(conn, input, chain)
 }
 
 /// The number of the latest revision inputs.db holds of chain `chain` of

@@ -7,7 +7,12 @@ use polylogue_model::chain::{ChainState, Outcomes, ParserState};
 /// The state after `step`, which starts at the stored state's end (or at
 /// the chain's first byte, replacing it) and reads through `length` stored
 /// bytes when it reaches their end.
-pub(super) fn next(previous: &ChainState, step: &PreparedPart, length: u64) -> Result<ChainState> {
+pub(super) fn next(
+    previous: &ChainState,
+    step: &PreparedPart,
+    length: u64,
+    read: StateRead,
+) -> Result<ChainState> {
     let mut counts = if step.reset {
         Outcomes::default()
     } else {
@@ -43,6 +48,7 @@ pub(super) fn next(previous: &ChainState, step: &PreparedPart, length: u64) -> R
             parsed_to: step.parsed_upto,
             seen_to,
             resume: match step.delivery {
+                _ if matches!(read, StateRead::Position) => None,
                 Some(number) if !step.at_end => Some(ParserState::delivered(number + 1, length)),
                 _ => step.resume.clone(),
             },

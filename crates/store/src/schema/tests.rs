@@ -485,6 +485,45 @@ fn a_changed_base_or_parse_group_starts_the_index_empty_and_leaves_the_file_alon
 }
 
 #[test]
+fn checking_a_byte_position_does_not_read_the_parser_payload() {
+    use crate::parse_state::Read;
+    use polylogue_model::chain::{ChainState, Outcomes, ParserState};
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(dir.path().join("index.db")).unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        group.run(&conn, 0).unwrap();
+    }
+    conn.execute_batch("INSERT INTO input_key(pk,id,origin) VALUES (1,'rollout','codex')")
+        .unwrap();
+    let calls = (0..8192)
+        .map(|id| (format!("call-{id}"), serde_json::json!({"answered":true})))
+        .collect::<serde_json::Map<_, _>>();
+    let state = ChainState::Parsed {
+        version: "one".into(),
+        parsed_to: 50,
+        seen_to: 70,
+        resume: Some(ParserState(Some(serde_json::json!({"calls":calls})))),
+        counts: Outcomes::default(),
+    };
+    crate::parse_state::write(&conn, 1, 1, &state, None, 1).unwrap();
+    let measure = |read: Read| {
+        conn.execute_batch("PRAGMA shrink_memory").unwrap();
+        let _ = crate::memory::take_page_reads(&conn);
+        let value = read.recorded(&conn, "rollout", 1).unwrap();
+        (value, crate::memory::take_page_reads(&conn).unwrap())
+    };
+    let (position, small) = measure(Read::Position);
+    let (full, large) = measure(Read::Complete);
+    assert_eq!(full, state);
+    assert_eq!((position.parsed_to(), position.seen_to()), (50, 70));
+    assert_eq!(position.version(), full.version());
+    assert_eq!(position.counts(), full.counts());
+    eprintln!("checkpoint page reads {large} to {small}");
+    assert!(large > small);
+}
+
+#[test]
 fn requesting_a_reread_keeps_the_visible_parser_provenance() {
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
@@ -499,7 +538,9 @@ fn requesting_a_reread_keeps_the_visible_parser_provenance() {
     .unwrap();
     let recorded = crate::parse_state::state_of_input(&conn, "multiplexed", 1).unwrap();
     assert_eq!(recorded.version(), Some("previous"));
-    let scheduled = crate::parse_state::state(&conn, 1, 1).unwrap();
+    let scheduled = crate::parse_state::Read::Complete
+        .scheduled(&conn, 1, 1)
+        .unwrap();
     assert_eq!(
         polylogue_model::chain::parse_need(
             &scheduled,
@@ -513,7 +554,12 @@ fn requesting_a_reread_keeps_the_visible_parser_provenance() {
         polylogue_model::chain::ParseNeed::Whole,
     );
     crate::parse_state::write(&conn, 1, 1, &recorded, None, 1).unwrap();
-    assert_eq!(crate::parse_state::state(&conn, 1, 1).unwrap(), recorded);
+    assert_eq!(
+        crate::parse_state::Read::Complete
+            .scheduled(&conn, 1, 1)
+            .unwrap(),
+        recorded
+    );
 }
 
 /// An index from before side files were counted as they are written and the

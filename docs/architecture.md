@@ -299,7 +299,9 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 A new index is created empty in its own directory under `index/`.
 The daemon syncs the catalog and its search files, then atomically replaces
 `index/index.db` with a relative link to the catalog. The content file, WAL
-and search files are beside that catalog.
+and search files are beside that catalog. A clean stop may also leave a
+disposable [timing input file](measures.md) there for the next writer.
+It needs no sync and never participates in recovery.
 
 The index writer and its parser's reads use the same files for the life of
 the writer. A serving read opens the selected files, and an unused
@@ -390,8 +392,11 @@ store's module documentation, not of this page.
   thing, the writer keeps the newest chain's statement as that parse
   commits. See [parses](archive.md#parses).
 - **Readers see committed prefixes.** A first parse can publish in parts.
-  Each part commits whole records together with its checkpoint. Between
-  parts an extending record parser budgets its estimated name state against
+  Each part commits whole records together with its checkpoint. A writer
+  checking a byte append needs the parse offset and version. Only a
+  continuation of an export needs to read the old checkpoint for its
+  delivery number. The parser still resumes with the complete checkpoint.
+  Between parts an extending record parser budgets its estimated name state against
   an equal share of the parse pool’s byte allowance. At that threshold it
   releases its names and reader.
   Catch-up waits for publication before resolving earlier references from
