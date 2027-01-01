@@ -272,8 +272,9 @@ pub(crate) fn context(
                 operation.invocation().allows_model_calls(),
             )
         };
-        let near =
-            |q: &str| super::super::query::ranking_similarity(&reader, &d.warm, &provider, q);
+        let near = |q: &str, narrow| {
+            super::super::query::ranking_similarity(&reader, &d.warm, &provider, q, narrow)
+        };
         let near: Option<&crate::daemon::query::NearFn<'_>> =
             (!matches!(provider, Ok(None))).then_some(&near);
         let ranking_identity = search

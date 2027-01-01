@@ -34,7 +34,7 @@ impl ReadServices for Services {
         _: &str,
         run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let near = |_: &str| -> polylogue_store::Result<_> {
+        let near = |_: &str, _| -> polylogue_store::Result<_> {
             Err(polylogue_model::Reason::EmbeddingsOff {}.into())
         };
         run(CompileInput {

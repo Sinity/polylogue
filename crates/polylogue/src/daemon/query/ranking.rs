@@ -20,7 +20,7 @@ pub(crate) fn with_ranking<T>(
         .and_then(|settings| ranking_provider(&settings, config, allows_model_calls));
     let identity =
         crate::embeddings::ranking_key(reader, provider.as_ref().ok().and_then(Option::as_ref));
-    let near = |text: &str| ranking_similarity(reader, warm, &provider, text);
+    let near = |text: &str, narrow| ranking_similarity(reader, warm, &provider, text, narrow);
     run(identity, &near)
 }
 
@@ -43,6 +43,7 @@ pub(crate) fn ranking_similarity(
     warm: &super::super::daemon_cache::DaemonCache,
     provider: &Result<Option<crate::embeddings::Provider>, String>,
     text: &str,
+    narrow: bool,
 ) -> polylogue_store::Result<std::sync::Arc<polylogue_store::vectors::Similarity>> {
     use polylogue_model::Reason;
     reader.check()?;
@@ -56,7 +57,7 @@ pub(crate) fn ranking_similarity(
             .into());
         }
     };
-    warm.similarity(reader, provider, text)
+    warm.similarity(reader, provider, text, narrow)
 }
 
 /// Asks the provider for the query vector the validated `query` ranks by,

@@ -2017,13 +2017,14 @@ fn stored_seeds_rank_each_grain_without_a_provider() {
         opts.fields = vec![column.to_owned()];
         let query = format!("{unit} where similar:{address}");
         let mut program = crate::query::compile(&query, &opts).unwrap();
-        let near = |text: &str| {
+        let near = |text: &str, narrow| {
             let item = polylogue_query::selection::stored_seed(text).unwrap();
-            loaded
-                .space
-                .stored_seed(&reader, &item, loaded.through())?
-                .rank(&loaded)
-                .map(Arc::new)
+            let seed = loaded.space.stored_seed(&reader, &item, loaded.through())?;
+            if narrow {
+                seed.selected().map(Arc::new)
+            } else {
+                seed.rank(&loaded).map(Arc::new)
+            }
         };
         program.ranking(&reader, Some(&near)).unwrap();
         let counts = reader
@@ -2134,9 +2135,24 @@ fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
         .rank(&newer)
         .unwrap();
     let continued = changed.pinned(&reader, &pin).unwrap().unwrap();
+    let direct = newer
+        .space
+        .stored_seed(&reader, &seed, newer.through())
+        .unwrap()
+        .selected()
+        .unwrap();
+    let pinned = direct.pinned(&reader, &pin).unwrap().unwrap();
     let store = reader.vectors().unwrap();
     assert!(changed.of(&store, hash.as_bytes()).unwrap().unwrap() < 0.8);
     assert_eq!(continued.pin(), pin);
+    assert_eq!(pinned.pin(), pin);
+    assert!(pinned.has_vector(&store, hash.as_bytes()).unwrap());
+    assert!(
+        !pinned
+            .has_vector(&store, blake3::hash(b"root").as_bytes())
+            .unwrap()
+    );
+    assert_eq!(pinned.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
     assert_eq!(continued.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
     assert_eq!(
         continued

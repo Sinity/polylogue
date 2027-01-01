@@ -1233,7 +1233,7 @@ proptest! {
                 "some texts" => vectors_for(&w, |session| session.ends_with('0') || session.ends_with('2')),
                 _ => std::sync::Arc::new(polylogue_store::vectors::Similarity::unknown()),
             };
-            let near = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
+            let near = |_: &str, _| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
                 Ok(std::sync::Arc::clone(&similarity))
             };
             let mut request = ask(&ranked_text);
@@ -1250,7 +1250,7 @@ proptest! {
                     "{}", v
                 );
         }
-        let never = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
+        let never = |_: &str, _| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
             panic!("a count computed a similarity")
         };
         let count_text = format!("{ranked_text} | agg count");

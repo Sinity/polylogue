@@ -200,7 +200,7 @@ pub(super) fn id_condition_finds_subagent_or_names_filter(w: &WriterArchive) {
 fn near_ranks_every_row_by_similarity() {
     let w = morrow();
     let s = similarity(&w, "%0008-4000%");
-    let near = |q: &str| {
+    let near = |q: &str, _| {
         assert_eq!(q, "ambiguous date formats");
         Ok(std::sync::Arc::clone(&s))
     };
@@ -221,7 +221,7 @@ fn near_applies_its_conditions_before_ranking() {
     // Every text of #2 is nearer than any other, yet a condition that
     // excludes #2 still ranks what it keeps instead of finding nothing.
     let s = similarity(&w, "%0002-4000%");
-    let near = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&s));
     let mut a = ask("physical:true similar:x -id:claude-code:7f3a2c10-0002");
     a.embeddings = true;
     a.near = Some(&near);
@@ -242,7 +242,7 @@ fn near_applies_its_conditions_before_ranking() {
 fn text_and_similarity_rank_together() {
     let w = morrow();
     let s = similarity(&w, "%0002-4000%");
-    let near = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&s));
     let mut text_only = ask("messages where chrono");
     text_only.page_size = Some(100);
     let lexical = run_q(&w, text_only).unwrap();
@@ -580,7 +580,7 @@ fn ranked(
     text: &str,
     near: std::sync::Arc<polylogue_store::vectors::Similarity>,
 ) -> Value {
-    let near = move |_: &str| Ok(std::sync::Arc::clone(&near));
+    let near = move |_: &str, _| Ok(std::sync::Arc::clone(&near));
     let mut request = ask(text);
     request.page_size = Some(100);
     request.embeddings = true;

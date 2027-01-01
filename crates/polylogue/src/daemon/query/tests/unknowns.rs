@@ -8,7 +8,7 @@ use super::*;
 fn near_says_how_many_rows_have_no_vector() {
     let w = morrow();
     let s = vectors_for(&w, |session| session.contains("0002-4000"));
-    let near = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&s));
     let mut request = ask("kind:* similar:\"ambiguous date formats\"");
     request.embeddings = true;
     request.near = Some(&near);
@@ -37,7 +37,7 @@ fn near_says_how_many_rows_have_no_vector() {
 fn hybrid_search_keeps_text_ranks_when_vectors_are_missing() {
     let w = morrow();
     let similarity = vectors_for(&w, |session| session.contains("0002-4000"));
-    let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
     let mut request = ask(r#"messages where chrono similar:"ambiguous dates""#);
     request.embeddings = true;
     request.near = Some(&near);
@@ -68,7 +68,7 @@ fn hybrid_search_keeps_text_ranks_when_vectors_are_missing() {
 fn near_selects_sessions_before_a_measurement() {
     let w = morrow();
     let similarity = vectors_for(&w, |session| session.contains("0002-4000"));
-    let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
     let mut request = ask("similar:dates | limit 1 | measure time");
     request.embeddings = true;
     request.near = Some(&near);
@@ -90,7 +90,7 @@ fn near_selects_sessions_before_a_measurement() {
 fn usage_and_kept_rows_share_the_ranked_selection() {
     let w = morrow();
     let similarity = vectors_for(&w, |session| session.contains("0002-4000"));
-    let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let text = "similar:dates | limit 1";

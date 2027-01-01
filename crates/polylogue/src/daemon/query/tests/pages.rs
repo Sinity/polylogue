@@ -481,7 +481,7 @@ pub(super) fn random_selection_count_rows_and_pages_use_one_resolved_seed(w: &Wr
 fn near_ranked_pages_continue_like_any_other() {
     let w = morrow();
     let s = similarity(&w, "%agent-a7f3%");
-    let near = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&s));
     let text = "kind:* similar:\"synthetic ranking\"";
     let mut whole = ask(text);
     whole.page_size = Some(100);
@@ -810,7 +810,7 @@ fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
     let w = morrow();
     let first_vectors = vectors_for(&w, |session| session.contains("0002-4000"));
     let text = "messages where similar:\"synthetic ranking\"";
-    let near = |_: &str| Ok(std::sync::Arc::clone(&first_vectors));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&first_vectors));
     let mut whole = ask(text);
     whole.page_size = Some(1000);
     whole.embeddings = true;
@@ -842,7 +842,7 @@ fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
         first_vectors.pin()
     );
     assert!(cursor.is_some(), "the listing must exercise continuation");
-    let near = |_: &str| Ok(std::sync::Arc::clone(&newer));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&newer));
     while let Some(next) = cursor {
         let mut request = ask(text);
         request.page_size = Some(2);
@@ -889,12 +889,12 @@ fn ranked_listing(
 fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
     let w = morrow();
     let s = similarity(&w, "%agent-a7f3%");
-    let failing = |_: &str| {
+    let failing = |_: &str, _| {
         Err(polylogue_store::StoreError::Refused(
             polylogue_model::Reason::EmbeddingCallsOff {},
         ))
     };
-    let working = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let working = |_: &str, _| Ok(std::sync::Arc::clone(&s));
     let degraded = ranked_listing(&w, 100, &failing, &failing);
     let ranked = ranked_listing(&w, 100, &working, &working);
     assert_eq!(degraded.len(), ranked.len());

@@ -252,6 +252,7 @@ impl DaemonCache {
         reader: &Reader<'_>,
         provider: &Provider,
         text: &str,
+        narrow: bool,
     ) -> polylogue_store::Result<Arc<Similarity>> {
         use polylogue_model::Reason;
         reader.check()?;
@@ -274,6 +275,9 @@ impl DaemonCache {
         if let Some(seed) = polylogue_query::selection::stored_seed(text) {
             let through = reader.vectors()?.last_row()?;
             let query = space.stored_seed(reader, &seed, through)?;
+            if narrow {
+                return query.selected().map(Arc::new);
+            }
             let (loaded, _) = load()?;
             return query.rank(&loaded).map(Arc::new);
         }

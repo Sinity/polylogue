@@ -186,7 +186,7 @@ impl LoadedVectors {
         }
         let seen = self.seen(through);
         Ok(Similarity {
-            loaded: Arc::clone(self),
+            source: Candidates::Mapped(Arc::clone(self)),
             query: query.to_vec(),
             seed: None,
             compact: bounds::query(query),
@@ -217,11 +217,21 @@ struct Score {
     upper: AtomicU32,
 }
 
+enum Candidates {
+    Mapped(Arc<LoadedVectors>),
+    Selected {
+        space: Space,
+        keys: String,
+        item: polylogue_model::Reference,
+    },
+    Unknown,
+}
+
 /// Texts' similarities to one query, looked up by text hash while a query
 /// runs (`pl_similarity`, [`Reader::with_similarity`]). Only exact scores
 /// reach SQL. Upper bounds decide which texts to visit first.
 pub struct Similarity {
-    loaded: Arc<LoadedVectors>,
+    source: Candidates,
     query: Vec<f32>,
     seed: Option<polylogue_model::Reference>,
     compact: bounds::Quantized<i16>,
@@ -309,9 +319,13 @@ impl Similarity {
             query.update(&component.to_bits().to_le_bytes());
         }
         (
-            &self.loaded.space.name,
+            match &self.source {
+                Candidates::Mapped(set) => &set.space.name,
+                Candidates::Selected { space, .. } => &space.name,
+                Candidates::Unknown => "",
+            },
             self.through,
-            self.loaded.dims,
+            self.query.len(),
             query.finalize(),
         )
     }
@@ -337,37 +351,30 @@ impl Similarity {
         if through < 0 || through > self.through {
             return Ok(None);
         }
-        if self.query.is_empty() {
-            return Ok(Some(Self::unknown()));
-        }
         // A later fill can add chunks to the seed itself. Pin both sides
         // of the dot product before comparing against the cursor's score.
-        if let Some(seed) = &self.seed {
-            return self
-                .loaded
-                .space
-                .stored_seed(reader, seed, through)?
-                .rank(&self.loaded)
-                .map(Some);
+        match &self.source {
+            Candidates::Unknown => Ok(Some(Self::unknown())),
+            Candidates::Selected { space, item, .. } => space
+                .stored_seed(reader, item, through)?
+                .selected()
+                .map(Some),
+            Candidates::Mapped(loaded) => match &self.seed {
+                Some(seed) => loaded
+                    .space
+                    .stored_seed(reader, seed, through)?
+                    .rank(loaded)
+                    .map(Some),
+                None => loaded.similarity_through(&self.query, through).map(Some),
+            },
         }
-        self.loaded
-            .similarity_through(&self.query, through)
-            .map(Some)
     }
 
     /// No text's similarity is known: a `similar:` ranking whose query
     /// vector could not be had keeps every row, unranked.
     pub fn unknown() -> Self {
         Self {
-            loaded: Arc::new(LoadedVectors {
-                space: Space::default(),
-                revision: 0,
-                dims: 0,
-                records: Records::Memory(Vec::new()),
-                newest: HashMap::new(),
-                earlier: Vec::new(),
-                on_free: None,
-            }),
+            source: Candidates::Unknown,
             query: Vec::new(),
             seed: None,
             compact: bounds::query(&[]),
@@ -408,7 +415,7 @@ impl Similarity {
             .sum()
     }
 
-    fn score(&self, store: &super::Vectors, record: usize) -> Result<f32> {
+    fn score(&self, loaded: &LoadedVectors, store: &super::Vectors, record: usize) -> Result<f32> {
         let slot = self.slot(record);
         let known = slot.exact.load(Ordering::Relaxed);
         if known != UNSCORED {
@@ -417,39 +424,28 @@ impl Similarity {
         if slot.upper.load(Ordering::Relaxed) == UNSCORED {
             self.vectors_scored.fetch_add(1, Ordering::Relaxed);
         }
-        let stored = self.loaded.record(record);
+        let stored = loaded.record(record);
         let bytes: Vec<u8> = store
             .conn
             .prepare_cached("SELECT vector FROM vectors.vector WHERE id = ?1 AND text_hash = ?2")?
             .query_row(rusqlite::params![stored.id, stored.hash], |row| row.get(0))?;
-        if bytes.len() != self.query.len() * 4 {
-            return Err(StoreError::stored_data(
-                "stored vector has the wrong length",
-            ));
-        }
-        let score: f32 = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(&self.query)
-            .map(|(bytes, q)| f32::from_le_bytes(*bytes) * q)
-            .sum();
+        let score = self.dot(&bytes)?;
         slot.exact.store(score.to_bits(), Ordering::Relaxed);
         Ok(score)
     }
 
-    fn bound(&self, record: usize) -> f32 {
-        if self.loaded.dims > bounds::MAX_DIMS {
+    fn bound(&self, loaded: &LoadedVectors, record: usize) -> f32 {
+        if loaded.dims > bounds::MAX_DIMS {
             f32::INFINITY
         } else {
-            self.compact.upper(self.loaded.record(record).bound)
+            self.compact.upper(loaded.record(record).bound)
         }
     }
 
     /// Scores every record this ranking reads, on [`SCORING_THREADS`]
     /// threads, this one among them. It calls `check` between its blocks of
     /// records, and the others stop with it.
-    fn score_all(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn score_all(&self, loaded: &LoadedVectors, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let records = self.records();
         let next = AtomicUsize::new(0);
         let score_block = || -> bool {
@@ -459,7 +455,7 @@ impl Similarity {
                 let slot = self.slot(record);
                 if slot.upper.load(Ordering::Relaxed) == UNSCORED {
                     slot.upper
-                        .store(self.bound(record).to_bits(), Ordering::Relaxed);
+                        .store(self.bound(loaded, record).to_bits(), Ordering::Relaxed);
                     if slot.exact.load(Ordering::Relaxed) == UNSCORED {
                         first += 1;
                     }
@@ -492,25 +488,66 @@ impl Similarity {
         })
     }
 
+    fn dot(&self, bytes: &[u8]) -> Result<f32> {
+        if bytes.len() != self.query.len() * 4 {
+            return Err(StoreError::stored_data(
+                "stored vector has the wrong length",
+            ));
+        }
+        let score: f32 = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&self.query)
+            .map(|(bytes, q)| f32::from_le_bytes(*bytes) * q)
+            .sum();
+        Ok(score)
+    }
+
     /// The best similarity of a text's chunks.
     pub fn of(&self, store: &super::Vectors, hash: &[u8]) -> Result<Option<f32>> {
         let mut best: Option<f32> = None;
-        for record in self
-            .loaded
-            .records_of(hash)
-            .filter(|record| *record < self.records())
-        {
-            let score = self.score(store, record)?;
-            best = Some(best.map_or(score, |prior| prior.max(score)));
+        let mut include = |score: f32| best = Some(best.map_or(score, |prior| prior.max(score)));
+        match &self.source {
+            Candidates::Unknown => (),
+            Candidates::Mapped(loaded) => {
+                for record in loaded
+                    .records_of(hash)
+                    .filter(|record| *record < self.records())
+                {
+                    include(self.score(loaded, store, record)?);
+                }
+            }
+            Candidates::Selected { keys, .. } => {
+                let mut statement = store.conn.prepare_cached(
+                    "SELECT vector FROM vectors.vector WHERE text_hash=?1
+                     AND embedding_key IN (SELECT value FROM json_each(?2)) AND id<=?3",
+                )?;
+                let mut rows = statement.query(rusqlite::params![hash, keys, self.through])?;
+                while let Some(row) = rows.next()? {
+                    include(self.dot(&row.get::<_, Vec<u8>>(0)?)?);
+                    self.vectors_scored.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         Ok(best)
     }
 
     /// Whether the text has a vector this ranking reads, without scoring.
-    pub fn has_vector(&self, hash: &[u8]) -> bool {
-        self.loaded
-            .records_of(hash)
-            .any(|record| record < self.records())
+    pub fn has_vector(&self, store: &super::Vectors, hash: &[u8]) -> Result<bool> {
+        match &self.source {
+            Candidates::Unknown => Ok(false),
+            Candidates::Mapped(loaded) => Ok(loaded
+                .records_of(hash)
+                .any(|record| record < self.records())),
+            Candidates::Selected { keys, .. } => Ok(store
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM vectors.vector WHERE text_hash=?1
+                 AND embedding_key IN (SELECT value FROM json_each(?2)) AND id<=?3 LIMIT 1",
+                )?
+                .exists(rusqlite::params![hash, keys, self.through])?),
+        }
     }
 
     /// Records evaluated so far, by bound or full score.
@@ -524,9 +561,15 @@ impl Similarity {
     /// so that a read past its deadline stops; only as much of the order
     /// as asked for is sorted.
     pub fn best_texts(&self, n: usize, check: &dyn Fn() -> Result<()>) -> Result<BestTexts> {
+        let Candidates::Mapped(loaded) = &self.source else {
+            return Ok(BestTexts {
+                texts: Vec::new(),
+                next: None,
+            });
+        };
         let mut ranked = self.ranked.locked();
         if !ranked.scored {
-            self.score_all(check)?;
+            self.score_all(loaded, check)?;
             ranked.order = (0..self.records())
                 .map(|record| {
                     (
@@ -551,7 +594,7 @@ impl Similarity {
             }
             order[*sorted..more].sort_unstable_by(best_first);
             for (score, record) in &order[*sorted..more] {
-                let hash = self.loaded.record(*record).hash;
+                let hash = loaded.record(*record).hash;
                 if !seen.contains(hash) {
                     seen.insert(hash.into());
                     texts.push((hash.into(), *score));
@@ -673,7 +716,7 @@ impl Reader<'_> {
     ) -> std::result::Result<T, E> {
         match similarity {
             Some(similarity) => {
-                if similarity.records() != 0 {
+                if !matches!(similarity.source, Candidates::Unknown) {
                     drop(self.vectors()?);
                 }
                 crate::sql_functions::with_similarity(similarity, self.vectors.clone(), f)
@@ -692,6 +735,21 @@ pub struct StoredSeed<'a> {
 }
 
 impl StoredSeed<'_> {
+    /// A small selection already has its candidate texts. Look up their
+    /// chunks through the archive's text index instead of mapping all bounds.
+    pub fn selected(self) -> Result<Similarity> {
+        Ok(Similarity {
+            source: Candidates::Selected {
+                space: self.space.clone(),
+                keys: self.space.keys_json()?,
+                item: self.item.clone(),
+            },
+            query: self.query,
+            through: self.through,
+            ..Similarity::unknown()
+        })
+    }
+
     pub fn rank(self, loaded: &Arc<LoadedVectors>) -> Result<Similarity> {
         if &loaded.space != self.space {
             return Err(StoreError::internal(
@@ -700,6 +758,7 @@ impl StoredSeed<'_> {
         }
         let mut ranking = loaded.similarity_through(&self.query, self.through)?;
         ranking.seed = Some(self.item.clone());
+        ranking.through = self.through;
         Ok(ranking)
     }
 }

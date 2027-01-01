@@ -71,7 +71,10 @@ impl StoreError {
 }
 
 /// Provider work is injected; preparing or visiting never selects a provider.
-pub type NearFn<'a> = dyn Fn(&str) -> Result<Arc<crate::vectors::Similarity>, StoreError> + 'a;
+/// The second argument is true when the stored seed can rank the whole
+/// selection by looking up its texts individually.
+pub type NearFn<'a> =
+    dyn Fn(&str, bool) -> Result<Arc<crate::vectors::Similarity>, StoreError> + 'a;
 
 pub struct PreparedSelection<'read> {
     reader: usize,

@@ -648,7 +648,9 @@ fn one_provider_call_per_query_text_in_flight() {
             .map(|_| {
                 scope.spawn(|| {
                     let reader = d.reads.reader().unwrap();
-                    d.warm.similarity(&reader, &provider, "parser").map(drop)
+                    d.warm
+                        .similarity(&reader, &provider, "parser", false)
+                        .map(drop)
                 })
             })
             .collect();
@@ -937,11 +939,19 @@ fn unavailable_seeds_leave_the_search_file_cold() {
             .unwrap()
             .unwrap();
     for seed in ["session:claude-code:absent", "uncached text"] {
-        assert!(d.warm.similarity(&reader, &provider, seed).is_err());
+        assert!(d.warm.similarity(&reader, &provider, seed, false).is_err());
         assert_eq!(d.warm.summary().vector_loads, 0);
     }
+    let query = "messages where session:claude-code:s1 similar:session:claude-code:s1 | limit 3";
+    let rows = crate::test_answers::ok(crate::test_answers::listing(crate::test_daemon::call(
+        d,
+        "rows",
+        json!({"selection":query}),
+    )));
+    assert_eq!(rows["count"], 1);
+    assert_eq!(d.warm.summary().vector_loads, 0);
     d.warm
-        .similarity(&reader, &provider, "session:claude-code:s1")
+        .similarity(&reader, &provider, "session:claude-code:s1", false)
         .unwrap();
     assert_eq!(d.warm.summary().vector_loads, 1);
 }

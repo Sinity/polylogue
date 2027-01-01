@@ -191,6 +191,9 @@ pub struct Program {
     /// The similarities to that text, once [`Program::ranking`] resolved them.
     #[serde(skip)]
     pub similarity: Option<std::sync::Arc<crate::vectors::Similarity>>,
+    /// The physical choice for this snapshot, made before opening vectors.
+    #[serde(skip)]
+    pub(crate) best_texts: Option<bool>,
     /// The answer rows have their own semantic similarities to count.
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
@@ -881,6 +884,7 @@ impl<'a> Compiler<'a> {
             window: relation.window,
             near: self.similar_text,
             similarity: None,
+            best_texts: None,
             counts_near: relation.counts_near,
             definitions: self.definitions,
             asked: Vec::new(),
