@@ -82,6 +82,33 @@ impl State {
     }
 }
 
+/// Version 3 emitted own_span only when every own message was an
+/// instant. For those sessions every prefix has identical state under
+/// version 4, including the serialized range and role/model keys. Never
+/// transfer that proof across an edit or another rule or codec change.
+pub(super) fn retain_exact(tx: &Connection, current: &super::Versions) -> Result<()> {
+    use super::ordered;
+    if Values::VERSION != 4 || current.get(ordered::NAME) != Some(&ordered::version()) {
+        return Ok(());
+    }
+    let previous: Vec<_> = ordered::DECLARED
+        .iter()
+        .map(|&(name, v)| (name, if name == Values::NAME { 3 } else { v }))
+        .collect();
+    tx.execute(
+        "UPDATE summary_state AS d SET version=?1
+         WHERE d.name='ordered' AND d.version=?2
+           AND NOT EXISTS(SELECT 1 FROM summary_pending p WHERE p.session_pk=d.session_pk)
+           AND EXISTS(SELECT 1 FROM session_field_count v
+                      WHERE v.session_pk=d.session_pk AND v.field='own_span')",
+        params![
+            current[ordered::NAME],
+            ordered::version_of(&previous, ordered::CODEC_VERSION)
+        ],
+    )?;
+    Ok(())
+}
+
 impl OrderedSummary for Values {
     type State = State;
     const NAME: &'static str = "values";
