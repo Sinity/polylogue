@@ -241,6 +241,8 @@ fn message_counts_mix_whole_sessions_with_unsettled_and_partial_ones() {
             "| group by role, model | count",
             "where role:assistant since:2026-08-01 | group by model | count",
             "where until:2026-08-01 | group by role",
+            "where since:2026-09-01 | group by role",
+            "where since:2026-07-01 until:2026-08-01 | group by role",
             "where since:2026-08-01 until:2026-09-01 | group by model",
         ] {
             let ordinary = tail.strip_prefix("where ").unwrap_or(tail);
@@ -294,6 +296,16 @@ fn message_counts_mix_whole_sessions_with_unsettled_and_partial_ones() {
     );
     compare(&f);
     f.write_underived(
+        "earlier",
+        vec![answer(
+            "newer",
+            "earlier",
+            recent + 1,
+            Some("newly-in-range"),
+        )],
+    );
+    compare(&f);
+    f.write_underived(
         "later",
         vec![answer("f", "later", recent + 2, Some("append"))],
     );
@@ -305,4 +317,37 @@ fn message_counts_mix_whole_sessions_with_unsettled_and_partial_ones() {
         vec![answer("c", "mixed", recent, Some("replacement"))],
     );
     compare(&f);
+}
+
+#[test]
+fn an_outside_session_never_opens_its_model_groups() {
+    let mut f = WriterArchive::new();
+    let id = "test:outside";
+    let rows = (0..256)
+        .map(|i| {
+            let mut m = message_in(id, &format!("{id}-{i}"), Role::Assistant, 1000 + i, vec![]);
+            m.model = Some(format!("model-{i}"));
+            m
+        })
+        .collect();
+    f.write_many(vec![(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        rows,
+    )]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let run = |start: &str| {
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            group_rows(
+                &reader,
+                &format!("messages where since:{start} | group by role | count"),
+            )
+        })
+    };
+    let (all, inside) = run("1969-12-01");
+    let (none, outside) = run("2026-08-01");
+    assert_eq!(all, [serde_json::json!({"role":"assistant","count":256})]);
+    assert!(none.is_empty());
+    eprintln!("256 distinct models: {inside} VM steps inside, {outside} outside");
+    assert!(outside * 3 < inside);
 }

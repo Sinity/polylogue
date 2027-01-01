@@ -628,11 +628,11 @@ impl<'a> Compiler<'a> {
                     SELECT json_extract(v.value,'$[0]') AS role,json_extract(v.value,'$[1]') AS model,
                            CASE WHEN v.field='own' THEN s.lo END AS at,NULL AS at_until,'instant' AS at_precision,v.count AS _count
                     FROM eligible s CROSS JOIN session_field_count v ON v.session_pk=s.pk AND v.field IN ('own','own_undated')
-                    WHERE s.ready
+                    WHERE s.source='groups'
                   ) m WHERE {filters}
                   UNION ALL
                   SELECT count(*), {fields} FROM eligible s CROSS JOIN message m ON m.session_pk=s.pk
-                  WHERE NOT s.ready AND {own} AND {filters} GROUP BY {keys})")
+                  WHERE s.source='rows' AND {own} AND {filters} GROUP BY {keys})")
             } else {
                 format!("{ctes}SELECT m.pk AS _pk, {fields} FROM message m WHERE {wh}")
             };
