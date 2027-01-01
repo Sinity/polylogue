@@ -51,7 +51,16 @@ A row refers to another thing by the name its source used, and the name is joine
 
 ## Message authorship
 
-Who wrote a message is separate from its role, in two closed sets and no third field:
+To count what people submitted, first check who wrote the messages the provider labels `user`.
+
+```sh
+polylogue 'messages where role:user | group by written_by | count'
+polylogue 'messages where role:user written_by:human | count'
+```
+
+For example, a trace with 31 user-role messages might have 23 tool results, three human submissions, two harness notices and three messages whose writer is unknown. All 31 contribute to the first query. Only three contribute to the second. Keep the `null` group in JSON when reconciling totals. It represents the unresolved writers.
+
+Polylogue records two separate facts about authorship.
 
 | Column | Values |
 |---|---|

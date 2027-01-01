@@ -171,6 +171,13 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
             .unwrap();
     }
 
+    // The third row is already committed. Only searches can miss it.
+    daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
+    let plain = crate::test_answers::ok(listing("messages where role:user | sort by id", None));
+    assert_eq!(plain["count"], 3);
+    assert_eq!(plain["count_exact"], true);
+    assert!(plain["next"].is_string());
+
     let (first, _) = crate::test_answers::degraded(listing(ordered, None));
     let (ranked_first, _) = crate::test_answers::degraded(listing(ranked, None));
     let derived_cursors = [

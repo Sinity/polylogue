@@ -740,17 +740,23 @@ fn a_limited_answer_on_one_page_counts_its_own_rows() {
     );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    for (query, count) in [
-        ("messages | limit 3", Some(3)),
-        ("messages | limit 9", Some(4)),
+    for (query, count, uses_postings) in [
+        ("messages | limit 3", Some(3), false),
+        ("messages | limit 9", Some(4), false),
         // So does a listing whose first page holds every row.
-        ("messages", Some(4)),
-        ("messages where zzunwrittenword", Some(0)),
+        ("messages", Some(4), false),
+        ("messages where zzunwrittenword", Some(0), true),
     ] {
-        let answer = super::prepare(&reader, ask(query))
-            .unwrap()
-            .without_exact_count()
-            .unwrap();
+        use polylogue_model::missing::{Missing, MissingKind};
+        let prepared = super::prepare(&reader, ask(query)).unwrap();
+        let mut gaps = vec![
+            Missing::new(MissingKind::FilesNotRead),
+            Missing::new(MissingKind::SearchText),
+        ];
+        prepared.retain_relevant_gaps(&mut gaps);
+        assert_eq!(gaps.len(), if uses_postings { 2 } else { 1 }, "{query}");
+        assert_eq!(gaps[0].kind, MissingKind::FilesNotRead);
+        let answer = prepared.without_exact_count().unwrap();
         assert_eq!(answer.value.count(), count, "{query}");
     }
 }
