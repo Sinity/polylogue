@@ -62,7 +62,6 @@ pub(super) struct Roots {
     /// Publish current watches at startup and when they change. Only new
     /// failures belong in the pass report.
     pub(super) watch_changes: Option<Vec<Failure>>,
-    recovered: BTreeSet<PathBuf>,
     /// What a test does each time the watches have been made.
     #[cfg(test)]
     watched: Option<Box<dyn FnMut() + Send>>,
@@ -118,13 +117,12 @@ impl Roots {
             retry: false,
             missing: Retries::default(),
             watch_changes: Some(Vec::new()),
-            recovered: BTreeSet::new(),
             #[cfg(test)]
             watched: None,
             #[cfg(test)]
             watching_directory: None,
         };
-        match roots.refresh(config, stop) {
+        match roots.refresh(config, stop, &mut BTreeSet::new()) {
             Ok(true) => {}
             // The first walk finds what a watch would miss.
             Ok(false) => roots.changes.locked().full = true,
@@ -179,11 +177,16 @@ impl Roots {
     }
 
     pub fn has_changes(&self) -> bool {
-        !self.recovered.is_empty() || self.changes.locked().pending()
+        self.changes.locked().pending()
     }
 
     fn read_changes(&mut self) -> Changes {
         let mut changes = std::mem::take(&mut *self.changes.locked());
+        // A parent watch can report the failed directory itself returning
+        // or changing permissions. Leave unrelated retries on their timers.
+        for path in &changes.paths {
+            self.missing.wake(path);
+        }
         // Root metadata changes need a fresh coverage scan, including
         // permissions changing while no transcript changed.
         changes.full |= changes
@@ -194,9 +197,6 @@ impl Roots {
         // and a recreated one is not watched again unless the next refresh
         // watches it afresh.
         self.retry |= changes.full;
-        // A recovery needs a look under that directory only. It is not
-        // a notification that the root itself moved again.
-        changes.paths.append(&mut self.recovered);
         changes
     }
 
@@ -219,6 +219,7 @@ impl Roots {
         &mut self,
         config: &Config,
         stop: &polylogue_store::cancellation::Cancellation,
+        changed: &mut BTreeSet<PathBuf>,
     ) -> notify::Result<bool> {
         for _ in 0..LOOKS {
             if stop.is_cancelled() {
@@ -246,7 +247,7 @@ impl Roots {
                 return Ok(true);
             }
             polylogue_store::fault::check("watch.roots", "").expect("watch root synchronization");
-            self.install(wanted, config)?;
+            self.install(wanted, config, changed)?;
             #[cfg(test)]
             if let Some(watched) = &mut self.watched {
                 watched();
@@ -257,7 +258,12 @@ impl Roots {
     }
 
     /// Try every root even if an earlier watch failed.
-    fn install(&mut self, wanted: BTreeMap<PathBuf, bool>, config: &Config) -> notify::Result<()> {
+    fn install(
+        &mut self,
+        wanted: BTreeMap<PathBuf, bool>,
+        config: &Config,
+        changed: &mut BTreeSet<PathBuf>,
+    ) -> notify::Result<()> {
         for (path, recursive) in &wanted {
             if !self.retry && self.active.get(path) == Some(recursive) {
                 continue;
@@ -286,7 +292,9 @@ impl Roots {
             } else if self.missing.times(path) > 0 {
                 self.missing.ended(path);
                 self.watch_changes.get_or_insert_default();
-                self.recovered.insert(path.clone());
+                // Include the gap in this pass. A notification of the
+                // same directory and a recovery require just one look.
+                changed.insert(path.clone());
             }
         }
         for path in self.active.keys() {

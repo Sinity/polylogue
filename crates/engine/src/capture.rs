@@ -871,7 +871,27 @@ impl Capture {
         let Some(watcher) = self.watcher.as_mut() else {
             return;
         };
-        let changes = watcher.take();
+        let mut changes = watcher.take();
+        let mut errors = changes.errors;
+        let refreshed = retry_watch
+            || due
+            || changes.full
+            || !changes.paths.is_empty()
+            || watcher
+                .missing
+                .next()
+                .is_some_and(|at| at <= Instant::now());
+        if refreshed {
+            match watcher.refresh(&self.config, self.archive.stop(), &mut changes.paths) {
+                Ok(true) => {}
+                // The directories to watch were still changing: the walk
+                // finds what no watch reported.
+                Ok(false) => self.walk_wanted = true,
+                Err(error) => {
+                    errors.push(Failure::new("source watch", &EngineError::from(error)));
+                }
+            }
+        }
         // Installing a watch can fail on an unreadable root. Its next
         // metadata event then comes from a parent watch, or from the
         // recovered path, without the active-root flag. Only a new walk
@@ -884,26 +904,6 @@ impl Capture {
                     .iter()
                     .any(|unreadable| unreadable.starts_with(path))
             });
-        let mut errors = changes.errors;
-        let refreshed = retry_watch
-            || due
-            || changes.full
-            || !changes.paths.is_empty()
-            || watcher
-                .missing
-                .next()
-                .is_some_and(|at| at <= Instant::now());
-        if refreshed {
-            match watcher.refresh(&self.config, self.archive.stop()) {
-                Ok(true) => {}
-                // The directories to watch were still changing: the walk
-                // finds what no watch reported.
-                Ok(false) => self.walk_wanted = true,
-                Err(error) => {
-                    errors.push(Failure::new("source watch", &EngineError::from(error)));
-                }
-            }
-        }
         if let Some(failures) = watcher.watch_changes.take() {
             report.errors.extend(failures);
             // Clear stale failures on restart and publish changes without

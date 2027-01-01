@@ -91,6 +91,14 @@ impl<K: Ord + Clone> Retries<K> {
             .is_some_and(|at| at > now)
     }
 
+    /// New evidence can make a retry worthwhile before its deadline.
+    /// Keep the failure visible until the attempt actually succeeds.
+    pub(crate) fn wake(&mut self, about: &K) {
+        if let Some(retry) = self.failing.get_mut(about) {
+            retry.at = Some(Instant::now());
+        }
+    }
+
     /// Makes everything that waits due.
     #[cfg(test)]
     pub(crate) fn due_now(&mut self) {
