@@ -679,9 +679,13 @@ impl LoadedVectors {
                         "message m JOIN block b ON b.message_pk=m.pk".to_owned(),
                         id.to_string(),
                     ),
+                    // Blocks are indexed by message. Starting at the
+                    // session column of block would scan the whole archive.
                     Reference::Session(id) => (
                         format!(
-                            "session m JOIN block b ON b.session_pk IN ({})",
+                            "session m CROSS JOIN message part INDEXED BY message_session
+                               ON part.session_pk IN ({})
+                             CROSS JOIN block b ON b.message_pk=part.pk",
                             crate::query::fields::descendants("m")
                         ),
                         id.to_string(),

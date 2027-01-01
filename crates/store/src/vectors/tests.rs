@@ -2039,3 +2039,64 @@ fn stored_seeds_rank_each_grain_without_a_provider() {
         assert_eq!(found, expected, "{query}");
     }
 }
+
+#[test]
+fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
+    use crate::fixture::writer::{link, message, sid};
+    use polylogue_model::{Block, LinkKind, Reference, Role, Session, SessionKind};
+
+    let mut f = WriterArchive::new();
+    f.links.push(link(
+        LinkKind::Spawn,
+        "claude-code:root",
+        "claude-code:child",
+    ));
+    for (name, count) in [("root", 1), ("child", 1), ("other", 512)] {
+        let kind = if name == "child" {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
+        f.write_session(
+            Session::new(sid(name), kind),
+            vec![message(
+                "m",
+                name,
+                Role::Assistant,
+                0,
+                vec![Block::Text { text: name.into() }; count],
+            )],
+        );
+    }
+    let pool = f.reads().unwrap();
+    let key = "local/test/2/document/unit";
+    let purchases =
+        [("child", vec![1., 0.]), ("other", vec![0., 1.])].map(|(text, values)| Vector {
+            text_hash: blake3::hash(text.as_bytes()).as_bytes().to_vec(),
+            chunk: 0,
+            values,
+        });
+    pool.reader()
+        .unwrap()
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &purchases,
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let loaded = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    // The parent has no vector. Only the child can supply this seed.
+    let seed = Reference::Session(sid("root"));
+    let (near, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        loaded
+            .similar_to_item(&reader, &seed, loaded.through())
+            .unwrap()
+    });
+    let store = reader.vectors().unwrap();
+    let hash = blake3::hash(b"child");
+    assert_eq!(near.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
+    assert!(steps < 512, "{steps} steps for two blocks");
+}
