@@ -466,3 +466,39 @@ fn withdrawing_an_earlier_input_removes_its_cost_with_the_same_last_message() {
         [json!({"responses":1,"input":7,"output":4})]
     );
 }
+
+#[test]
+fn a_long_price_history_moves_the_cut_without_regrouping_the_past() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=2048)
+            .map(|i| {
+                response(
+                    i,
+                    CHANGE + (i / 40) * super::DAY_MS + i,
+                    "tide",
+                    tokens(10, None, 2),
+                )
+            })
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let at = |offset: i64| {
+        db.query_row("SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2",rusqlite::params![pk,offset],|r|r.get::<_,Vec<u8>>(0)).unwrap()
+    };
+    let old = at(520);
+    let new = at(64);
+    let seed = super::Prefix::read(&db, pk, &old).unwrap().unwrap();
+    assert!(seed.0.len() > 32);
+    let (tail, short) = crate::fixture::steps(&db, |_| {
+        let moved = seed.advance(&db, pk, &old, &new).unwrap().unwrap();
+        moved.finish(&db, pk, &new).unwrap()
+    });
+    let (oracle, full) =
+        crate::fixture::steps(&db, |_| super::read(&db, &super::rows_sql(), [pk]).unwrap());
+    assert_eq!(tail, oracle);
+    eprintln!("52 days, advance and finish {short} vs {full} VM steps");
+    assert!(short * 2 < full);
+}

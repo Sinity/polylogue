@@ -14,7 +14,7 @@
 use crate::collect::{self, FoundFile, Listing};
 use crate::databases::Databases;
 use crate::file_capture::{
-    CapturedFile, EndOnly, FileCapture, FileWork, Framing, LONG_READ_BYTES, Named,
+    CapturedFile, EndOnly, FileCapture, FileOutcome, FileWork, Framing, LONG_READ_BYTES, Named,
 };
 use crate::parse::input_key;
 use crate::pool::{Kind, Pool, Rank, Task};
@@ -214,7 +214,7 @@ struct WaitingCaptures {
 }
 
 impl WaitingCaptures {
-    fn push(&mut self, key: CaptureKey, capture: FileCapture, ahead: bool) -> bool {
+    fn push(&mut self, key: CaptureKey, capture: FileCapture) -> bool {
         use std::collections::hash_map::Entry;
         match self.by_key.entry(key) {
             Entry::Occupied(mut waiting) => {
@@ -222,7 +222,7 @@ impl WaitingCaptures {
                 false
             }
             Entry::Vacant(waiting) => {
-                let order = if ahead {
+                let order = if capture.at_once {
                     &mut self.changed
                 } else {
                     &mut self.new
@@ -1258,7 +1258,7 @@ impl Capture {
                     self.compare_regular(&file, now, ahead, report)?
                 };
                 if let Some(capture) = capture {
-                    self.queue(capture, ahead, report);
+                    report.inputs_changed += u64::from(self.queue(capture));
                 }
                 if matching && let Walk::Comparing(comparison) = &mut self.walk {
                     comparison.seen.insert(file.path);
@@ -1296,7 +1296,7 @@ impl Capture {
         Ok(())
     }
 
-    fn queue(&mut self, capture: FileCapture, ahead: bool, report: &mut Report) {
+    fn queue(&mut self, capture: FileCapture) -> bool {
         let key = CaptureKey {
             input: capture.input.id.clone(),
             path: capture.path.clone(),
@@ -1307,8 +1307,9 @@ impl Capture {
             // What the archive holds of it is about to change: it is looked
             // at again once its capture has ended.
             running.recheck = true;
-        } else if self.waiting.push(key, capture, ahead) {
-            report.inputs_changed += 1;
+            false
+        } else {
+            self.waiting.push(key, capture)
         }
     }
 
@@ -1373,8 +1374,8 @@ impl Capture {
         }
         let provider = compressed::provider_id(file);
         if let Some(id) = provider {
-            // Whether the file at the place is still the input it was is
-            // for the file to say.
+            let compressed = compressed::is_compressed(file);
+            let named = Named::Provider(id);
             if let Some(known) = self.locations.get(&file.path) {
                 if known.unread == Some(now) {
                     return Ok(None);
@@ -1383,8 +1384,28 @@ impl Capture {
                     self.works(file.path.as_path());
                     return Ok(None);
                 }
+                // The worker checks the header on the same sample as the tail,
+                // before consulting the archive. Route a candidate append by its
+                // old ID so discovery need not open and parse that header too.
+                if !compressed
+                    && known.grown(now)
+                    && known.compared_enough(now.size, PROVIDER_COMPARED_GROWTH)
+                    && let Some(chain) = known.chain
+                {
+                    let end = EndOnly {
+                        chain,
+                        compared: known.compared,
+                    };
+                    return Ok(Some(self.capture_of(
+                        file,
+                        now,
+                        at_once,
+                        known.input_id.clone(),
+                        named,
+                        Some(end),
+                    )));
+                }
             }
-            let compressed = compressed::is_compressed(file);
             let recorded = read::Source::open(&file.path, now, compressed, None)
                 .and_then(|source| (id.read)(&mut source.stream()?));
             let input = match recorded.map_err(EngineError::from) {
@@ -1410,19 +1431,8 @@ impl Capture {
                 self.works(file.path.as_path());
                 return Ok(None);
             };
-            let end_only = self.locations.get(&file.path).and_then(|known| {
-                (!compressed
-                    && known.input_id == input
-                    && known.grown(now)
-                    && known.compared_enough(now.size, PROVIDER_COMPARED_GROWTH))
-                .then_some(EndOnly {
-                    chain: known.chain?,
-                    compared: known.compared,
-                })
-            });
-            let named = Named::Provider(id);
             return Ok(Some(
-                self.capture_of(file, now, at_once, input, named, end_only),
+                self.capture_of(file, now, at_once, input, named, None),
             ));
         }
         let known = self.locations.get(&file.path);
@@ -1770,6 +1780,23 @@ impl Capture {
                 .entry(file.origin.name.to_owned())
                 .or_default() += times.prefix_bytes;
         }
+        let result = match result {
+            Ok(FileOutcome::Redirect(input)) => {
+                // Nothing was read from or written to the old chain. Keep
+                // its comparison debt and serialize on the actual input.
+                if let Some(input) = input {
+                    let mut file = file;
+                    file.input.id = input;
+                    file.end_only = None;
+                    self.queue(file);
+                } else {
+                    self.works(file.path);
+                }
+                return;
+            }
+            Ok(FileOutcome::Stored(())) => Ok(()),
+            Err(error) => Err(error),
+        };
         // A file named by its provider's ID is known at its place once the
         // archive holds it there.
         if result.is_ok()

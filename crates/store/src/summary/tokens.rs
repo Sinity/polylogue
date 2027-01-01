@@ -57,6 +57,7 @@ enum Input {
     Through,
     Append,
     Tail(usize),
+    Advance(usize),
 }
 
 fn groups(input: Input) -> String {
@@ -67,6 +68,7 @@ fn groups(input: Input) -> String {
     let suffix = match input {
         Input::All => "",
         Input::Through => "AND m.session_order <= ?2",
+        Input::Advance(_) => "AND m.session_order > ?2 AND m.session_order <= ?3",
         Input::Append | Input::Tail(_) => "AND m.session_order > ?2",
     };
     let mut sql = format!(
@@ -92,15 +94,15 @@ fn groups(input: Input) -> String {
               priced AS (SELECT *, CASE{band} ELSE 0 END AS prompt_band FROM response) ",
         boundary = session_sql::response_boundary_unknown("m"),
     );
-    if matches!(input, Input::Append | Input::Tail(_)) {
+    if matches!(input, Input::Append | Input::Tail(_) | Input::Advance(_)) {
         // Put each old group before its new responses. SQL sum preserves
         // NULL for unreported fields and detects integer overflow, including
         // a charge crossing the limit before a later refund.
         let columns = SUMS.join(", ");
         let sums = SUMS.map(|column| format!("sum({column})")).join(", ");
         let prior = match input {
-            Input::Tail(0) => "session_tokens WHERE 0",
-            Input::Tail(n) => {
+            Input::Tail(0) | Input::Advance(0) => "session_tokens WHERE 0",
+            Input::Tail(n) | Input::Advance(n) => {
                 let row = format!("({})", vec!["?"; COLUMNS].join(","));
                 let values = vec![row; n].join(",");
                 sql.push_str(&format!(", prior({key},{columns}) AS (VALUES {values}) "));
@@ -136,16 +138,20 @@ fn read(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Row
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Keep only a few price groups at the same cut as the command runs.
+// The bundled SQLite accepts 32766 variables. Reserve three for the
+// session and both bounds. EndStates charges the actual group bytes.
+const MAX_GROUPS: usize = (32766 - 3) / COLUMNS;
+
+/// Keep price groups at the same cut as the command runs.
 /// Bind their original SQLite values, preserving absent fields and exact
 /// integer charges. A highly varied session uses the ordinary full query.
 pub(super) struct Prefix(Rows);
 
 impl Prefix {
     pub(super) fn read(conn: &Connection, pk: i64, through: &[u8]) -> Result<Option<Self>> {
-        let sql = groups(Input::Through) + " LIMIT 33";
+        let sql = format!("{} LIMIT {}", groups(Input::Through), MAX_GROUPS + 1);
         let rows = read(conn, &sql, rusqlite::params![pk, through])?;
-        Ok((rows.len() <= 32).then_some(Self(rows)))
+        Ok((rows.len() <= MAX_GROUPS).then_some(Self(rows)))
     }
 
     pub(super) fn size(&self) -> usize {
@@ -167,15 +173,42 @@ impl Prefix {
                 .sum::<usize>()
     }
 
-    pub(super) fn finish(&self, conn: &Connection, pk: i64, through: &[u8]) -> Result<Rows> {
-        let args = [&pk as &dyn rusqlite::ToSql, &through]
+    pub(super) fn advance(
+        &self,
+        conn: &Connection,
+        pk: i64,
+        after: &[u8],
+        through: &[u8],
+    ) -> Result<Option<Self>> {
+        let rows = self.extend(conn, pk, after, Some(through))?;
+        Ok((rows.len() <= MAX_GROUPS).then_some(Self(rows)))
+    }
+
+    pub(super) fn finish(&self, conn: &Connection, pk: i64, after: &[u8]) -> Result<Rows> {
+        self.extend(conn, pk, after, None)
+    }
+
+    fn extend(
+        &self,
+        conn: &Connection,
+        pk: i64,
+        after: &[u8],
+        through: Option<&[u8]>,
+    ) -> Result<Rows> {
+        let sql = if through.is_some() {
+            format!(
+                "{} LIMIT {}",
+                groups(Input::Advance(self.0.len())),
+                MAX_GROUPS + 1
+            )
+        } else {
+            groups(Input::Tail(self.0.len()))
+        };
+        let args = [&pk as &dyn rusqlite::ToSql, &after]
             .into_iter()
+            .chain(through.as_ref().map(|end| end as &dyn rusqlite::ToSql))
             .chain(self.0.iter().flatten().map(|v| v as &dyn rusqlite::ToSql));
-        read(
-            conn,
-            &groups(Input::Tail(self.0.len())),
-            params_from_iter(args),
-        )
+        read(conn, &sql, params_from_iter(args))
     }
 }
 

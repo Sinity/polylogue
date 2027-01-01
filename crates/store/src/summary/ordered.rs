@@ -245,23 +245,42 @@ pub(super) fn recent(
         "SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2"
     )?.query_row(params![pk,offset], |r| r.get::<_,Vec<u8>>(0)).optional()
     };
-    let prefix = match prior {
-        Some(p) if p.precedes(dirty) && boundary(512)?.is_none_or(|old| old <= p.through) => p,
-        _ => {
-            let Some(through) = boundary(64)? else {
-                return Ok(None);
-            };
-            if through.as_slice() >= dirty {
-                return Ok(None);
-            }
-            Arc::new(MessagePrefix {
-                commands: super::triage::Prefix::read(conn, pk, &through)?,
-                tokens: super::tokens::Prefix::read(conn, pk, &through)?,
-                through,
-            })
-        }
+    let prior = prior.filter(|p| p.precedes(dirty));
+    if let Some(p) = &prior
+        && boundary(512)?.is_none_or(|old| old <= p.through)
+    {
+        return Ok(prior);
+    }
+    let Some(through) = boundary(64)? else {
+        return Ok(None);
     };
-    Ok(Some(prefix))
+    if through.as_slice() >= dirty {
+        return Ok(prior);
+    }
+    // Move the existing cut forward. A call tied at the old cut is
+    // already included, and every tie at the new cut moves with it.
+    let (commands, tokens) = if let Some(p) = prior {
+        (
+            match &p.commands {
+                Some(c) => c.advance(conn, pk, &p.through, &through)?,
+                None => None,
+            },
+            match &p.tokens {
+                Some(t) => t.advance(conn, pk, &p.through, &through)?,
+                None => None,
+            },
+        )
+    } else {
+        (
+            super::triage::Prefix::read(conn, pk, &through)?,
+            super::tokens::Prefix::read(conn, pk, &through)?,
+        )
+    };
+    Ok(Some(Arc::new(MessagePrefix {
+        commands,
+        tokens,
+        through,
+    })))
 }
 
 struct SessionEnd {
@@ -785,7 +804,7 @@ pub(super) enum MessageChange {
     Unchanged,
     Appended {
         after: Vec<u8>,
-        triage: super::triage::Append,
+        triage: Option<super::triage::Facts>,
     },
 }
 
@@ -1172,22 +1191,26 @@ impl OrderedSummaryDriver<'_> {
                 .live
                 .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
             let mut prefix = locked.message_prefix(session_pk, resume_at, from);
-            let messages = match (prior, last_message.as_deref()) {
-                (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
-                (Some(old), Some(new)) if old < new => MessageChange::Appended {
-                    after: old.to_vec(),
-                    triage,
+            let prior = prior.map(<[u8]>::to_vec);
+            drop(locked);
+            let messages = match (prior, last_message.as_ref()) {
+                (Some(old), Some(new)) if &old == new => MessageChange::Unchanged,
+                (Some(old), Some(new)) if &old < new => MessageChange::Appended {
+                    after: old,
+                    triage: triage.from_published(self.conn, session_pk)?,
                 },
                 _ => MessageChange::Replay,
             };
-            drop(locked);
-            if matches!(messages, MessageChange::Replay) && !from.is_start() {
+            let replay = matches!(messages, MessageChange::Replay);
+            if !from.is_start()
+                && (replay || matches!(messages, MessageChange::Appended { triage: None, .. }))
+            {
                 prefix = recent(self.conn, session_pk, from.order(), prefix)?;
                 if let Some(p) = &prefix {
                     if let Some(commands) = &p.commands {
                         output.triage = commands.finish(self.conn, session_pk, &p.through)?;
                     }
-                    if let Some(tokens) = &p.tokens {
+                    if replay && let Some(tokens) = &p.tokens {
                         output.tokens = Some(tokens.finish(self.conn, session_pk, &p.through)?);
                     }
                 }

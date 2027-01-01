@@ -143,15 +143,94 @@ impl Long {
 
     /// Whether the newest chain holds what the file does.
     fn holds_the_file(&mut self) -> bool {
+        self.input_holds_file(INPUT)
+    }
+
+    fn input_holds_file(&mut self, input: &str) -> bool {
         let engine = self.engine();
         let reader = engine.reads.reader().unwrap();
-        let newest = reader.latest_chain(INPUT).unwrap().unwrap();
+        let newest = reader.latest_chain(input).unwrap().unwrap();
         let stored = reader
-            .stored_range(INPUT, newest.chain, 0, newest.stored, &engine.blobs)
+            .stored_range(input, newest.chain, 0, newest.stored, &engine.blobs)
             .unwrap();
         drop(reader);
         stored == self.bytes.as_bytes()
     }
+}
+
+#[test]
+fn an_append_is_routed_once_but_only_its_header_can_name_the_input() {
+    use super::scheduling::{admit, offer_one};
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    long.pass();
+    let due = long.due_at().unwrap();
+    let path = long.path.clone();
+    let mut report = Report::default();
+
+    // A longer file on the same inode, but a different rollout. Discovery
+    // can offer it under the old ID without reading the first record.
+    long.bytes = long.bytes.replacen(r#""long""#, r#""next""#, 1);
+    long.bytes.push_str(&answer("a1", "two"));
+    std::fs::write(&path, &long.bytes).unwrap();
+    let engine = long.engine();
+    admit(&mut engine.capture, &path, "codex", true, &mut report);
+    let (candidate, _) = offer_one(&mut engine.capture);
+    assert_eq!(candidate.input.id, INPUT);
+    assert!(candidate.end_only.is_some());
+    let captured = candidate.run(&engine.worker_context(), engine.pool.shared());
+    assert_eq!(captured.times.prefix_bytes, 0);
+    assert!(captured.reached.is_none());
+    engine.capture.stored_file(captured, &mut report);
+    assert_eq!(engine.capture.to_compare[&path], due);
+    let (redirected, _) = offer_one(&mut engine.capture);
+    let next = "codex:rollout:next@test-machine";
+    assert_eq!(redirected.input.id, next);
+    assert!(redirected.end_only.is_none());
+    assert!(engine.capture.in_flight.contains_key(next));
+    assert!(!engine.capture.in_flight.contains_key(INPUT));
+    let captured = redirected.run(&engine.worker_context(), engine.pool.shared());
+    engine.capture.stored_file(captured, &mut report);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.inputs_changed, 1);
+    assert_eq!(engine.capture.locations[&path].input_id, next);
+    // The new input can share unchanged chunks with the original.
+    assert!(long.input_holds_file(next));
+    assert!(long.end_only(), "the old input's debt is still recorded");
+}
+
+#[test]
+fn an_incomplete_or_rotated_header_cannot_clear_a_pending_comparison() {
+    use super::scheduling::{admit, offer_one};
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    long.pass();
+    let due = long.due_at().unwrap();
+    let path = long.path.clone();
+    let mut report = Report::default();
+    let partial = format!("{}{{", " ".repeat(long.bytes.len()));
+    std::fs::write(&path, &partial).unwrap();
+    let engine = long.engine();
+    for rotate in [false, true] {
+        admit(&mut engine.capture, &path, "codex", true, &mut report);
+        let (candidate, _) = offer_one(&mut engine.capture);
+        assert!(candidate.end_only.is_some());
+        if rotate {
+            let other = path.with_file_name("new");
+            std::fs::write(&other, r#"{"id":"other"}"#).unwrap();
+            std::fs::rename(other, &path).unwrap();
+        }
+        let captured = candidate.run(&engine.worker_context(), engine.pool.shared());
+        assert_eq!(captured.result.is_err(), rotate);
+        assert!(captured.reached.is_none());
+        engine.capture.stored_file(captured, &mut report);
+        assert_eq!(engine.capture.to_compare[&path], due);
+        assert_eq!(engine.capture.locations[&path].input_id, INPUT);
+        assert!(engine.capture.waiting.by_key.is_empty());
+    }
+    assert!(report.errors.is_empty());
+    assert_eq!(report.bytes_stored, 0);
+    assert!(long.end_only());
 }
 
 #[test]

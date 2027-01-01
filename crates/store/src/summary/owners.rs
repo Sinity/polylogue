@@ -98,6 +98,18 @@ pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u6
     // the background worker and can take its batch to themselves.
     const SHARE_ROWS: u64 = (crate::memory::SUMMARY_WORK >> 10) / 8 / 2;
     let shared = (budget / 2).min(SHARE_ROWS);
+    // A previous publication can only make us reserve more. A rewrite
+    // may have shortened this session, so never use these figures to
+    // share memory. Without a large prior count, measure the current cut.
+    if read
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE pk=?1 AND
+         coalesce(message_count,0) + coalesce(tool_call_count,0) > ?2)",
+        )?
+        .query_row(params![pk, shared], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(budget + 1);
+    }
     for sql in [
         "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
         CALLS,

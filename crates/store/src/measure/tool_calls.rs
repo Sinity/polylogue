@@ -40,6 +40,37 @@ impl Outcomes {
     }
 }
 
+/// The selected rows are a subset of this same snapshot's time window.
+/// If there is no (n+1)th call in the window, the two sets are equal.
+/// A short prefix can disprove coverage early, never establish it.
+fn covers_window(
+    conn: &rusqlite::Connection,
+    selection: &Selection<'_>,
+    window: &str,
+    params: &[crate::SqlValue],
+    n: u64,
+) -> Result<bool> {
+    if selection.origins.is_some() {
+        return Ok(false);
+    }
+    match selection.members {
+        super::Members::Archive => return Ok(true),
+        super::Members::Stored if !selection.undated => {}
+        _ => return Ok(false),
+    }
+    let timed = format!("FROM tool_call m INDEXED BY tool_call_time WHERE {window}");
+    Ok(conn.query_row(
+        &format!(
+            "SELECT CASE WHEN EXISTS(
+               SELECT 1 FROM (SELECT session_pk {timed} LIMIT 32)
+               WHERE session_pk NOT IN (SELECT pk FROM temp.measure_member)
+             ) THEN 0 ELSE NOT EXISTS(SELECT 1 {timed} LIMIT 1 OFFSET {n}) END"
+        ),
+        rusqlite::params_from_iter(params.iter()),
+        |row| row.get(0),
+    )?)
+}
+
 pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> {
     // tool_call carries its message's session and time, including retimings.
     // Only an unresolved call can need the rest of the transcript.
@@ -49,6 +80,7 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
     // Reuse the same population and snapshot for the exception lookup.
     let mut source = format!("tool_call m WHERE {cond}");
     let mut successes_by_difference = None;
+    let mut counts = Outcomes::default();
     if !conn.is_autocommit() && !matches!(selection.members, super::Members::One(_)) {
         let n: u64 = conn.query_row(
             &format!("SELECT count(*) FROM {source}"),
@@ -65,21 +97,23 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
             // is open text, so retain the gaps for unfamiliar outcomes.
             let (time, mut probe) = selection.time_clauses();
             let window = time.join(" AND ");
-            let exceptions = [
-                "IS NULL",
-                "='error'",
-                "<'error'",
-                ">'error' AND NULLIF(outcome,'unknown')<'ok'",
-                ">'ok'",
-            ]
-            .map(|test| {
+            let matching = |test: &str| {
                 format!(
                     "SELECT pk FROM tool_call m INDEXED BY tool_call_outcome_time
                      WHERE (result_message_id IS NULL) IN (0,1)
                        AND NULLIF(outcome,'unknown') {test} AND {window}"
                 )
-            })
+            };
+            let errors = matching("='error'");
+            let other = [
+                "IS NULL",
+                "<'error'",
+                ">'error' AND NULLIF(outcome,'unknown')<'ok'",
+                ">'ok'",
+            ]
+            .map(matching)
             .join(" UNION ALL ");
+            let exceptions = format!("{errors} UNION ALL {other}");
             // Probe at most one index entry per eight selected calls. If
             // exceptions are common, scan the selection directly instead.
             probe.to_mut().push(crate::SqlValue::Int(
@@ -94,7 +128,18 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
                 |row| row.get(0),
             )?;
             if !many {
-                source = format!("tool_call m NOT INDEXED WHERE m.pk IN ({exceptions}) AND {cond}");
+                source = if covers_window(conn, selection, &window, &params, n)? {
+                    // Errors need no reason. Other exceptions still need
+                    // the call row and sometimes later transcript evidence.
+                    counts.error = conn.query_row(
+                        &format!("SELECT count(*) FROM ({errors})"),
+                        rusqlite::params_from_iter(params.iter()),
+                        |row| row.get(0),
+                    )?;
+                    format!("tool_call m NOT INDEXED WHERE m.pk IN ({other})")
+                } else {
+                    format!("tool_call m NOT INDEXED WHERE m.pk IN ({exceptions}) AND {cond}")
+                };
                 successes_by_difference = Some(n);
             }
         }
@@ -104,7 +149,6 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
         crate::session_sql::unknown_call_reason("m", None)
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    let mut counts = Outcomes::default();
     while let Some(row) = rows.next()? {
         counts.observe(row.get_ref(0)?, row.get_ref(1)?);
     }

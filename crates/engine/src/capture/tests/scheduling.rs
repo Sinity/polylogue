@@ -1,18 +1,24 @@
 use super::*;
 use polylogue_testkit::{ClaudeHome, claude_user};
 
-fn admit(capture: &mut Capture, path: &Path, origin: &str, ahead: bool, report: &mut Report) {
+pub(super) fn admit(
+    capture: &mut Capture,
+    path: &Path,
+    origin: &str,
+    ahead: bool,
+    report: &mut Report,
+) {
     let facts = FileFacts::of(&std::fs::metadata(path).unwrap());
     let found = FoundFile {
         path: path.to_owned(),
         origin: polylogue_sources::origin::by_name(origin).unwrap(),
     };
     if let Some(work) = capture.compare_file(&found, facts, ahead, report).unwrap() {
-        capture.queue(work, ahead, report);
+        report.inputs_changed += u64::from(capture.queue(work));
     }
 }
 
-fn offer_one(capture: &mut Capture) -> (FileCapture, Rank) {
+pub(super) fn offer_one(capture: &mut Capture) -> (FileCapture, Rank) {
     let mut room = true;
     let mut offered = None;
     capture

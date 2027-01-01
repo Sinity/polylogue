@@ -29,40 +29,43 @@ impl Append {
             }
         }
     }
+    /// A success can end an outstanding run. If that is possible, or
+    /// a new failure can extend one, finish from the shared message cut.
+    pub(super) fn from_published(&self, conn: &Connection, pk: i64) -> Result<Option<Facts>> {
+        if self.failure {
+            return Ok(None);
+        }
+        let prompt = ROW_FACTS[0].1("?1");
+        let published = conn
+            .prepare_cached(&format!(
+                "SELECT {prompt}, unfinished_tool_call, unrecovered_failures, failure_streak
+             FROM session_triage WHERE session_pk=?1"
+            ))?
+            .query_row([pk], read)
+            .optional()?;
+        Ok(published
+            .filter(|facts| !self.success || facts.0[2] == 0)
+            .map(|mut facts| {
+                facts.0[1] |= i64::from(self.unfinished);
+                facts
+            }))
+    }
 }
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
     kind: Kind::AfterOrdered(|conn, pk, out, messages| {
-        if out.triage.is_some() {
-            return Ok(());
+        if out.triage.is_none() {
+            out.triage = match messages {
+                MessageChange::Unchanged => None,
+                MessageChange::Appended {
+                    triage: Some(known),
+                    ..
+                } => Some(Facts(known.0)),
+                _ => Some(facts(conn, pk)?),
+            };
         }
-        out.triage = match messages {
-            MessageChange::Unchanged => None,
-            MessageChange::Appended { triage, .. } if !triage.failure => {
-                // A success can end an outstanding run but cannot change
-                // the maximum streak. Recount if it could have recovered one.
-                let prompt = ROW_FACTS[0].1("?1");
-                let published = conn
-                    .prepare_cached(&format!(
-                    "SELECT {prompt}, unfinished_tool_call, unrecovered_failures, failure_streak
-                     FROM session_triage WHERE session_pk=?1"
-                ))?
-                    .query_row([pk], read)
-                    .optional()?;
-                match published {
-                    Some(Facts([prompt, open, unrecovered, streak]))
-                        if !triage.success || unrecovered == 0 =>
-                    {
-                        let open = open | i64::from(triage.unfinished);
-                        Some(Facts([prompt, open, unrecovered, streak]))
-                    }
-                    _ => Some(facts(conn, pk)?),
-                }
-            }
-            _ => Some(facts(conn, pk)?),
-        };
         Ok(())
     }),
 };
@@ -82,19 +85,29 @@ impl Prefix {
         self.open.keys().map(|s| s.capacity() + 96).sum::<usize>()
     }
 
-    fn extend(&mut self, conn: &Connection, pk: i64, through: &[u8], tail: bool) -> Result<bool> {
+    fn extend(
+        &mut self,
+        conn: &Connection,
+        pk: i64,
+        after: Option<&[u8]>,
+        through: Option<&[u8]>,
+    ) -> Result<bool> {
         // A short tail is contiguous in message order. For the cold
         // prefix, start at calls to skip messages with no tools at all.
-        let (cmp, source) = if tail {
+        let (range, source) = if after.is_some() {
             (
-                ">",
+                if through.is_some() {
+                    "> ?2 AND m.session_order <= ?3"
+                } else {
+                    "> ?2"
+                },
                 "message m INDEXED BY message_session
                 CROSS JOIN block b ON b.message_pk=m.pk
                 CROSS JOIN tool_call t ON t.call_block_pk=b.pk",
             )
         } else {
             (
-                "<=",
+                "<= ?2",
                 "tool_call t
                 CROSS JOIN block b ON b.pk=t.call_block_pk
                 CROSS JOIN message m ON m.pk=b.message_pk",
@@ -103,13 +116,17 @@ impl Prefix {
         let sql = format!(
             "SELECT {}, CASE WHEN {} THEN t.command_norm END, t.outcome='ok'
             FROM {source}
-            WHERE m.session_pk=?1 AND m.session_order {cmp} ?2 AND t.session_pk=?1
+            WHERE m.session_pk=?1 AND m.session_order {range} AND t.session_pk=?1
             ORDER BY m.session_order,m.id,b.position",
             crate::session_sql::unfinished_call_on_path("?1"),
             crate::session_sql::decided_command()
         );
         let mut statement = conn.prepare_cached(&sql)?;
-        let mut rows = statement.query(params![pk, through])?;
+        let mut rows = match (after, through) {
+            (Some(start), Some(end)) => statement.query(params![pk, start, end])?,
+            (Some(bound), None) | (None, Some(bound)) => statement.query(params![pk, bound])?,
+            (None, None) => unreachable!("a prefix always has a bound"),
+        };
         while let Some(row) = rows.next()? {
             self.unfinished |= row.get::<_, bool>(0)?;
             let Some(command) = row.get::<_, Option<String>>(1)? else {
@@ -131,7 +148,20 @@ impl Prefix {
 
     pub(super) fn read(conn: &Connection, pk: i64, through: &[u8]) -> Result<Option<Self>> {
         let mut p = Self::default();
-        Ok(p.extend(conn, pk, through, false)?.then_some(p))
+        Ok(p.extend(conn, pk, None, Some(through))?.then_some(p))
+    }
+
+    pub(super) fn advance(
+        &self,
+        conn: &Connection,
+        pk: i64,
+        after: &[u8],
+        through: &[u8],
+    ) -> Result<Option<Self>> {
+        let mut next = self.clone();
+        Ok(next
+            .extend(conn, pk, Some(after), Some(through))?
+            .then_some(next))
     }
 
     pub(super) fn finish(
@@ -141,7 +171,7 @@ impl Prefix {
         through: &[u8],
     ) -> Result<Option<Facts>> {
         let mut current = self.clone();
-        if !current.extend(conn, pk, through, true)? {
+        if !current.extend(conn, pk, Some(through), None)? {
             return Ok(None);
         }
         let prompt = ROW_FACTS[0].1("?1");
