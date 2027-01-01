@@ -122,9 +122,38 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let size = timing.size();
     assert!(size > 0);
     let mut cache = EndStates::default();
-    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None, Key::start());
+    let order = |at| polylogue_model::session_order::message_order(Some(at), "input", 0, 0);
+    let prefix = Arc::new(MessagePrefix {
+        through: order(3),
+        commands: None,
+        tokens: None,
+    });
+    let later_key = Key::message(&order(4), "later");
+    let candidate = cache.put(
+        pk,
+        Vec::new(),
+        timing,
+        Some(vec![1]),
+        Some(Arc::clone(&prefix)),
+        Key::start(),
+    );
+    assert!(cache.message_prefix(pk, Some(7), &later_key).is_none());
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
-    cache.retry(pk, candidate, 7);
+    cache.retry(pk, candidate, 7, 0);
+    assert!(Arc::ptr_eq(
+        &cache.message_prefix(pk, Some(7), &later_key).unwrap(),
+        &prefix
+    ));
+    for dirty in [
+        Key::start(),
+        Key::message(&order(2), "earlier"),
+        Key::message(&prefix.through, "tie"),
+    ] {
+        assert!(cache.message_prefix(pk, Some(7), &dirty).is_none());
+    }
+    for commit in [None, Some(8)] {
+        assert!(cache.message_prefix(pk, commit, &later_key).is_none());
+    }
     assert!(cache.published(pk, Some(7)).is_none());
     assert_eq!(cache.take_timing(pk, Some(8)).size(), 0);
     assert_eq!(cache.take_timing(pk, None).size(), 0);
@@ -266,7 +295,13 @@ enum EndStateVersion {
     Published(i64),
     // A committed rejection leaves the session pending. Only immutable
     // inputs before that pending change can survive, never its outputs.
-    Retry(i64),
+    Retry(i64, usize),
+}
+
+impl EndStateVersion {
+    fn covers_inputs(&self, commit: Option<i64>) -> bool {
+        matches!(self, Self::Published(n) | Self::Retry(n, _) if Some(*n) == commit)
+    }
 }
 
 impl EndStates {
@@ -278,20 +313,34 @@ impl EndStates {
         Some(saved)
     }
 
+    // A rejected fold cannot attest to any published output. Its command
+    // and price groups depend only on message inputs through their cut.
+    // The pending mark still covers every later edit, including on retry.
+    fn message_prefix(
+        &self,
+        pk: i64,
+        commit: Option<i64>,
+        from: &Key,
+    ) -> Option<Arc<MessagePrefix>> {
+        let saved = self.states.get(&pk)?;
+        let prefix = saved.prefix.as_ref()?;
+        (saved.version.covers_inputs(commit) && prefix.precedes(from.order()))
+            .then(|| Arc::clone(prefix))
+    }
+
     // Move the previous bytes into the replay. A competing fold or a
     // cancelled replay can only lose reuse, never change the answer.
     fn take_timing(&mut self, session_pk: i64, commit: Option<i64>) -> ReplayData {
         let Some(saved) = self.states.get_mut(&session_pk) else {
             return ReplayData::default();
         };
-        if !matches!(saved.version, EndStateVersion::Published(n) | EndStateVersion::Retry(n) if Some(n) == commit)
-        {
+        if !saved.version.covers_inputs(commit) {
             return ReplayData::default();
         }
         self.bytes -= saved.timing.size();
         let mut timing = std::mem::take(&mut saved.timing);
-        if matches!(saved.version, EndStateVersion::Retry(_)) {
-            timing.discard_outputs();
+        if let EndStateVersion::Retry(_, unchanged) = saved.version {
+            timing.keep_verified(unchanged);
         }
         timing
     }
@@ -338,8 +387,8 @@ impl EndStates {
         self.settle(pk, candidate, EndStateVersion::Published(commit));
     }
 
-    pub(super) fn retry(&mut self, pk: i64, candidate: u64, commit: i64) {
-        self.settle(pk, candidate, EndStateVersion::Retry(commit));
+    pub(super) fn retry(&mut self, pk: i64, candidate: u64, commit: i64, unchanged: usize) {
+        self.settle(pk, candidate, EndStateVersion::Retry(commit, unchanged));
     }
 
     fn settle(&mut self, session_pk: i64, candidate: u64, version: EndStateVersion) {
@@ -1122,12 +1171,7 @@ impl OrderedSummaryDriver<'_> {
             let process_bound = output
                 .live
                 .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
-            // Even a full replay can have a previously published end.
-            // Never carry its old message prefix into the new publication.
-            let mut prefix = saved
-                .and_then(|s| s.prefix.as_ref())
-                .filter(|prefix| !from.is_start() && prefix.precedes(from.order()))
-                .cloned();
+            let mut prefix = locked.message_prefix(session_pk, resume_at, from);
             let messages = match (prior, last_message.as_deref()) {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if old < new => MessageChange::Appended {

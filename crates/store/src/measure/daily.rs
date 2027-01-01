@@ -129,26 +129,35 @@ fn population(metric: &str) -> String {
 
 type SessionsByDay = BTreeMap<jiff::civil::Date, std::collections::HashSet<i64>>;
 
-/// A clipped endpoint may have lost the observation that proved it.
-/// Seek one shown message inside each unproven part of the window.
 /// A missed seek proves nothing about gaps: order time can differ from
-/// message time. Fall back to the rows and let the sets absorb repeats.
+/// message time. Return the range still needing evidence, if any.
 fn occupied_days(
     sessions: &mut SessionsByDay,
     witness: &mut rusqlite::Statement<'_>,
     pk: i64,
+    owner: i64,
     day: &DaySetting,
     [start, stop]: [i64; 2],
     [first, last]: [bool; 2],
-) -> Result<bool> {
+) -> Result<Option<[jiff::civil::Date; 2]>> {
     use polylogue_model::session_order::time_prefix;
     let left = crate::calendar::date(day, start)?;
     let right = crate::calendar::date(day, stop)?;
+    // Preserve both proven endpoints even when a middle day is missing.
+    if first {
+        sessions.entry(left).or_default().insert(owner);
+    }
+    if last {
+        sessions.entry(right).or_default().insert(owner);
+    }
     let mut date = left;
     loop {
-        if !(first && date == left || last && date == right) {
+        if !sessions
+            .get(&date)
+            .is_some_and(|seen| seen.contains(&owner))
+        {
             let Ok(range) = day.day(date) else {
-                return Ok(false);
+                return Ok(Some([date, right]));
             };
             let a = range.start.as_millisecond().max(start);
             let b = range.end.as_millisecond().min(stop.saturating_add(1));
@@ -156,18 +165,31 @@ fn occupied_days(
                 rusqlite::params![pk, time_prefix(a), time_prefix(b), a, b],
                 |r| r.get::<_, bool>(0),
             )? {
-                return Ok(false);
+                return Ok(Some([date, right]));
             }
+            sessions.entry(date).or_default().insert(owner);
         }
-        sessions.entry(date).or_default().insert(pk);
         if date == right {
-            return Ok(true);
+            return Ok(None);
         }
-        let Ok(next) = date.tomorrow() else {
-            return Ok(false);
-        };
+        date = date.tomorrow().map_err(crate::StoreError::internal)?;
+    }
+}
+
+/// A later part of the same logical session can have supplied the
+/// missing observations. Stop at the first day still unaccounted for.
+fn covered(sessions: &SessionsByDay, owner: i64, [mut date, end]: [jiff::civil::Date; 2]) -> bool {
+    while sessions
+        .get(&date)
+        .is_some_and(|seen| seen.contains(&owner))
+    {
+        if date == end {
+            return true;
+        }
+        let Ok(next) = date.tomorrow() else { break };
         date = next;
     }
+    false
 }
 
 /// A stored lower bound is an observed start. The upper bound is also
@@ -226,14 +248,13 @@ fn session_days(
            AND m.at>=?4 AND m.at<?5 AND {})",
         population("sessions")
     ))?;
-    let mut unresolved = Vec::new();
-    let mut estimated_rows = 0_i64;
+    let mut candidates = Vec::new();
     for row in rows {
         let (pk, current, span, exact, root, estimate) = row?;
-        if let Some(root) = root {
-            roots.insert(pk, root);
-        }
-        if current && !selection.undated {
+        // Use the first selected part as a local key for this root.
+        // Physical counts keep each part's own key.
+        let owner = root.map_or(pk, |id| *roots.entry(id).or_insert(pk));
+        let gap = if current && !selection.undated {
             // A current fold with no range saw no dated own message.
             let Some(span) = span else { continue };
             let [lo, hi]: [i64; 2] = serde_json::from_str(&span)?;
@@ -251,18 +272,35 @@ fn session_days(
             if start > stop {
                 continue;
             }
-            if occupied_days(
+            let Some(gap) = occupied_days(
                 &mut sessions,
                 &mut witness,
                 pk,
+                owner,
                 day,
                 [start, stop],
                 [first, last],
-            )? {
+            )?
+            else {
                 continue;
-            }
+            };
+            Some(gap)
+        } else {
+            None
+        };
+        candidates.push((pk, owner, gap, estimate));
+    }
+    let mut unresolved = Vec::new();
+    let mut owners = std::collections::HashMap::new();
+    let mut estimated_rows = 0_i64;
+    for (pk, owner, gap, estimate) in candidates {
+        if logical && gap.is_some_and(|range| covered(&sessions, owner, range)) {
+            continue;
         }
         unresolved.push(pk);
+        if owner != pk {
+            owners.insert(pk, owner);
+        }
         // Even a pending session's old count can inform the plan. It
         // never supplies an answer or rules a message in or out.
         estimated_rows = estimated_rows.saturating_add(estimate.unwrap_or_default());
@@ -287,9 +325,10 @@ fn session_days(
                 "SELECT m.pk FROM message m INDEXED BY message_time WHERE {}",
                 time.join(" AND ")
             );
-            let limit = (estimated_rows / 2).min(262_144);
+            // A broad week can contain hundreds of thousands of messages.
+            // Reject it after a small fixed probe, even for long sessions.
             let wide: bool = conn.query_row(
-                &format!("SELECT EXISTS({timed} LIMIT 1 OFFSET {limit})"),
+                &format!("SELECT EXISTS({timed} LIMIT 1 OFFSET 512)"),
                 rusqlite::params_from_iter(bindings.iter()),
                 |row| row.get(0),
             )?;
@@ -311,22 +350,13 @@ fn session_days(
             sessions
                 .entry(crate::calendar::date(day, at)?)
                 .or_default()
-                .insert(pk);
+                .insert(owners.get(&pk).copied().unwrap_or(pk));
         }
     }
-    let mut counts = BTreeMap::new();
-    if logical {
-        for (d, s) in sessions {
-            let logical: std::collections::HashSet<_> =
-                s.iter().filter_map(|pk| roots.get(pk)).collect();
-            counts.insert(d, logical.len() as i64);
-        }
-    } else {
-        for (d, s) in sessions {
-            counts.insert(d, s.len() as i64);
-        }
-    }
-    Ok(counts)
+    Ok(sessions
+        .into_iter()
+        .map(|(date, seen)| (date, seen.len() as i64))
+        .collect())
 }
 
 /// A daily series of `metric` (one of [`DAILY_METRICS`]) over logical
