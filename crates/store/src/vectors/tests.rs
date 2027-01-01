@@ -819,6 +819,7 @@ fn similar_scores_only_the_selected_rows_vectors() {
             let f = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
             let similarity = loaded_similarity(&f, &unit(&[1.0, 0.0]));
             let ids = ranked_ids(&f, text, &similarity);
+            assert!(similarity.allocated_scores() <= 512);
             // Rows without a vector follow the ranked ones, so a messages
             // answer lists all of session 3's messages, its vectored one first.
             if text.starts_with("sessions") {
@@ -1475,7 +1476,7 @@ fn paged(
         let reader = pool.reader().unwrap();
         let loaded = loaded_similarity(f, &[1.0, 0.0]);
         let similarity = match &pin {
-            Some(pin) => Arc::new(loaded.pinned(pin).unwrap()),
+            Some(pin) => Arc::new(loaded.pinned(&reader, pin).unwrap().unwrap()),
             None => {
                 pin = Some(loaded.pin());
                 loaded
@@ -1690,6 +1691,7 @@ fn counting_a_ranked_selection_scores_nothing() {
     // 90 messages; the answers have vectors (one text shared by three).
     assert_eq!(counted, (90, 60));
     assert_eq!(similarity.vectors_scored(), 0);
+    assert_eq!(similarity.allocated_scores(), 0);
 }
 
 /// More records than one thread takes at a time: each is scored once, the
@@ -1722,6 +1724,7 @@ fn records_scored_on_several_threads_are_each_scored_once() {
     )
     .unwrap();
     let similarity = Arc::new(loaded).similarity(&[1.0, 0.0]).unwrap();
+    assert_eq!(similarity.allocated_scores(), 0);
     let left = std::cell::Cell::new(1);
     let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
         0 => Err(StoreError::ReadDeadlineExceeded),
@@ -1732,6 +1735,7 @@ fn records_scored_on_several_threads_are_each_scored_once() {
         let best = similarity.best_texts(1, &|| Ok(())).unwrap();
         assert_eq!(*best.texts[0].0, nearest.to_be_bytes());
         assert_eq!(similarity.vectors_scored(), records as usize);
+        assert_eq!(similarity.allocated_scores(), records as usize);
     }
 }
 
@@ -2016,7 +2020,9 @@ fn stored_seeds_rank_each_grain_without_a_provider() {
         let near = |text: &str| {
             let item = polylogue_query::selection::stored_seed(text).unwrap();
             loaded
-                .similar_to_item(&reader, &item, loaded.through())
+                .space
+                .stored_seed(&reader, &item, loaded.through())?
+                .rank(&loaded)
                 .map(Arc::new)
         };
         program.ranking(&reader, Some(&near)).unwrap();
@@ -2092,11 +2098,51 @@ fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
     let seed = Reference::Session(sid("root"));
     let (near, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
         loaded
-            .similar_to_item(&reader, &seed, loaded.through())
+            .space
+            .stored_seed(&reader, &seed, loaded.through())
+            .unwrap()
+            .rank(&loaded)
             .unwrap()
     });
     let store = reader.vectors().unwrap();
     let hash = blake3::hash(b"child");
     assert_eq!(near.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
+    assert!(near.pinned(&reader, "2").unwrap().is_none());
+    let pin = near.pin();
+    drop(store);
+    drop(reader);
+    pool.reader()
+        .unwrap()
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &[Vector {
+                text_hash: blake3::hash(b"root").as_bytes().to_vec(),
+                chunk: 0,
+                values: vec![0., 1.],
+            }],
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let newer = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let changed = newer
+        .space
+        .stored_seed(&reader, &seed, newer.through())
+        .unwrap()
+        .rank(&newer)
+        .unwrap();
+    let continued = changed.pinned(&reader, &pin).unwrap().unwrap();
+    let store = reader.vectors().unwrap();
+    assert!(changed.of(&store, hash.as_bytes()).unwrap().unwrap() < 0.8);
+    assert_eq!(continued.pin(), pin);
+    assert_eq!(continued.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
+    assert_eq!(
+        continued
+            .of(&store, blake3::hash(b"root").as_bytes())
+            .unwrap(),
+        None
+    );
     assert!(steps < 512, "{steps} steps for two blocks");
 }

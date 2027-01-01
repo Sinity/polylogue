@@ -44,6 +44,7 @@ pub(super) fn operation_versions(
 /// names none: later pages keep that unranked order even after the provider
 /// recovers, instead of moving newly scored rows before the cursor.
 pub(super) fn pin_ranking(
+    reader: &polylogue_store::Reader<'_>,
     context: &mut CursorContext,
     similarity: &mut Option<std::sync::Arc<Similarity>>,
 ) -> Result<(), Failure> {
@@ -53,9 +54,10 @@ pub(super) fn pin_ranking(
     // Later pages rank the vectors the first page ranked, however many
     // the fill has stored since.
     match context.versions.get("vectors_through") {
+        Some(pin) if pin == &similarity.pin() => {}
         Some(pin) => {
             *similarity = similarity
-                .pinned(pin)
+                .pinned(reader, pin)?
                 .map(std::sync::Arc::new)
                 .ok_or_else(|| {
                     Failure::stale_cursor("the cursor names no vectors of this ranking")

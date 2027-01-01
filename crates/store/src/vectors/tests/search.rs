@@ -158,8 +158,6 @@ fn an_older_snapshot_ranks_by_its_own_rows() {
         let near = set.similarity_through(&[1., 0.], last).unwrap();
         let best = near.best_texts(9, &|| Ok(())).unwrap();
         assert_eq!(best.texts.len(), 2);
-        assert!(near.pinned(&last.to_string()).is_none());
-        assert_eq!(near.pinned(&near.pin()).unwrap().pin(), near.pin());
         assert!(!near.has_vector(&[3; 32]));
         [1, 2, 3].map(|hash| near.of(&older, &[hash; 32]).unwrap())
     };
