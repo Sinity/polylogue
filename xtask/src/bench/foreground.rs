@@ -33,7 +33,8 @@ impl Load {
 
     /// Only a completed fill requests one last observation of missing milestones.
     pub fn finish_fill(self) -> Result<Vec<ReadTiming>, String> {
-        let _ = self.stop.send(());
+        // There is no receiver at zero load. A worker panic is reported by the join.
+        self.stop.send(()).ok();
         self.finish()
     }
 
