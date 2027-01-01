@@ -359,3 +359,68 @@ fn settlement_probes_only_its_stub_and_links_share_one_copy_scan() {
     affected.push(a);
     assert_eq!(origins(&affected).0, one);
 }
+
+#[test]
+fn a_delayed_result_seeks_the_copied_call_without_walking_the_original() {
+    use crate::fixture::writer::{WriterArchive, bash, link, prose};
+    use polylogue_model::{Block, LinkKind};
+    let mut w = WriterArchive::new();
+    let mut origin = bash("a", 1, 1000, "original", true, "done");
+    let result = origin.pop().unwrap();
+    origin[0].blocks.push(Block::Text {
+        text: "original".into(),
+    });
+    let mut copy = bash("b", 1, 1000, "copy", true, "unused").remove(0);
+    copy.id = origin[0].id.clone();
+    copy.blocks.push(Block::Text {
+        text: "copy".into(),
+    });
+    w.write("a", origin);
+    w.links
+        .push(link(LinkKind::Fork, "claude-code:a", "claude-code:b"));
+    w.write("b", vec![copy]);
+    w.write("c", bash("c", 1, 1000, "same call ID", true, "other"));
+    let a = w.session_pk("claude-code:a");
+    let b = w.session_pk("claude-code:b");
+    let c = w.session_pk("claude-code:c");
+    let db = Connection::open(w.archive.index_db()).unwrap();
+    let probe = || {
+        let mut calls = BTreeSet::from([(a, "t1".to_owned()), (c, "t2".to_owned())]);
+        let (_, steps) = crate::fixture::steps(&db, |tx| {
+            super::include_copied_calls(tx, &mut calls).unwrap();
+        });
+        assert_eq!(
+            calls,
+            BTreeSet::from([
+                (a, "t1".to_owned()),
+                (b, "t1".to_owned()),
+                (c, "t2".to_owned())
+            ])
+        );
+        steps
+    };
+    let mut unrelated = BTreeSet::from([(c, "t1".to_owned())]);
+    super::include_copied_calls(&db, &mut unrelated).unwrap();
+    assert_eq!(unrelated.len(), 1);
+    let small = probe();
+    w.write(
+        "a",
+        (0..1024)
+            .flat_map(|i| prose("a", i, 2000 + i64::from(i), "later"))
+            .collect(),
+    );
+    let large = probe();
+    assert!(large <= small + 100, "{small} to {large}");
+    let paired = "SELECT result_message_id FROM tool_call t
+                  JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+                  WHERE m.copy_of IS NOT NULL";
+    assert_eq!(
+        w.rows(paired),
+        [serde_json::json!({"result_message_id":null})]
+    );
+    w.write("a", vec![result]);
+    assert_eq!(
+        w.rows(paired),
+        [serde_json::json!({"result_message_id":"claude-code:a-r1"})]
+    );
+}
