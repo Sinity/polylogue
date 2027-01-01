@@ -5,6 +5,7 @@
 use super::{Connection, EndStateVersion, EndStates, Key, ReplayData, Result, version};
 use crate::index::file::with_suffix;
 use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const SUFFIX: &str = "-timing-1";
@@ -76,7 +77,13 @@ impl EndStates {
     }
 
     fn load(db: &Connection, path: &Path) -> Option<Self> {
-        let file = std::fs::File::open(path).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(path)
+            .ok()?;
         std::fs::remove_file(path).ok()?;
         let mut decoded = zstd::Decoder::new(file).ok()?.take(MAX_JSON);
         // Read to EOF, including the frame checksum. A size limit masquerades
@@ -104,8 +111,14 @@ impl EndStates {
 }
 
 fn write(path: &Path, position: Cut, inputs: Vec<(i64, i64, &ReplayData)>) -> Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(path.parent().expect("index directory"))?;
-    let mut encoder = zstd::Encoder::new(staged.as_file_mut(), 1)?;
+    // Only the writer touches this file. A stop interrupted before finish
+    // leaves one incomplete frame for the next writer to discard.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(with_suffix(path, SUFFIX))?;
+    let mut encoder = zstd::Encoder::new(file, 1)?;
     encoder.include_checksum(true)?;
     {
         let mut out = BufWriter::new(&mut encoder);
@@ -113,9 +126,6 @@ fn write(path: &Path, position: Cut, inputs: Vec<(i64, i64, &ReplayData)>) -> Re
         out.flush()?;
     }
     encoder.finish()?;
-    staged
-        .persist(with_suffix(path, SUFFIX))
-        .map_err(|e| e.error)?;
     Ok(())
 }
 
