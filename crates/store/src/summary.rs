@@ -43,7 +43,9 @@ pub(crate) mod unread_fill;
 pub(crate) mod values;
 pub(crate) mod work;
 
-pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
+pub(crate) use active_path::{
+    PathChange, is_marker as is_path_marker, read_elsewhere as path_read_elsewhere,
+};
 pub(crate) use ordered::Key;
 #[cfg(any(test, feature = "fixture"))]
 pub use ordered::rows_summarized;
@@ -308,7 +310,7 @@ pub(crate) fn publish_transcript(
     pk: i64,
     mut from: Key,
     check_duplicates: bool,
-    check_path: bool,
+    path: Option<PathChange>,
     projected: &mut lines::ProjectedEntries,
     mut lower_fold: impl FnMut(i64, Key),
 ) -> Result<()> {
@@ -319,8 +321,10 @@ pub(crate) fn publish_transcript(
     } else {
         Vec::new()
     };
-    let active_path = if check_path || from.is_start() {
+    let active_path = if from.is_start() {
         active_path::publish(tx, pk)?
+    } else if let Some(change) = path {
+        change.publish(tx, pk)?
     } else {
         Vec::new()
     };

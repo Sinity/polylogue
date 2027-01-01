@@ -593,3 +593,44 @@ fn repeated_messages_in_an_append_keep_both_statements() {
         assert_eq!(row["claims"], if repeated.contains(&n) { 2 } else { 1 });
     }
 }
+
+#[test]
+fn advancing_the_leaf_classifies_siblings_and_can_switch_branches() {
+    let mut w = WriterArchive::new();
+    let mut previous = None;
+    let mut append = |messages: Vec<Message>, at: i64, expected: &[i64]| {
+        let leaf = messages.last().unwrap().id.to_string();
+        w.events
+            .push(event(SESSION, "active_leaf", at, Some(&leaf)));
+        w.write("s", messages);
+        let marks = w.rows("SELECT on_active_path FROM message ORDER BY session_order");
+        assert_eq!(
+            marks
+                .iter()
+                .map(|m| m["on_active_path"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    append(
+        turn(Shape::Events, "s", 0, 1000, &mut previous),
+        1002,
+        &[1, 1],
+    );
+    let mut branch = previous.clone();
+    append(
+        turn(Shape::Events, "s", 1, 2000, &mut previous),
+        2002,
+        &[1, 1, 1, 1],
+    );
+    // The chosen leaf extends the current path, but the same append
+    // introduced another branch. Those messages must be marked off.
+    let mut both = turn(Shape::Events, "s", 2, 3000, &mut branch);
+    both.extend(turn(Shape::Events, "s", 3, 4000, &mut previous));
+    append(both, 4002, &[1, 1, 1, 1, 0, 0, 1, 1]);
+    append(
+        turn(Shape::Events, "s", 4, 5000, &mut branch),
+        5002,
+        &[1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
+    );
+}

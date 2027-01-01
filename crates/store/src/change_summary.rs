@@ -4,8 +4,8 @@
 //! published with its transcript and marked pending for delayed summaries
 //! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
 //! transaction and is never stored.
-use crate::summary::Key;
 use crate::summary::lines::ProjectedEntries;
+use crate::summary::{Key, PathChange};
 use crate::{ConnExt as _, Result};
 use polylogue_model::read::IndexEntry;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -398,7 +398,7 @@ impl ChangeSummary {
         }
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
-        let mut active_path = BTreeSet::new();
+        let mut active_path = BTreeMap::<i64, PathChange>::new();
         let mut walked_through = BTreeSet::<String>::new();
         let lower_bound = |bounds: &mut BTreeMap<i64, Key>, session, key| {
             let held = bounds.entry(session).or_insert_with(Key::past_every_row);
@@ -445,17 +445,26 @@ impl ChangeSummary {
                 .optional()?;
             let old_parent = before.as_ref().map(MessagePosition::parent);
             let new_parent = after.as_ref().map(MessagePosition::parent);
+            let before_id = before.as_ref().and_then(|b| b.key.message_id());
+            let after_id = after.as_ref().and_then(|m| m.key.message_id());
             // A Hermes marker leaves a snapshot-only message unclassified.
             // Equal bodies and unchanged parents can still switch source.
             if old_parent != new_parent
+                || before_id != after_id
                 || before.as_ref().map(|m| m.statement) != after.as_ref().map(|m| m.statement)
             {
-                active_path.extend(old_parent.into_iter().chain(new_parent).map(|(pk, _)| pk));
+                if before.is_none() {
+                    if let Some((session, _)) = new_parent {
+                        active_path.entry(session).or_default().insert_message();
+                    }
+                } else {
+                    for (session, _) in old_parent.into_iter().chain(new_parent) {
+                        active_path.insert(session, PathChange::Walk);
+                    }
+                }
             }
             // Another session's walk reads a row by its ID: a row that
             // arrives, goes, moves, takes another parent or another name.
-            let before_id = before.as_ref().and_then(|b| b.key.message_id());
-            let after_id = after.as_ref().and_then(|m| m.key.message_id());
             if old_parent != new_parent || before_id != after_id {
                 for id in before_id.into_iter().chain(after_id) {
                     walked_through.insert(id.to_owned());
@@ -491,7 +500,7 @@ impl ChangeSummary {
         // found new above.
         for (session, key) in &changed.inserted {
             duplicates.insert(*session);
-            active_path.insert(*session);
+            active_path.entry(*session).or_default().insert_message();
             lower(*session, key.clone());
             if let Some(id) = key.message_id() {
                 walked_through.insert(id.to_owned());
@@ -501,7 +510,7 @@ impl ChangeSummary {
         // its own rows, or ended where one now arrives, is walked again.
         for id in &walked_through {
             for session in crate::summary::path_read_elsewhere(conn, id)? {
-                active_path.insert(session);
+                active_path.insert(session, PathChange::Walk);
                 lower(session, Key::past_every_row());
             }
         }
@@ -511,7 +520,10 @@ impl ChangeSummary {
         for (session, key, path_marker) in &changed.inserted_events {
             lower(*session, key.clone());
             if *path_marker {
-                active_path.insert(*session);
+                active_path
+                    .entry(*session)
+                    .or_default()
+                    .insert_marker(key.id());
             }
         }
         for (&pk, before) in &changed.events {
@@ -519,7 +531,7 @@ impl ChangeSummary {
             for position in before.iter().chain(&after) {
                 lower(position.session, position.key.clone());
                 if position.path_marker {
-                    active_path.insert(position.session);
+                    active_path.insert(position.session, PathChange::Walk);
                 }
             }
         }
@@ -538,7 +550,7 @@ impl ChangeSummary {
                 session,
                 from,
                 duplicates.contains(&session),
-                active_path.contains(&session),
+                active_path.remove(&session),
                 &mut changed.projected,
                 |pk, key| lower_bound(&mut folds, pk, key),
             )?;

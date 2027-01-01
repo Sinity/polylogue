@@ -15,7 +15,7 @@
 //! marks it writes belong to the same row transaction.
 
 use crate::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 pub(crate) fn is_marker(kind: &str) -> bool {
     matches!(
@@ -24,10 +24,158 @@ pub(crate) fn is_marker(kind: &str) -> bool {
     )
 }
 
+type Mark = (i64, Option<i64>);
+
+/// Only insertions can extend a previously published path. Replacements,
+/// withdrawals and dependencies outside the session need the general walk.
+pub(crate) enum PathChange {
+    Inserts {
+        messages: usize,
+        marker: Option<String>,
+    },
+    Walk,
+}
+
+impl Default for PathChange {
+    fn default() -> Self {
+        Self::Inserts {
+            messages: 0,
+            marker: None,
+        }
+    }
+}
+
+impl PathChange {
+    pub(crate) fn insert_message(&mut self) {
+        if let Self::Inserts { messages, .. } = self {
+            *messages += 1;
+        }
+    }
+
+    pub(crate) fn insert_marker(&mut self, id: &str) {
+        if let Self::Inserts { marker, .. } = self
+            && marker.replace(id.to_owned()).is_some()
+        {
+            *self = Self::Walk;
+        }
+    }
+
+    pub(super) fn publish(self, conn: &Connection, session: i64) -> Result<Vec<Mark>> {
+        if let Self::Inserts {
+            messages,
+            marker: Some(marker),
+        } = self
+            && let Some(moved) = extension(conn, session, &marker, messages)?
+        {
+            set_marks(conn, &moved)?;
+            return Ok(moved);
+        }
+        publish(conn, session)
+    }
+}
+
+/// Prove both winners from record order. Without aliases, the two ends of
+/// the marker source index bound every possible statement of this session.
+/// One chain has one revision rank. Exclude Hermes, whose snapshot rows
+/// can remain NULL even with a known leaf, and walks with external edges.
+fn extension(
+    conn: &Connection,
+    session: i64,
+    marker: &str,
+    inserted: usize,
+) -> Result<Option<Vec<Mark>>> {
+    let single: bool = conn.prepare_cached(
+        "SELECT NOT EXISTS(SELECT 1 FROM session_alias WHERE session_id=s.id)
+         AND NOT EXISTS(SELECT 1 FROM active_path_elsewhere WHERE session_pk=s.pk)
+         AND EXISTS (
+           SELECT 1 FROM (
+             SELECT input_pk, chain FROM event_parse INDEXED BY event_marker_source
+             WHERE session_id=s.id AND kind IN ('active_leaf','active_path_empty','active_path_unknown')
+             ORDER BY input_pk, chain LIMIT 1
+           ) first JOIN input_key i ON i.pk=first.input_pk
+           WHERE i.origin <> 'hermes' AND (first.input_pk,first.chain) = (
+             SELECT input_pk, chain FROM event_parse INDEXED BY event_marker_source
+             WHERE session_id=s.id AND kind IN ('active_leaf','active_path_empty','active_path_unknown')
+             ORDER BY input_pk DESC, chain DESC LIMIT 1
+           ))
+         FROM session s WHERE s.pk=?1"
+    )?.query_row([session], |r| r.get(0))?;
+    if !single {
+        return Ok(None);
+    }
+    // A tie or an intervening non-leaf needs the full selection rule.
+    let mut latest = conn.prepare_cached(
+        "SELECT id,position,CASE WHEN kind='active_leaf' THEN after_message_id END
+         FROM event INDEXED BY event_session WHERE session_pk=?1 ORDER BY position DESC LIMIT 3",
+    )?;
+    let mut rows = latest.query([session])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (id, position, leaf): (String, i64, Option<String>) = row.try_into()?;
+    let Some(mut next) = leaf.filter(|_| id == marker) else {
+        return Ok(None);
+    };
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (_, old_position, previous): (String, i64, Option<String>) = row.try_into()?;
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    if old_position >= position
+        || rows.next()?.map(|r| r.get::<_, i64>(1)).transpose()? == Some(old_position)
+    {
+        return Ok(None);
+    }
+
+    // Every old row was classified. Reach the old leaf through only new
+    // or inactive rows, and account for every insertion before writing.
+    let mut read = conn.prepare_cached(
+        "SELECT pk,parent_id,on_active_path FROM message WHERE session_pk=?1 AND id=?2",
+    )?;
+    let mut moved = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut unmarked = 0;
+    loop {
+        let Some((pk, parent, mark)) = read
+            .query_row(rusqlite::params![session, next], |r| {
+                <(i64, Option<String>, Option<i64>)>::try_from(r)
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if next == previous {
+            return Ok((mark == Some(1) && unmarked == inserted).then_some(moved));
+        }
+        if mark == Some(1) || !visited.insert(pk) {
+            return Ok(None);
+        }
+        unmarked += usize::from(mark.is_none());
+        moved.push((pk, Some(1)));
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        next = parent;
+    }
+}
+
+fn set_marks(conn: &Connection, moved: &[Mark]) -> Result<()> {
+    if !moved.is_empty() {
+        let mut set =
+            conn.prepare_cached("UPDATE message SET on_active_path = ?2 WHERE pk = ?1")?;
+        for (pk, place) in moved {
+            set.execute(rusqlite::params![pk, place])?;
+        }
+    }
+    Ok(())
+}
+
 /// The walk of one session. A session with no path marker, no message placed
 /// by one and nothing read by an earlier walk, as every live session is, is
 /// answered by three index probes.
-pub(super) fn publish(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>> {
+pub(super) fn publish(conn: &Connection, session_pk: i64) -> Result<Vec<Mark>> {
     let placed: bool = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM event INDEXED BY event_path_marker WHERE session_pk = ?1
@@ -96,13 +244,7 @@ pub(super) fn publish(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Op
             _ => unreachable!("each row is a moved mark or an ID read elsewhere"),
         }
     }
-    if !moved.is_empty() {
-        let mut set =
-            conn.prepare_cached("UPDATE message SET on_active_path = ?2 WHERE pk = ?1")?;
-        for (pk, place) in &moved {
-            set.execute(rusqlite::params![pk, place])?;
-        }
-    }
+    set_marks(conn, &moved)?;
     conn.prepare_cached("DELETE FROM active_path_elsewhere WHERE session_pk = ?1")?
         .execute([session_pk])?;
     if !elsewhere.is_empty() {
