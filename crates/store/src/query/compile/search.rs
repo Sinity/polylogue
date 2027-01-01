@@ -207,6 +207,7 @@ impl Compiler<'_> {
         &self,
         scope: &RowContext,
         leg: &ranking::FullTextPart,
+        source: Option<&units::HitSource>,
         search_scope: Option<&SearchScope>,
         keys: impl Fn(&str, Option<&str>, Option<&str>) -> String,
     ) -> TextSearch {
@@ -227,16 +228,15 @@ impl Compiler<'_> {
             "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
              ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_rank"
         );
-        if scope.unit == Unit::Messages
+        if let Some(source) = source
             && leg.prose.is_some()
-            && search_scope.is_none_or(|scope| scope.recent.is_none())
         {
-            // Every prose hit of a message has its source time. An output
-            // text, in contrast, can expand to messages at different times.
+            // The chosen hit supplies the tie time even for a parent session
+            // matched through a child. Output texts have no single timestamp.
             boundary.push_str(&format!(
-                ", CASE WHEN {input}>=0 THEN {}.at > (SELECT at FROM {prefix}
+                ", CASE WHEN {input}>=0 THEN {} > (SELECT at FROM {prefix}
                  ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_older",
-                scope.a.m
+                source.at
             ));
         }
         TextSearch {

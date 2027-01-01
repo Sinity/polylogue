@@ -1314,7 +1314,7 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         // A full ranking has no unseen text at its boundary.
         for row in &mut whole {
             row["_next_rank"] = serde_json::Value::Null;
-            if query.starts_with("messages") && !output && plan != SearchDriver::Recency {
+            if !output && !query.contains(" | sort") {
                 row["_next_older"] = serde_json::Value::Null;
             }
         }
@@ -2533,4 +2533,42 @@ fn ranked_prose_can_finish_inside_a_score_tie_only_with_an_older_boundary() {
     page.page_size = 133;
     let all = reader.query_rows(&full).unwrap();
     assert_eq!(result(&pages(&reader, &page)), result(&all));
+}
+
+#[test]
+fn ranked_sessions_use_the_chosen_hit_time_to_bound_equal_scores() {
+    let mut f = WriterArchive::new();
+    many_sessions(&mut f, "/work", 256, 20000000, |session, n, at| {
+        vec![
+            search_message(
+                session,
+                &format!("test:match-{n}"),
+                Some(at),
+                "needle",
+                false,
+            ),
+            search_message(
+                session,
+                &format!("test:other-{n}"),
+                Some(42000000 - at),
+                "other",
+                false,
+            ),
+        ]
+    });
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut page = crate::query::compile("needle", &options_for_search()).unwrap();
+    page.page_size = 20;
+    let mut full = page.clone();
+    assert!(full.statements.search.take().is_some());
+    let (first, short_steps) = counted(&reader, || reader.query_page(&page, None).unwrap());
+    let (expected, full_steps) = counted(&reader, || reader.query_page(&full, None).unwrap());
+    assert_eq!(result(&first.rows), result(&expected.rows));
+    assert_eq!(first.rows[0]["id"], "test:many-255");
+    eprintln!("equal relevance session page: prefix {short_steps} vs full {full_steps}");
+    assert!(
+        short_steps < full_steps,
+        "prefix {short_steps} vs full {full_steps}"
+    );
 }
