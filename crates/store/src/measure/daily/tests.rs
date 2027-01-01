@@ -248,6 +248,7 @@ fn bounded_daily_fallback_intersects_only_a_small_recorded_window() {
     // the first week has an order hint outside that week.
     db.execute_batch(
         "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session;
+         UPDATE session SET message_count=1000000;
          UPDATE message SET attrs_json=json_object('detail',hex(zeroblob(192)));
          UPDATE message SET on_active_path=0 WHERE id='claude-code:long-p1';
          UPDATE message SET duplicate_of='claude-code:long-p0',duplicate_reason='capture'
@@ -295,4 +296,54 @@ fn bounded_daily_fallback_intersects_only_a_small_recorded_window() {
             assert!(steps * 2 < direct * 3, "{steps} vs {direct}");
         }
     }
+}
+
+#[test]
+fn a_selected_continuation_can_witness_a_gap_only_for_its_logical_session() {
+    use crate::fixture::writer::{WriterArchive, link, prose};
+    use polylogue_model::LinkKind;
+    const DAY: i64 = 86_400_000;
+    let utc = DaySetting::new(jiff::tz::TimeZone::UTC, jiff::civil::time(0, 0, 0, 0)).unwrap();
+    let mut w = WriterArchive::new();
+    let mut root = prose("root", 0, 0, "day one");
+    root.extend((1..1024).flat_map(|i| prose("root", i, 2 * DAY + i64::from(i), "day three")));
+    w.write("root", root);
+    w.links.push(link(
+        LinkKind::Continuation,
+        "claude-code:root",
+        "claude-code:next",
+    ));
+    let mut next = prose("next", 0, DAY, "day two");
+    next.extend(prose("next", 1, 2 * DAY, "day three"));
+    w.write("next", next);
+    w.writer.summarize().unwrap();
+    w.writer.stop();
+    let pk = w.session_pk("claude-code:root");
+    let run = |selection: &Selection<'_>, metric| {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let (series, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            daily(&reader, selection, metric, &utc).unwrap()
+        });
+        let counts: Vec<_> = series.days.into_iter().map(|(_, count)| count).collect();
+        (counts, steps, reader.take_page_reads().unwrap())
+    };
+    let all = Selection::default();
+    let (logical, fast, pages) = run(&all, "sessions");
+    assert_eq!(logical, [1, 1, 1]);
+    assert_eq!(run(&all, "physical_sessions").0, [1, 1, 2]);
+    assert_eq!(run(&Selection::one(pk), "sessions").0, [1, 0, 1]);
+    // The pending root no longer has a trusted range. It must still be
+    // read, even when the other part has a current summary.
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute(
+        "INSERT INTO summary_pending(session_pk,from_order) VALUES (?1,X'')",
+        [pk],
+    )
+    .unwrap();
+    let (raw, direct, reads) = run(&all, "sessions");
+    assert_eq!(raw, logical);
+    eprintln!("shared day witnesses {fast} steps/{pages} pages, raw {direct} steps/{reads} pages");
+    assert!(fast * 4 < direct && pages < reads);
 }
