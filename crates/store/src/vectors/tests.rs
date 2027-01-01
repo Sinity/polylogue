@@ -1476,7 +1476,7 @@ fn paged(
         let reader = pool.reader().unwrap();
         let loaded = loaded_similarity(f, &[1.0, 0.0]);
         let similarity = match &pin {
-            Some(pin) => Arc::new(loaded.pinned(pin).unwrap()),
+            Some(pin) => Arc::new(loaded.pinned(&reader, pin).unwrap().unwrap()),
             None => {
                 pin = Some(loaded.pin());
                 loaded
@@ -2102,5 +2102,39 @@ fn a_session_seed_reads_just_its_own_and_descendant_blocks() {
     let store = reader.vectors().unwrap();
     let hash = blake3::hash(b"child");
     assert_eq!(near.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
+    assert!(near.pinned(&reader, "2").unwrap().is_none());
+    let pin = near.pin();
+    drop(store);
+    drop(reader);
+    pool.reader()
+        .unwrap()
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &[Vector {
+                text_hash: blake3::hash(b"root").as_bytes().to_vec(),
+                chunk: 0,
+                values: vec![0., 1.],
+            }],
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let newer = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let changed = newer
+        .similar_to_item(&reader, &seed, newer.through())
+        .unwrap();
+    let continued = changed.pinned(&reader, &pin).unwrap().unwrap();
+    let store = reader.vectors().unwrap();
+    assert!(changed.of(&store, hash.as_bytes()).unwrap().unwrap() < 0.8);
+    assert_eq!(continued.pin(), pin);
+    assert_eq!(continued.of(&store, hash.as_bytes()).unwrap(), Some(1.0));
+    assert_eq!(
+        continued
+            .of(&store, blake3::hash(b"root").as_bytes())
+            .unwrap(),
+        None
+    );
     assert!(steps < 512, "{steps} steps for two blocks");
 }

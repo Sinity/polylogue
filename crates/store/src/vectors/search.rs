@@ -188,6 +188,7 @@ impl LoadedVectors {
         Ok(Similarity {
             loaded: Arc::clone(self),
             query: query.to_vec(),
+            seed: None,
             compact: bounds::query(query),
             seen,
             scores: (0..seen.div_ceil(SCORE_PAGE))
@@ -222,6 +223,7 @@ struct Score {
 pub struct Similarity {
     loaded: Arc<LoadedVectors>,
     query: Vec<f32>,
+    seed: Option<polylogue_model::Reference>,
     compact: bounds::Quantized<i16>,
     seen: usize,
     scores: Vec<OnceLock<Box<[Score]>>>,
@@ -325,18 +327,27 @@ impl Similarity {
 
     /// This ranking over the vectors `pin` names, as the page that recorded
     /// it ranked; `None` when `pin` is not one.
-    pub fn pinned(&self, pin: &str) -> Option<Self> {
-        let through: i64 = pin.strip_prefix("f32:")?.parse().ok()?;
+    pub fn pinned(&self, reader: &Reader<'_>, pin: &str) -> Result<Option<Self>> {
+        let Some(through) = pin.strip_prefix("f32:").and_then(|n| n.parse::<i64>().ok()) else {
+            return Ok(None);
+        };
         // Row IDs are never reused, so a pin above every loaded row names
         // vectors this store never held (a store restored from an older
         // copy, which reuses them).
-        if through > self.through {
-            return None;
+        if through < 0 || through > self.through {
+            return Ok(None);
         }
         if self.query.is_empty() {
-            return Some(Self::unknown());
+            return Ok(Some(Self::unknown()));
         }
-        self.loaded.similarity_through(&self.query, through).ok()
+        // A later fill can add chunks to the seed itself. Pin both sides
+        // of the dot product before comparing against the cursor's score.
+        if let Some(seed) = &self.seed {
+            return self.loaded.similar_to_item(reader, seed, through).map(Some);
+        }
+        self.loaded
+            .similarity_through(&self.query, through)
+            .map(Some)
     }
 
     /// No text's similarity is known: a `similar:` ranking whose query
@@ -353,6 +364,7 @@ impl Similarity {
                 on_free: None,
             }),
             query: Vec::new(),
+            seed: None,
             compact: bounds::query(&[]),
             seen: 0,
             scores: Vec::new(),
@@ -747,6 +759,8 @@ impl LoadedVectors {
             .into_iter()
             .map(|v| (v / norm) as f32)
             .collect::<Vec<_>>();
-        self.similarity_through(&query, through)
+        let mut ranking = self.similarity_through(&query, through)?;
+        ranking.seed = Some(seed.clone());
+        Ok(ranking)
     }
 }

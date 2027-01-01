@@ -605,7 +605,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     let execute = || {
         let mut context = context;
         program.ranking(reader, ask.near)?;
-        page::pin_ranking(&mut context, &mut program.similarity).map_err(cursor_failure)?;
+        page::pin_ranking(reader, &mut context, &mut program.similarity).map_err(cursor_failure)?;
         let similarity = program.similarity.clone();
         let paging = page::Paging {
             seal: &seal,
