@@ -611,6 +611,42 @@ fn a_token_kind_without_a_rate_is_listed_with_its_reason() {
     assert_eq!(u.api_cost.unpriced_messages, 3);
     assert_eq!(u.unpriced_models, expected);
 }
+
+#[test]
+fn missing_counts_only_report_unknown_models_alongside_measured_responses() {
+    let mut w = WriterArchive::new();
+    let id = "codex:unpriced-mixed";
+    let measured = tokens(100, 0, None, 10);
+    let mut partial = measured.clone();
+    partial.output = None;
+    w.write_session(
+        session(id),
+        vec![
+            model_message(id, "codex:a", "missing-model", T0, &measured),
+            model_message(id, "codex:b", "missing-model", T0 + 1, &Usage::default()),
+            model_message(id, "codex:c", "missing-model", T0 + 2, &partial),
+            model_message(id, "codex:d", "gpt-6-luna", T0 + 3, &partial),
+        ],
+    );
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let expected = vec![super::UnpricedModel {
+        model: "missing-model".into(),
+        reason: Unpriced::UnknownModel,
+        count: 3,
+        newest_at: Some(T0 + 2),
+    }];
+    assert_eq!(super::unpriced_models_since(&r, T0).unwrap(), expected);
+    assert_eq!(
+        usage(&r, &Selection::default()).unwrap().unpriced_models,
+        expected
+    );
+    assert_eq!(
+        super::unpriced_models_since(&r, T0 + 1).unwrap()[0].count,
+        2
+    );
+}
+
 /// Hiding a session never changes a usage figure; the figures say
 /// a hidden session is included.
 #[test]

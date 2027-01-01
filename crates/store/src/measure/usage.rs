@@ -494,8 +494,8 @@ impl UnpricedTally {
 /// The unpriced responses of the messages `condition` selects (over
 /// `message m`), by model and reason. A response without token counts is
 /// unmeasured, and is counted only under a model the catalog does not know;
-/// those are counted in SQL, since most stored responses of some origins
-/// carry no counts.
+/// check that case before pricing. A second query for those responses
+/// would read the same time range and check shared-page ownership again.
 fn unpriced_responses(
     reader: &Reader<'_>,
     condition: &str,
@@ -504,34 +504,22 @@ fn unpriced_responses(
     let conn = reader.conn()?;
     let catalog = reader.archive().price_catalog();
     let mut tally = UnpricedTally::default();
-    let mut measured = conn.prepare(&format!(
+    let mut responses = conn.prepare(&format!(
         "SELECT m.model, m.at, {} FROM message m
-         WHERE m.input_tokens IS NOT NULL
-           AND m.output_tokens IS NOT NULL AND {condition}",
+         WHERE m.model IS NOT NULL AND {condition}",
         crate::cost::USAGE_COLUMNS
     ))?;
-    let mut rows = measured.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(row) = rows.next()? {
-        let model: Option<String> = row.get(0)?;
-        let at: Option<i64> = row.get(1)?;
-        let usage = crate::cost::usage_at(row, 2)?;
-        if let Err(reason) = catalog.price_response(model.as_deref(), at, &usage) {
-            tally.add(model.as_deref(), at, reason, 1);
-        }
-    }
-    let mut unmeasured = conn.prepare(&format!(
-        "SELECT m.model, count(*), max(m.at) FROM message m
-         WHERE {cost} IS NULL AND m.model IS NOT NULL
-           AND (m.input_tokens IS NULL OR m.output_tokens IS NULL) AND {condition}
-         GROUP BY m.model",
-        cost = crate::cost::COST
-    ))?;
-    let mut rows = unmeasured.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut rows = responses.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         let model: String = row.get(0)?;
-        if !catalog.knows(&model) {
-            let count = row.get::<_, i64>(1)? as u64;
-            tally.add(Some(&model), row.get(2)?, Unpriced::UnknownModel, count);
+        let at: Option<i64> = row.get(1)?;
+        let usage = crate::cost::usage_at(row, 2)?;
+        if usage.input.is_none() || usage.output.is_none() {
+            if !catalog.knows(&model) {
+                tally.add(Some(&model), at, Unpriced::UnknownModel, 1);
+            }
+        } else if let Err(reason) = catalog.price_response(Some(&model), at, &usage) {
+            tally.add(Some(&model), at, reason, 1);
         }
     }
     Ok(tally.models())
@@ -545,7 +533,7 @@ pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<Unpr
     unpriced_responses(
         reader,
         &format!(
-            "m.at >= ?1 AND m.model IS NOT NULL AND m.role = 'assistant'
+            "m.at >= ?1 AND m.role = 'assistant'
              AND m.written_by = 'model' AND {}",
             crate::session_sql::counted_once("m")
         ),
