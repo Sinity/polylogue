@@ -465,7 +465,10 @@ fn the_background_fill_embeds_what_arrives_while_calls_are_on() {
             vec![STORED_RIVER.to_owned()]
         )]
     );
+    // Filling the store does not load a search space into memory.
+    assert_eq!(daemon.daemon.warm.summary().vector_loads, 0);
     let ranked = crate::test_answers::ok(rows(&daemon, "messages where similar:river"));
+    assert_eq!(daemon.daemon.warm.summary().vector_loads, 1);
     assert_eq!(
         (ids(&ranked), ranked["unknown"]["similar"].clone()),
         (vec!["claude-code:u1"], json!(0))
