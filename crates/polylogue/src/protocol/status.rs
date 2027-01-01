@@ -32,7 +32,7 @@ pub struct Arguments {
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
     pub log: bool,
-    /// Include per-pattern capture counts, unread fields, readers, every thread, the parts of finished stages and progress log lines
+    /// Include the source inventory, all price gaps, running sessions, readers, threads, stage timings and progress logs
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
@@ -672,6 +672,13 @@ pub struct EmbeddingFill {
     pub texts_refused: u64,
     pub tokens_sent: u64,
     pub requests: u64,
+}
+
+impl EmbeddingFill {
+    /// A stopped fill is already a degraded reason in the headline.
+    pub(crate) fn stopped(&self) -> bool {
+        self.state == "stopped"
+    }
 }
 
 #[cfg(test)]

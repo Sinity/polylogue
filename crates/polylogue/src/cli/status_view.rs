@@ -45,7 +45,10 @@ pub(crate) struct View<'a> {
 /// The view of `status`: its headline as the daemon composed it, then the
 /// sections.
 pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
-    let problems: Vec<&String> = status.headline.problems.iter().collect();
+    let lead =
+        usize::from(status.headline.state == crate::protocol::status::HeadlineState::Problem);
+    let problems = status.headline.problems.iter().skip(lead);
+    let room = view.columns();
     let mut out = String::new();
     for (n, line) in header(status, view).iter().enumerate() {
         let label = if n == 0 {
@@ -54,21 +57,20 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             " ".repeat(LABEL)
         };
         out.push_str(&label);
-        out.push_str(&polylogue_render::cut(
-            line,
-            view.width.saturating_sub(LABEL),
-            true,
-        ));
+        if n == 0 {
+            out.push_str(
+                &polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", "")),
+            );
+        } else {
+            out.push_str(&polylogue_render::cut(line, room, true));
+        }
         out.push('\n');
     }
     let sections = [
         ("NOW", now(status, view)),
         (
             "PROBLEMS",
-            problems
-                .iter()
-                .map(|problem| view.warning(problem))
-                .collect(),
+            problems.map(|problem| view.warning(problem)).collect(),
         ),
         ("ARCHIVE", archive(status, view)),
         ("FILES", files(status, view)),
@@ -105,7 +107,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 })
                 .unwrap_or_default(),
         ),
-        ("FAULTS", capture_faults(status)),
+        ("FAULTS", capture_faults(status, view)),
         (
             "READERS",
             if view.details {
@@ -179,8 +181,10 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 && view.whole_log
             {
                 line.clone()
+            } else if matches!(label, "PROBLEMS" | "WRITES" | "FAULTS") {
+                polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", ""))
             } else {
-                polylogue_render::cut(line, view.width.saturating_sub(LABEL), true)
+                polylogue_render::cut(line, room, true)
             };
             out.push_str(&view.label(&padded));
             out.push_str(&value);
@@ -542,24 +546,33 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
     }
     let unpriced = &status.prices.unpriced_models;
     if !unpriced.is_empty() {
-        let models = unpriced
-            .iter()
-            .map(|m| {
-                format!(
-                    "{} ({}, {} responses{})",
-                    clean(&m.model),
-                    m.reason.words(),
-                    count_words(m.count),
-                    m.newest_at
-                        .map(|at| format!(", newest {}", view.time(at)))
-                        .unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut models: Vec<_> = unpriced.iter().collect();
+        models.sort_by_key(|m| std::cmp::Reverse(m.count));
+        let total = models.iter().map(|m| m.count).sum();
         lines.push(format!(
-            "responses of the last 7 days with unknown cost: {}",
-            models.join(", ")
+            "Unknown cost in the last 7 days: {} responses",
+            count_words(total)
         ));
+        for m in models
+            .iter()
+            .take(if view.details { models.len() } else { 3 })
+        {
+            lines.push(format!(
+                "  {} · {} responses · {}{}",
+                clean(&m.model),
+                count_words(m.count),
+                m.reason.words(),
+                m.newest_at
+                    .map(|at| format!(" · newest {}", view.time(at)))
+                    .unwrap_or_default()
+            ));
+        }
+        if !view.details && models.len() > 3 {
+            lines.push(format!(
+                "  {} more price gaps in `polylogue status --details`",
+                models.len() - 3
+            ));
+        }
     }
     if let Some(vectors) = &status.vectors {
         for key in &vectors.keys {
@@ -595,7 +608,9 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
             ));
         }
         lines.push(line);
-        if let Some(reason) = &embedding.reason {
+        if !embedding.stopped()
+            && let Some(reason) = &embedding.reason
+        {
             lines.push(format!(
                 "embedding {}: {}",
                 clean(&embedding.state),
@@ -726,6 +741,14 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
                 origins.push((&count.origin, count.count, Vec::new()));
             }
         }
+        origins.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
+        if !view.details && origins.len() > 3 {
+            lines.push(format!(
+                "  {} origins · largest three below · see --details",
+                origins.len()
+            ));
+            origins.truncate(3);
+        }
         for (origin, n, kinds) in origins {
             let first = format!("  {} {}", clean(origin), count_words(n));
             if kinds.is_empty() {
@@ -756,10 +779,7 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
     let failed =
         total(FileState::Failed) + total(FileState::Refused) + total(FileState::UnknownOrigin);
     if failed > 0 {
-        lines.push(view.warning_text(&format!(
-            "{} could not be parsed (PROBLEMS says why)",
-            count_words(failed)
-        )));
+        lines.push(view.warning_text(&format!("{} could not be parsed", count_words(failed))));
     }
     lines
 }
@@ -860,6 +880,9 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
     match running {
         RunningSessions::Measured { sessions, .. } if !sessions.is_empty() => {
             let mut lines = vec![running.line(view.now_ms)];
+            if !view.details {
+                return lines;
+            }
             for session in sessions {
                 use polylogue_model::live::LiveState;
                 let mark = match session.state {
@@ -948,6 +971,7 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     };
     let mut lines: Vec<String> = rules
         .iter()
+        .filter(|rule| view.details || rule.held.is_some())
         .map(|rule| {
             if let Some(hold) = &rule.held {
                 return view.warning(&format!(
@@ -1043,7 +1067,29 @@ fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
         return Vec::new();
     }
     let mut lines = vec!["Source coverage · provider history may be incomplete".into()];
-    for row in &status.origins {
+    let mut origins: Vec<_> = status.origins.iter().collect();
+    if !view.details && origins.len() > 3 {
+        let total = origins.len();
+        origins.sort_by_key(|row| {
+            (
+                row.failed == 0 && row.reason.is_none(),
+                std::cmp::Reverse(row.unrecognized),
+                std::cmp::Reverse(row.newest),
+            )
+        });
+        let affected = origins
+            .iter()
+            .take_while(|row| row.failed > 0 || row.reason.is_some())
+            .count();
+        origins.truncate(affected.max(3));
+        if origins.len() < total {
+            lines.push(format!(
+                "{} of {total} origins shown · failures first · see --details",
+                origins.len()
+            ));
+        }
+    }
+    for row in origins {
         let name = row.origin.as_str();
         let time = |at: Option<polylogue_model::Timestamp>| {
             at.map(|t| view.time(t.unix_ms()))
@@ -1128,7 +1174,22 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 format!("  {comparison}")
             });
         }
-        for problem in &contact.problems {
+        if !view.details && contact.problems.len() > 1 {
+            lines.push(format!(
+                "  {} recent extension problems, latest below · see --details",
+                contact.problems.len()
+            ));
+        }
+        let problems = if view.details {
+            contact.problems.as_slice()
+        } else {
+            contact
+                .problems
+                .iter()
+                .max_by_key(|problem| problem.at)
+                .map_or(&[][..], std::slice::from_ref)
+        };
+        for problem in problems {
             lines.push(format!(
                 "  {} · {}",
                 view.time(problem.at.unix_ms()),
@@ -1167,7 +1228,22 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         } else {
             walked
         }));
+        if !view.details {
+            lines.push(format!(
+                "{} watched roots · inventory in `polylogue status --details`",
+                coverage.roots.len()
+            ));
+        }
         for root in &coverage.roots {
+            if !view.details
+                && root.error.is_none()
+                && matches!(
+                    root.status,
+                    Accessibility::Accessible | Accessibility::Absent
+                )
+            {
+                continue;
+            }
             let collected = root.collected;
             let unrecognized = root.unrecognized;
             let mut ignored = std::collections::BTreeMap::<&str, u64>::new();
@@ -1268,28 +1344,35 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-fn capture_faults(status: &Answer) -> Vec<String> {
+fn capture_faults(status: &Answer, view: &View<'_>) -> Vec<String> {
     use polylogue_store::CaptureFaultCategory;
     let Some(store) = &status.store else {
         return Vec::new();
     };
-    store
-        .capture_faults
-        .iter()
-        .map(|fault| {
-            let category = match fault.category {
-                CaptureFaultCategory::UnreadableRecord => "unreadable records",
-                CaptureFaultCategory::FieldFault => "field faults",
-            };
-            format!(
-                "{} · {} {} · most often: {}",
-                clean(&fault.kind),
-                count_words(fault.count),
-                category,
-                clean(&fault.most_common_reason),
-            )
-        })
-        .collect()
+    let mut faults: Vec<_> = store.capture_faults.iter().collect();
+    let mut lines = Vec::new();
+    if !view.details && faults.len() > 3 {
+        faults.sort_by_key(|fault| std::cmp::Reverse(fault.count));
+        lines.push(format!(
+            "{} recorded faults · largest three groups · see --details",
+            count_words(faults.iter().map(|fault| fault.count).sum())
+        ));
+        faults.truncate(3);
+    }
+    lines.extend(faults.into_iter().map(|fault| {
+        let category = match fault.category {
+            CaptureFaultCategory::UnreadableRecord => "unreadable records",
+            CaptureFaultCategory::FieldFault => "field faults",
+        };
+        format!(
+            "{} · {} {} · most often: {}",
+            clean(&fault.kind),
+            count_words(fault.count),
+            category,
+            clean(&fault.most_common_reason),
+        )
+    }));
+    lines
 }
 
 fn unused(status: &Answer) -> Vec<String> {
@@ -1601,7 +1684,12 @@ impl View<'_> {
 
     /// The columns a section's value has beside the label.
     fn columns(&self) -> usize {
-        self.width.saturating_sub(LABEL)
+        let width = if self.width == usize::MAX && !self.details {
+            120
+        } else {
+            self.width
+        };
+        width.saturating_sub(LABEL)
     }
 
     /// The time of day to the minute for today, the date and time before.

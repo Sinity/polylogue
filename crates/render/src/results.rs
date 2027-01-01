@@ -364,6 +364,35 @@ fn display_width(text: &str) -> usize {
     display_clusters(text).map(|(_, width)| width).sum()
 }
 
+/// Break a terminal paragraph at spaces, or between graphemes for
+/// unbroken paths. ANSI styling does not consume columns.
+pub fn wrap_text(text: &str, width: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    let width = width.max(2);
+    loop {
+        let mut used = 0;
+        let mut space = None;
+        let mut split = None;
+        for (at, cells) in display_clusters(rest) {
+            if used > 0 && rest[at..].starts_with(' ') {
+                space = Some(at);
+            }
+            used += cells;
+            if used > width {
+                split = Some(space.unwrap_or(at));
+                break;
+            }
+        }
+        let Some(at) = split else {
+            lines.push(rest);
+            return lines;
+        };
+        lines.push(&rest[..at]);
+        rest = rest[at..].trim_start_matches(' ');
+    }
+}
+
 /// Move a field together when possible. A shell continuation keeps a long
 /// reference usable by copy and paste. Redirected fields stay intact.
 fn write_fields(out: &mut dyn Write, fields: &[String], width: Option<usize>) -> io::Result<()> {

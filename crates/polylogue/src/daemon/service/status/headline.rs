@@ -50,11 +50,11 @@ pub(crate) fn of(
     now_ms: i64,
 ) -> Headline {
     let figures = status.figures_from.words();
-    let problems: Vec<String> = reasons
+    let mut problems: Vec<String> = reasons
         .into_iter()
         .filter(|problem| Some(problem.as_str()) != figures)
         .collect();
-    let (state, mut words) = state(status, &problems);
+    let (state, mut words) = state(status, &mut problems);
     // Beside whatever else is said, on every client.
     if status.writes_held.is_some() {
         words.push_str(" · authored writes held");
@@ -86,7 +86,7 @@ pub(super) fn capture_stalled(stall: &polylogue_engine::CaptureStall, now_ms: i6
     )
 }
 
-fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
+fn state(status: &Answer, problems: &mut [String]) -> (HeadlineState, String) {
     // Every other figure is older than the stall: it is said before them.
     if status.loop_status.capture_stalled.is_some()
         && let Some(first) = problems.first()
@@ -100,13 +100,18 @@ fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
     // until someone changes the machine or the stored data leads both.
     if let Some(rebuilding) = rebuilding_words(status) {
         let hands = needs_hands(status);
-        return match (
-            problems.iter().find(|problem| hands.contains(problem)),
-            problems.first(),
-        ) {
-            (Some(first), _) => (HeadlineState::Problem, format!("{first} · {rebuilding}")),
-            (None, Some(first)) => (HeadlineState::Problem, format!("{rebuilding} · {first}")),
-            (None, None) => (HeadlineState::Working, rebuilding),
+        // Keep the advertised first problem first even when a later
+        // machine fault takes precedence during a rebuild.
+        if let Some(at) = problems.iter().position(|problem| hands.contains(problem)) {
+            problems[..=at].rotate_right(1);
+            return (
+                HeadlineState::Problem,
+                format!("{} · {rebuilding}", problems[0]),
+            );
+        }
+        return match problems.first() {
+            Some(first) => (HeadlineState::Problem, format!("{rebuilding} · {first}")),
+            None => (HeadlineState::Working, rebuilding),
         };
     }
     if let Some(first) = problems.first() {

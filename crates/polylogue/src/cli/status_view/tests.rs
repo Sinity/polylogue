@@ -496,7 +496,7 @@ NOW        filling search, newest first
     );
 }
 
-/// A failing source leads the headline and is listed under PROBLEMS.
+/// A failing source leads the headline exactly once.
 #[test]
 fn a_failing_source() {
     let mut status = answer();
@@ -506,15 +506,10 @@ fn a_failing_source() {
         "\
 polylogue  ⚠ /home/op/.codex/sessions: cannot be read
            daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices synthetic prices · /home/op/archive
-
-PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
 "
     );
     status.files = Some(files(&[("codex", FileState::Failed, 12)]));
-    assert!(
-        plain(&status, &[problem])
-            .contains("           12 could not be parsed (PROBLEMS says why)\n")
-    );
+    assert!(plain(&status, &[problem]).contains("           12 could not be parsed\n"));
 }
 
 /// A stage that has made no progress says so instead of an estimate, with
@@ -544,8 +539,6 @@ NOW        parsing stored files
            ############..................  40%  60,400 of 147,392 files · no progress for 14m
            last: /home/op/.codex/sessions/rollout.jsonl.zst
            86,992 codex files are stored but not parsed yet; they are being parsed now, newest first
-
-PROBLEMS   ⚠ parsing stored files: no progress for 14 min
 "
     );
 }
@@ -615,7 +608,14 @@ fn archived_text_is_escaped_in_the_view() {
         unusable: Vec::new(),
         held: Vec::new(),
     });
-    let text = plain(&status, &[]);
+    let text = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
     assert!(
         text.contains("RULES      \\x1b]0;title\\x07\\x7f · by operator · never fired\n"),
         "{text}"
@@ -1027,4 +1027,70 @@ fn status_separates_file_observations_from_indexed_activity() {
     ] {
         assert!(text.contains(expected), "{expected} in {text}");
     }
+}
+
+#[test]
+fn the_reason_survives_narrow_and_redirected_status_once() {
+    let mut status = answer();
+    let reason = format!(
+        "embedding stopped: {} startup credential unavailable",
+        "path/".repeat(34)
+    );
+    status.embedding = Some(crate::protocol::status::EmbeddingFill {
+        provider: "example".into(),
+        model: "vector".into(),
+        state: "stopped".into(),
+        reason: Some(reason.strip_prefix("embedding stopped: ").unwrap().into()),
+        spending: None,
+        vectors_stored: 0,
+        texts_refused: 0,
+        tokens_sent: 0,
+        requests: 0,
+    });
+    status.prices.unpriced_models = (1..=12)
+        .map(|count| polylogue_store::measure::UnpricedModel {
+            model: format!("example-{count:02}"),
+            reason: polylogue_model::price::Unpriced::UnknownModel,
+            count,
+            newest_at: None,
+        })
+        .collect();
+    let reasons = [reason, "capture unavailable".into()];
+    for width in [80, 120, usize::MAX] {
+        let text = render(
+            &status,
+            &reasons,
+            &View {
+                width,
+                ..view(TextStyle::Plain)
+            },
+        );
+        assert!(
+            text.lines().all(|l| l.chars().count() <= width.min(120)),
+            "{text}"
+        );
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            words.matches("startup credential unavailable").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(words.matches("capture unavailable").count(), 1);
+        assert!(
+            text.contains("78 responses")
+                && text.contains("example-12")
+                && !text.contains("example-09"),
+            "{text}"
+        );
+        assert!(text.contains("--details"));
+    }
+    let full = render(
+        &status,
+        &reasons,
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    assert!(full.contains("example-01"));
 }
