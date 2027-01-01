@@ -849,8 +849,8 @@ fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown()
         components: vec![
             polylogue_store::memory::Component {
                 name: "index writer page cache".into(),
-                limit_bytes: Some(512 << 20),
-                used_bytes: Some(96 << 20),
+                limit_bytes: Some(64 << 20),
+                used_bytes: Some(48 << 20),
             },
             polylogue_store::memory::Component {
                 name: "summary work in flight".into(),
@@ -882,7 +882,7 @@ fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown()
         },
     );
     for line in [
-        "index writer page cache · 96.0 MiB of 512.0 MiB",
+        "index writer page cache · 48.0 MiB of 64.0 MiB",
         "summary work in flight · 256.0 MiB",
         "process · 3.0 GiB anonymous · 512.0 MiB file · unknown swap · 5.0 GiB peak resident",
         "cgroup · 4 high · 0 max · 0 oom · 0 oom kills · pressure 1.25% some, unknown full (10 s)",

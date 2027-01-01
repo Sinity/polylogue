@@ -231,17 +231,15 @@ pub(crate) struct Rows {
     pub(crate) completed: bool,
 }
 
-pub(crate) fn check(command: &str) -> bool {
-    polylogue_model::command::effective_commands(command)
-        .iter()
-        .any(|stage| match stage.program.as_str() {
-            "cargo" | "go" | "npm" | "pnpm" | "yarn" | "nix" => matches!(
-                stage.subcommand(),
-                Some("test" | "check" | "clippy" | "nextest" | "lint")
-            ),
-            "pytest" | "ruff" | "mypy" | "shellcheck" => true,
-            _ => false,
-        })
+pub(crate) fn check(stages: &[polylogue_model::command::PipelineCommand]) -> bool {
+    stages.iter().any(|stage| match stage.program.as_str() {
+        "cargo" | "go" | "npm" | "pnpm" | "yarn" | "nix" => matches!(
+            stage.subcommand(),
+            Some("test" | "check" | "clippy" | "nextest" | "lint")
+        ),
+        "pytest" | "ruff" | "mypy" | "shellcheck" => true,
+        _ => false,
+    })
 }
 
 pub(crate) fn gap(

@@ -236,7 +236,7 @@ Every cache and every kind of work in flight has a fixed size, except the lookup
 
 | Component | Size |
 |---|---:|
-| the serving index writer's page cache | 512 MiB |
+| the serving index writer's page cache | 64 MiB |
 | an index writer's page cache while its index fills from empty, a private replacement beside the serving writer included | 2 GiB |
 | each archive file writer's page cache | 32 MiB |
 | each search and summary connection's page cache | 16 MiB |

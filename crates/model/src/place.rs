@@ -3,7 +3,9 @@
 //! a directory was is a [`DirectoryStatement`]; the store composes the
 //! statements over time and never reads a disk for them.
 
-use crate::command::{Line, PipelineCommand, effective_commands, effective_stages, parse};
+use crate::command::{
+    Invocation, Line, PipelineCommand, effective_commands, effective_stages, parse,
+};
 use crate::{Timestamp, ToolAction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -167,6 +169,39 @@ pub fn call_directories(
     path: Option<&str>,
     command: Option<&str>,
 ) -> CallDirectories {
+    directories(
+        action,
+        directory,
+        path,
+        &command.map(stages).unwrap_or_default(),
+    )
+}
+
+/// Directory attribution when a call's command is shared with other readers.
+pub fn invocation_directories(
+    action: ToolAction,
+    directory: Option<&str>,
+    path: Option<&str>,
+    command: Option<&Invocation>,
+) -> CallDirectories {
+    let script;
+    let stages = match command {
+        Some(call) if call.script() => {
+            script = script_stages(call.source());
+            &script[..]
+        }
+        Some(call) => call.effective(),
+        None => &[],
+    };
+    directories(action, directory, path, stages)
+}
+
+fn directories(
+    action: ToolAction,
+    directory: Option<&str>,
+    path: Option<&str>,
+    stages: &[PipelineCommand],
+) -> CallDirectories {
     let mut found = CallDirectories::default();
     let base = directory.and_then(|directory| resolve(None, directory));
     if let Some(path) = path.and_then(|path| resolve(base.as_deref(), path)) {
@@ -181,7 +216,7 @@ pub fn call_directories(
     }
     let mut at = base.clone();
     let mut moved = false;
-    for stage in command.map(stages).unwrap_or_default() {
+    for stage in stages {
         match stage.program.as_str() {
             "cd" | "pushd" => {
                 let target = stage.args.iter().find(|arg| !arg.starts_with('-'));
@@ -356,21 +391,25 @@ const PATTERN_PROGRAMS: &[&str] = &[
 fn stages(command: &str) -> Vec<PipelineCommand> {
     match parse(command) {
         line @ Line::Stages(_) => effective_stages(line),
-        Line::Script => command
-            .split("<<")
-            .next()
-            .unwrap_or("")
-            .split(['\n', ';'])
-            .map(|line| {
-                let line = line.trim_start();
-                ["do ", "then ", "else ", "{ ", "( "]
-                    .iter()
-                    .find_map(|word| line.strip_prefix(word))
-                    .unwrap_or(line)
-            })
-            .flat_map(effective_commands)
-            .collect(),
+        Line::Script => script_stages(command),
     }
+}
+
+fn script_stages(command: &str) -> Vec<PipelineCommand> {
+    command
+        .split("<<")
+        .next()
+        .unwrap_or("")
+        .split(['\n', ';'])
+        .map(|line| {
+            let line = line.trim_start();
+            ["do ", "then ", "else ", "{ ", "( "]
+                .iter()
+                .find_map(|word| line.strip_prefix(word))
+                .unwrap_or(line)
+        })
+        .flat_map(effective_commands)
+        .collect()
 }
 
 fn mention(found: &mut CallDirectories, arg: &str) {

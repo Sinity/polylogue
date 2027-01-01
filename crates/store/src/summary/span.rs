@@ -104,7 +104,7 @@ impl ClockMessage {
                             poll: c.poll,
                             result_at: c.result_at.is_some(),
                             edit: matches!(c.action.as_deref(), Some("file_edit" | "file_write")),
-                            check: c.command.as_deref().is_some_and(check),
+                            check: c.command.as_ref().is_some_and(|c| check(c.effective())),
                         },
                     )
                 })
@@ -420,7 +420,7 @@ pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
         key: tool_time_key(
             call.action.as_deref(),
             call.tool.as_deref(),
-            call.command.as_deref(),
+            call.command.as_ref(),
             call.command_norm.as_deref(),
         ),
         start: call.at,

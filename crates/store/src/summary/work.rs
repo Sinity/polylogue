@@ -17,7 +17,7 @@ use super::Output;
 use super::ordered::{Context, Key, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use polylogue_model::ToolAction;
-use polylogue_model::place::{CallDirectories, call_directories};
+use polylogue_model::place::{CallDirectories, invocation_directories};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,14 +131,14 @@ impl State {
                 worked,
                 mentioned,
                 arguments,
-            } = call_directories(
+            } = invocation_directories(
                 call.action
                     .as_deref()
                     .and_then(ToolAction::from_name)
                     .unwrap_or(ToolAction::Other),
                 call.directory.as_deref(),
                 call.path.as_deref(),
-                call.command.as_deref(),
+                call.command.as_ref(),
             );
             for (directories, ran, argument) in [
                 (worked, true, false),

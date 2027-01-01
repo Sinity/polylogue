@@ -113,7 +113,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         action: Some(if c.code { "code" } else { "shell" }.into()),
                         directory: None,
                         path: None,
-                        command: (!c.code).then(|| format!("cmd{}", n % 2)),
+                        command: (!c.code).then(|| format!("cmd{}", n % 2).into()),
                         command_norm: (!c.code).then(|| format!("cmd{}", n % 2)),
                         run_by_script: c.script,
                         at: match (c.before, at(i)) {

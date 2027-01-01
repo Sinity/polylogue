@@ -754,7 +754,7 @@ fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
         tool_time_key(
             Some("shell"),
             Some("Bash"),
-            Some(command),
+            Some(&command.to_owned().into()),
             polylogue_model::command::normalize(command).as_deref(),
         )
     };
@@ -766,6 +766,13 @@ fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
     assert_eq!(key("cd /work/a && cargo test -p store"), "cd && cargo test");
     // A single stage keeps its normalized command.
     assert_eq!(key("cargo test --lib"), "cargo test");
+    // Timing follows the outer pipeline. The check inside a runner
+    // remains visible to check attribution without gaining an interval.
+    assert_eq!(
+        key("cd /work && nix develop -c cargo test"),
+        "cd && nix develop"
+    );
+    assert_eq!(key("bash -c 'cargo test && git status'"), "bash");
     // Two thousand distinct pipelines over a few programs give a few keys.
     let keys: std::collections::BTreeSet<String> = (0..2_000)
         .map(|n| {
