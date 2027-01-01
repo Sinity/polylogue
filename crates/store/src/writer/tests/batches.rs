@@ -110,6 +110,60 @@ fn archive_commit_returns_while_the_index_commit_is_held() {
 }
 
 #[test]
+fn live_rows_ready_during_a_write_share_its_commit_but_never_cross_a_flush() {
+    for barrier in [false, true] {
+        let w = test_archive();
+        let sender = w.writer.sender();
+        let first = group(&w, &["first"]);
+        let next = group(&w, &["next"]);
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        let pages = facts().pages_written;
+        let before = counted::BATCHES.get();
+        fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+        let release = fault::ReleaseOnDrop;
+        let one = sender.enqueue_group(first, Waits::Reader).unwrap();
+        assert!(fault::wait_held_within(Duration::from_secs(30)));
+        let (reply, flushed) = std::sync::mpsc::sync_channel(1);
+        if barrier {
+            w.writer
+                .index
+                .queue
+                .send(IndexWriterMessage::Flush {
+                    reply,
+                    search: None,
+                    archive_report: None,
+                })
+                .unwrap();
+        }
+        let two = sender.enqueue_group(next, Waits::Reader).unwrap();
+        assert!(read(&w).is_empty());
+        drop(release);
+        for answer in [one, two] {
+            for result in answer.recv_timeout(Duration::from_secs(10)).unwrap() {
+                result.unwrap();
+            }
+        }
+        if barrier {
+            assert!(
+                flushed
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap()
+                    .errors
+                    .is_empty()
+            );
+        }
+        fault::clear();
+        assert_eq!(read(&w).len(), 2);
+        assert_eq!(counted::BATCHES.get() - before, 1 + u64::from(barrier));
+        eprintln!(
+            "flush {barrier}, {} writer pages",
+            facts().pages_written - pages
+        );
+    }
+}
+
+#[test]
 fn a_group_with_a_waiting_reader_commits_the_catch_up_batch_it_arrives_in() {
     let w = test_archive();
     let sender = w.writer.sender();
@@ -1320,9 +1374,9 @@ fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
     }
     summary.wait().unwrap();
 
-    // While the writer is held, the session's summaries and its next rows
-    // queue up for one batch.
-    fault::arm("write.input", "blocker", Action::Hold, 0, 1);
+    // Close the blocker's group before letting the next rows arrive.
+    // They must share a batch with the summary, not the blocker.
+    fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     let blocked = w.writer.enqueue_group(blocker, Waits::Reader).unwrap();
     fault::wait_held();

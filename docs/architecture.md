@@ -690,6 +690,9 @@ inside one transaction.
   capture, an import finishing or failing, a flush, a waiting reader, a
   stop. A live change arriving during catch-up joins the open batch and
   commits it, so it is readable as fast as with no catch-up running.
+  Before committing live rows, the writer takes one more group already
+  waiting at the front of the queue if it has room. It never waits for a
+  neighbour or crosses a flush to do so.
   Otherwise the batch is bounded in time, rows, input bytes and log size;
   the bounds are documented in `crates/store/src/writer.rs`.
 - **Authored writes do not wait for a batch.** A note, tag or other authored
