@@ -454,23 +454,30 @@ fn one_assistant_model_needs_an_active_witness_on_a_marked_path() {
 
 #[test]
 fn origin_follows_the_shown_session_even_with_aliases_and_internal_ids() {
-    use crate::fixture::writer::prose;
+    let body = |id: &str| {
+        vec![message_in(
+            id,
+            &format!("{id}:m"),
+            Role::User,
+            0,
+            vec![Block::Text {
+                text: "text".into(),
+            }],
+        )]
+    };
     let mut f = WriterArchive::new();
     let alias = "codex:copy:opaque";
-    f.write_session(session(alias, SessionKind::Main), prose(alias, 0, 0, "old"));
+    f.write_session(session(alias, SessionKind::Main), body(alias));
     let id = "codex:thread:child";
     let mut named = session(id, SessionKind::Main);
     named.aliases.push(SessionId::parse(alias).unwrap());
-    f.write_session(named, prose(id, 1, 0, "new"));
-    for (n, (id, kind)) in [
+    f.write_session(named, body(id));
+    for (id, kind) in [
         ("claude-code:agent:internal:1", SessionKind::Compaction),
         ("claude-code:agent:suggest:1", SessionKind::Suggestion),
         ("unknown-7:custom:α:1", SessionKind::Sidechain),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        f.write_session(session(id, kind), prose(id, n as u32 + 2, 0, "text"));
+    ] {
+        f.write_session(session(id, kind), body(id));
     }
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
