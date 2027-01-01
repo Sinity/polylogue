@@ -61,10 +61,7 @@ pub fn families(options: &str) -> Result<Vec<&'static str>> {
 fn models(own: &str) -> String {
     format!(
         "WITH source AS MATERIALIZED (
-           SELECT s.pk, {} AND NOT EXISTS (
-             SELECT 1 FROM message x INDEXED BY message_marked
-             WHERE x.session_pk=s.pk AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL)
-           ) AS ready FROM session s)
+           SELECT s.pk, {} AND {} AS ready FROM session s)
          SELECT s.pk, t.model AS value FROM source s
            CROSS JOIN session_tokens t ON t.session_pk=s.pk WHERE s.ready
          UNION SELECT s.pk, m.model FROM source s
@@ -74,7 +71,8 @@ fn models(own: &str) -> String {
          UNION SELECT s.pk, m.model FROM source s
            CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
            WHERE NOT s.ready AND {own} AND m.written_by='model'",
-        session_sql::current("s", "tokens")
+        session_sql::current("s", "tokens"),
+        session_sql::unmarked("s"),
     )
 }
 

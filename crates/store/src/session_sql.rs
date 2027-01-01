@@ -325,6 +325,16 @@ pub fn current_count(s: &str, column: &str) -> String {
     format!("CASE WHEN {} THEN {s}.{column} END", current(s, "counts"))
 }
 
+/// Without branch or duplicate marks, every message is an own message.
+/// A marked session may still satisfy this, but proving it could read the
+/// whole path. This probe needs only the first entry in the partial index.
+pub(crate) fn unmarked(s: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM message x INDEXED BY message_marked
+           WHERE x.session_pk={s}.pk AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL))"
+    )
+}
+
 /// The most frequent stated model. Counts and completion values publish
 /// together in the ordered fold. Without branch or duplicate marks they
 /// cover the same messages as the raw query, except that completion omits
@@ -334,11 +344,11 @@ pub(crate) fn model(s: &str) -> String {
     format!(
         "coalesce((SELECT v.value FROM session_field_count v
                    WHERE v.session_pk={s}.pk AND v.field='model' AND v.count > {messages}/2
-                     AND NOT EXISTS (SELECT 1 FROM message x INDEXED BY message_marked
-                         WHERE x.session_pk={s}.pk AND (x.on_active_path IS NOT NULL OR x.duplicate_of IS NOT NULL))),
+                     AND {unmarked}),
                   (SELECT x.model FROM message x WHERE x.session_pk={s}.pk AND x.model IS NOT NULL
                    GROUP BY x.model ORDER BY count(*) DESC LIMIT 1))",
         messages = current_count(s, "message_count"),
+        unmarked = unmarked(s),
     )
 }
 
