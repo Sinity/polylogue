@@ -137,8 +137,7 @@ impl Stream {
 }
 
 pub(crate) fn read_rows(conn: &rusqlite::Connection, pk: i64) -> Result<Rows> {
-    use super::ordered::{Key, Rows as OrderedRows};
-    let mut source = OrderedRows::after(pk, &Key::start());
+    let mut source = super::ordered::Rows::for_timing(pk);
     let events = Events::read(conn, pk)?;
     let mut stream = Stream::default();
     let mut out = Output::default();
@@ -147,10 +146,7 @@ pub(crate) fn read_rows(conn: &rusqlite::Connection, pk: i64) -> Result<Rows> {
         "SELECT json_extract(attrs_json,'$.attrs.turn_id') FROM message WHERE pk=?",
     )?;
     while let Some(m) = source.next_message(conn)? {
-        if !m.own {
-            continue;
-        }
-        let turn = if m.calls.is_empty() {
+        let turn = if m.calls.is_empty() || !events.has_items() {
             None
         } else {
             turn.query_row([m.pk], |row| row.get(0))?

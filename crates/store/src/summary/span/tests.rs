@@ -244,3 +244,43 @@ fn a_kept_state_holds_only_the_latest_rows_unsettled() {
     }
     assert_eq!(state.with_code.pending.len(), UNSETTLED_TAIL);
 }
+
+#[test]
+fn interval_replay_reads_only_own_messages_across_pages() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use crate::summary::ordered::Rows;
+
+    let mut archive = WriterArchive::new();
+    archive.write(
+        "s",
+        (0..640)
+            .flat_map(|i| prose("s", i, 1000 + i64::from(i), "question"))
+            .collect(),
+    );
+    archive.writer.summarize().unwrap();
+    archive.writer.flush().unwrap();
+    let pk = archive.session_pk("claude-code:s");
+    let conn = crate::archive::open_write(&archive.archive.paths.index_db(), 1).unwrap();
+    conn.execute_batch(
+        "UPDATE message SET on_active_path = CASE pk % 4 WHEN 0 THEN 0 WHEN 1 THEN 1 END;
+         UPDATE message SET duplicate_of = (SELECT id FROM message ORDER BY pk LIMIT 1)
+         WHERE pk % 4 = 2;",
+    )
+    .unwrap();
+    let collect = |mut rows: Rows| {
+        crate::fixture::steps(&conn, |db| {
+            let mut ids = Vec::new();
+            while let Some(m) = rows.next_message(db).unwrap() {
+                if m.own {
+                    ids.push(m.id);
+                }
+            }
+            ids
+        })
+    };
+    let (all, full) = collect(Rows::after(pk, &Key::start()));
+    let (active, replay) = collect(Rows::for_timing(pk));
+    assert_eq!(all.len(), 320);
+    assert_eq!(all, active);
+    assert!(replay < full, "timing {replay} vs all {full}");
+}

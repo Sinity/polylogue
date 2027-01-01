@@ -13,8 +13,17 @@ impl Events {
     pub(crate) fn read(conn: &Connection, pk: i64) -> Result<Self> {
         let mut events = Self::default();
         let mut content = crate::content::Reader::with_group_cache();
-        let mut statement=conn.prepare_cached("SELECT e.kind,e.after_message_id,e.at,p.content_group,p.content_start+p.content_length,p.data_length,json_extract(m.attrs_json,'$.attrs.turn_id')
-            FROM event e JOIN event_parse p ON p.pk=e.statement_pk LEFT JOIN message m ON m.id=e.after_message_id AND m.session_pk=e.session_pk WHERE e.session_pk=?1 AND e.kind IN ('item_time','task_complete') ORDER BY e.session_order,e.id")?;
+        let mut statement = conn.prepare_cached(
+            "SELECT e.kind,e.after_message_id,e.at,p.content_group,
+                    p.content_start+p.content_length,p.data_length,
+                    CASE WHEN e.kind='task_complete' THEN (
+                        SELECT json_extract(m.attrs_json,'$.attrs.turn_id')
+                        FROM message m WHERE m.id=e.after_message_id AND m.session_pk=e.session_pk
+                    ) END
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             WHERE e.session_pk=?1 AND e.kind IN ('item_time','task_complete')
+             ORDER BY e.session_order,e.id",
+        )?;
         let mut rows = statement.query([pk])?;
         while let Some(row) = rows.next()? {
             let data: Value = content.json(
@@ -52,6 +61,10 @@ impl Events {
             }
         }
         Ok(events)
+    }
+
+    pub(crate) fn has_items(&self) -> bool {
+        !self.items.is_empty()
     }
 
     pub(crate) fn item(
