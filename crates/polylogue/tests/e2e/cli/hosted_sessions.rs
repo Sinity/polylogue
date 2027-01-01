@@ -132,3 +132,63 @@ fn a_link_or_a_pointer_to_a_cloud_run_makes_no_session_of_it() {
     assert!(!out.status.success(), "{out:?}");
     assert_eq!(sessions(&env, "sessions"), ["claude-code:local"]);
 }
+
+#[test]
+fn repeated_exchange_imports_show_separate_usage_and_the_thread_creation_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let path = dir.path().join("receipts.jsonl");
+    write(
+        &path,
+        include_str!("../../../../../examples/sources/cloud-session/shared-exchange/input.jsonl"),
+    );
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    assert_eq!(import(&env, &path).imported.len(), 1);
+    let read = |id: &str| {
+        let page = read_page(json(&cli(
+            &env,
+            &["--json", &format!("session:{id}"), "read"],
+        )));
+        let figure = |name| {
+            page.document
+                .header
+                .figures
+                .iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.value.value())
+                .cloned()
+        };
+        (
+            figure("hosted_usage").expect("exchange usage"),
+            figure("started"),
+        )
+    };
+    let id = "codex:019b8d99-6900-7000-8000-000000000001";
+    let (usage, started) = read(id);
+    assert_eq!(usage["session_total"], true);
+    assert_eq!(usage["counted_receipts"], 1);
+    assert_eq!(usage["output_including_reasoning"], 2000);
+    assert!(usage["api_equivalent_nusd"].is_null());
+    let at = polylogue_model::Timestamp::parse_rfc3339(started.as_ref().unwrap().as_str().unwrap())
+        .unwrap();
+    assert_eq!(at.unix_ms(), 0x019b8d996900_i64);
+    assert_eq!(import(&env, &path).already_stored.len(), 1);
+    assert_eq!(read(id).0, usage);
+    let partial = read("claude-code:session_example0001").0;
+    assert_eq!(partial["stores"], 2);
+    assert_eq!(partial["uncovered_turns"], 3);
+    assert_eq!(partial["input_including_cache"], 5100);
+
+    // Rebuild solely from archived inputs. No launcher or original survives.
+    std::fs::remove_file(path).unwrap();
+    let rebuilt = cli(&env, &["rebuild-index"]);
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert_eq!(read(id), (usage, started));
+    assert_eq!(read("claude-code:session_example0001").0, partial);
+    let visible = cli(&env, &[&format!("session:{id}"), "read"]);
+    let text = String::from_utf8(visible.stdout).unwrap();
+    assert!(
+        text.contains("Hosted receipts") && text.contains("API equivalent unknown"),
+        "{text}"
+    );
+}

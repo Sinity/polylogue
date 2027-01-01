@@ -645,3 +645,48 @@ fn a_session_at_a_provider_is_told_from_a_local_one_by_its_id() {
     assert_eq!(of(&format!("claude-code:{thread}")), None);
     assert_eq!(of("codex-cloud:task_e_example"), None);
 }
+
+#[test]
+fn hosted_figures_price_only_distinct_receipts_and_keep_partial_coverage() {
+    let (mut measured, catalog) = receipt(
+        "flat",
+        json!({
+            "input_tokens":500, "cache_read_input_tokens":4000,
+            "cache_creation_input_tokens":600, "output_tokens":250
+        }),
+    );
+    let priced = measured.hosted_usage(&catalog);
+    assert_eq!(priced.counted_receipts, 1);
+    assert_eq!(priced.priced_turns, 1);
+    assert_eq!(priced.api_equivalent_nusd, Some(8_700_000));
+    assert_eq!(priced.input_including_cache, Some(5100));
+    assert_eq!(priced.output_including_reasoning, Some(250));
+    measured.turns[0].observed_model = None;
+    let unknown = measured.hosted_usage(&catalog);
+    assert_eq!(unknown.api_equivalent_nusd, None);
+    assert_eq!(unknown.priced_turns, 0);
+    assert!(unknown.unpriced.contains(&Unpriceable::Unpriced {
+        reason: Unpriced::NoModel
+    }));
+
+    let lines = shared();
+    let joined = sessions(&lines);
+    let cumulative = joined[&format!("{CODEX}1")].hosted_usage(&catalog);
+    assert!(cumulative.session_total);
+    assert_eq!(cumulative.counted_receipts, 1);
+    assert_eq!(cumulative.api_equivalent_nusd, None);
+    // The total does not say whether cache writes are included.
+    assert_eq!(cumulative.input_including_cache, None);
+    assert_eq!(cumulative.output_including_reasoning, Some(2000));
+    let partial = joined["claude-code:session_example0001"].hosted_usage(&catalog);
+    assert_eq!(
+        (partial.stores, partial.turns, partial.uncovered_turns),
+        (2, 4, 3)
+    );
+    assert_eq!(partial.input_including_cache, Some(5100));
+    let repeated = sessions(&[lines.clone(), lines].concat());
+    assert_eq!(
+        partial,
+        repeated["claude-code:session_example0001"].hosted_usage(&catalog)
+    );
+}

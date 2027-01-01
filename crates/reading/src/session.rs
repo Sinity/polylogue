@@ -335,6 +335,13 @@ pub(super) fn figures(
             unit: None,
         });
     }
+    if let Some(usage) = reader.hosted_usage(session)? {
+        figures.push(Figure {
+            name: "hosted_usage".into(),
+            value: ValueState::known(serde_json::json!(usage)),
+            unit: None,
+        });
+    }
     let tags: Vec<String> = super::layout_facts::annotations(
         reader,
         &polylogue_model::Reference::Session(session.clone()),
