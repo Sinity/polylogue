@@ -90,7 +90,7 @@ pub fn parse(line: &str) -> Line {
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = line.chars();
     let flush_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
         if *in_word {
             words.push(std::mem::take(word));
@@ -101,27 +101,26 @@ pub fn parse(line: &str) -> Line {
         match c {
             '\'' => {
                 in_word = true;
-                for q in chars.by_ref() {
-                    if q == '\'' {
-                        break;
-                    }
-                    word.push(q);
-                }
+                let body = chars.as_str();
+                let (quoted, tail) = body.split_once('\'').unwrap_or((body, ""));
+                word.push_str(quoted);
+                chars = tail.chars();
             }
             '"' => {
                 in_word = true;
-                while let Some(q) = chars.next() {
-                    match q {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                if !matches!(n, '"' | '\\' | '$' | '`') {
-                                    word.push('\\');
-                                }
-                                word.push(n);
-                            }
+                loop {
+                    let body = chars.as_str();
+                    let end = body.find(['"', '\\']).unwrap_or(body.len());
+                    word.push_str(&body[..end]);
+                    chars = body[end..].chars();
+                    if chars.next() != Some('\\') {
+                        break;
+                    }
+                    if let Some(n) = chars.next() {
+                        if !matches!(n, '"' | '\\' | '$' | '`') {
+                            word.push('\\');
                         }
-                        _ => word.push(q),
+                        word.push(n);
                     }
                 }
             }
@@ -132,39 +131,41 @@ pub fn parse(line: &str) -> Line {
                     Some(n) => word.push(n),
                 }
             }
-            '$' if chars.peek() == Some(&'(') => {
+            '$' if chars.as_str().starts_with('(') => {
                 // A command substitution stays inside its word.
                 in_word = true;
-                word.push('$');
+                let body = chars.as_str();
                 let mut depth = 0;
-                for q in chars.by_ref() {
-                    word.push(q);
-                    match q {
-                        '(' => depth += 1,
-                        ')' => {
+                let mut end = body.len();
+                for (i, byte) in body.bytes().enumerate() {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => {
                             depth -= 1;
                             if depth == 0 {
+                                end = i + 1;
                                 break;
                             }
                         }
                         _ => {}
                     }
                 }
+                word.push('$');
+                word.push_str(&body[..end]);
+                chars = body[end..].chars();
             }
             '`' => {
                 in_word = true;
+                let body = chars.as_str();
+                let end = body.find('`').map_or(body.len(), |i| i + 1);
                 word.push('`');
-                for q in chars.by_ref() {
-                    word.push(q);
-                    if q == '`' {
-                        break;
-                    }
-                }
+                word.push_str(&body[..end]);
+                chars = body[end..].chars();
             }
-            '<' if chars.peek() == Some(&'<') => {
+            '<' if chars.as_str().starts_with('<') => {
                 // A heredoc (`<<`), not a here-string (`<<<`).
                 chars.next();
-                if chars.peek() != Some(&'<') {
+                if !chars.as_str().starts_with('<') {
                     return Line::Script;
                 }
                 chars.next();
@@ -177,13 +178,13 @@ pub fn parse(line: &str) -> Line {
             }
             '&' | '|' | ';' | '\n' => {
                 flush_word(&mut words, &mut word, &mut in_word);
-                if c == '&' && chars.peek() == Some(&'>') {
+                if c == '&' && chars.as_str().starts_with('>') {
                     // `&>file` redirection, not a separator.
                     words.push("&>".into());
                     chars.next();
                     continue;
                 }
-                if (c == '&' || c == '|') && chars.peek() == Some(&c) {
+                if (c == '&' || c == '|') && chars.as_str().starts_with(c) {
                     chars.next();
                 }
                 if !words.is_empty() {
@@ -201,21 +202,24 @@ pub fn parse(line: &str) -> Line {
     if !words.is_empty() {
         stages.push(words);
     }
-    let defined: Vec<String> = stages
-        .iter()
-        .filter_map(|words| words.first().and_then(|word| function_name(word)))
-        .map(str::to_owned)
-        .collect();
+    commands(stages)
+}
+
+fn commands(stages: impl IntoIterator<Item = Vec<String>>) -> Line {
+    let mut defined = Vec::new();
     let mut out = Vec::new();
     for words in stages {
-        match stage(words) {
-            Some(Ok(s)) if !s.program.starts_with('$') && !defined.contains(&s.program) => {
-                out.push(s);
-            }
-            Some(Ok(_)) => {}
-            Some(Err(Script)) => return Line::Script,
-            None => {}
+        if let Some(name) = words.first().and_then(|word| function_name(word)) {
+            defined.push(name.to_owned());
         }
+        match stage(words) {
+            Some(Ok(s)) if !s.program.starts_with('$') => out.push(s),
+            Some(Err(Script)) => return Line::Script,
+            _ => {}
+        }
+    }
+    if !defined.is_empty() {
+        out.retain(|s| !defined.contains(&s.program));
     }
     Line::Stages(out)
 }
@@ -269,7 +273,11 @@ fn stage(words: Vec<String>) -> Option<Result<PipelineCommand, Script>> {
             continue;
         }
         return Some(Ok(PipelineCommand {
-            program: base.to_owned(),
+            program: if base.len() == first.len() {
+                first
+            } else {
+                base.to_owned()
+            },
             args: rest.collect(),
         }));
     }
@@ -293,6 +301,9 @@ fn is_identifier(name: &str) -> bool {
 /// A word that redirects (`2>/dev/null`, `>out`, `2>&1`, `<in`), with
 /// whether its target is the next word (`>` alone).
 fn redirection(w: &str) -> Option<bool> {
+    if !matches!(w.as_bytes().first(), Some(b'0'..=b'9' | b'&' | b'<' | b'>')) {
+        return None;
+    }
     let body = w.trim_start_matches(|c: char| c.is_ascii_digit());
     let body = body.strip_prefix('&').unwrap_or(body);
     let op = ["<<<", ">>", "<>", ">&", "<&", ">", "<"]
@@ -301,20 +312,19 @@ fn redirection(w: &str) -> Option<bool> {
     Some(body.len() == op.len())
 }
 
-fn without_redirections(words: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
+fn without_redirections(mut words: Vec<String>) -> Vec<String> {
     let mut skip_next = false;
-    for w in words {
-        if skip_next {
-            skip_next = false;
-            continue;
+    words.retain(|word| {
+        if std::mem::take(&mut skip_next) {
+            return false;
         }
-        match redirection(&w) {
-            Some(alone) => skip_next = alone,
-            None => out.push(w),
+        if let Some(alone) = redirection(word) {
+            skip_next = alone;
+            return false;
         }
-    }
-    out
+        true
+    });
+    words
 }
 
 fn is_assignment(w: &str) -> bool {
@@ -427,7 +437,9 @@ impl PipelineCommand {
         if words.is_empty() {
             return None;
         }
-        Some(parse(&shell_join(&words)))
+        // These are already separate words. Only a shell's -c argument
+        // above is another line of shell syntax.
+        Some(commands([words]))
     }
 }
 
@@ -444,30 +456,9 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-/// Words joined back into one command line, quoting what needs it.
-fn shell_join(words: &[String]) -> String {
-    words
-        .iter()
-        .map(|word| shell_quote(word))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Every stage of a line, with the commands runner stages run in their
 /// place, in order.
 pub fn effective_commands(line: &str) -> Vec<PipelineCommand> {
-    fn walk(line: Line, out: &mut Vec<PipelineCommand>, depth: u8) {
-        let Line::Stages(stages) = line else {
-            return;
-        };
-        for s in stages {
-            match s.runs() {
-                Some(inner) if depth < 4 => walk(inner, out, depth + 1),
-                _ => out.push(s),
-            }
-        }
-    }
-    let mut out = Vec::new();
     let parsed = match parse(line) {
         // A heredoc's own command line still has a shape; its body is data.
         Line::Script if line.contains("<<") => {
@@ -477,6 +468,25 @@ pub fn effective_commands(line: &str) -> Vec<PipelineCommand> {
         }
         other => other,
     };
+    effective_stages(parsed)
+}
+
+pub(crate) fn effective_stages(parsed: Line) -> Vec<PipelineCommand> {
+    fn walk(line: Line, out: &mut Vec<PipelineCommand>, depth: u8) {
+        let Line::Stages(stages) = line else {
+            return;
+        };
+        for s in stages {
+            if depth < 4
+                && let Some(inner) = s.runs()
+            {
+                walk(inner, out, depth + 1);
+            } else {
+                out.push(s);
+            }
+        }
+    }
+    let mut out = Vec::new();
     walk(parsed, &mut out, 0);
     out
 }
