@@ -162,13 +162,14 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         vec!["sessions where kind:*"],
         vec!["\"title\""],
         vec!["status"],
+        vec!["status", "--details"],
     ] {
         let output = cli(&env, &args);
         assert!(output.status.success(), "{output:?}");
         let text = std::str::from_utf8(&output.stdout).unwrap();
         assert!(!text.is_empty(), "{args:?} printed nothing");
         safe(text);
-        if args == ["status"] {
+        if args == ["status", "--details"] {
             // The rule's name is in the view's RULES section, its controls
             // escaped (docs/operations.md#status).
             assert!(text.contains("\\x1b]0;title\\x07"), "{text:?}");
