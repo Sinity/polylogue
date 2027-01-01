@@ -538,3 +538,91 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         );
     }
 }
+
+#[test]
+fn startup_positions_after_imports_and_a_watched_append() {
+    let fixture = WriterArchive::new();
+    let imports = (0..256_u32)
+        .map(|i| {
+            let bytes = i.to_be_bytes();
+            (polylogue_model::BlobHash::of(&bytes).to_string(), bytes)
+        })
+        .collect::<Vec<_>>();
+    fixture.store_steps(
+        imports
+            .iter()
+            .enumerate()
+            .map(|(i, (input, bytes))| {
+                let mut found = seen("m", &format!("/exports/{i}"), 1);
+                found.import = Some(crate::ImportMember {
+                    not_expanded: None,
+                    version: 1,
+                    import_id: "example".into(),
+                    member: format!("{i}"),
+                    format: None,
+                    authorship: None,
+                });
+                rollout(input, Change::First, Some(found), bytes, 4)
+            })
+            .collect(),
+    );
+    let read = || {
+        let pool = crate::ReadPool::with_budget(&fixture.archive, 1, 6 * 64 * 1024).unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let (positions, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.known_watched_inputs("m").unwrap()
+        });
+        let pages = reader.take_page_reads().unwrap();
+        eprintln!(
+            "startup {} paths, {steps} steps, {pages} pages",
+            positions.len()
+        );
+        (positions, steps, pages)
+    };
+    let (none, steps, _) = read();
+    assert!(none.is_empty());
+    assert!(steps < 500, "read the import history in {steps} steps");
+    let pool = fixture.reads().unwrap();
+    let before = pool.reader().unwrap();
+    let (recent, recent_steps) = crate::fixture::steps(before.conn().unwrap(), |_| {
+        before.recent_watched_paths("m", 64).unwrap()
+    });
+    assert!(
+        recent.is_empty() && recent_steps < 500,
+        "{recent_steps} steps"
+    );
+    assert_eq!(before.known_inputs("m").unwrap().len(), imports.len());
+    // Interleave watched keys with the imported hashes in storage order.
+    let watches: Vec<_> = (0..1024_u128)
+        .map(|i| format!("{:032x}", i.reverse_bits()))
+        .collect();
+    fixture.store_steps(
+        watches
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                rollout(
+                    id,
+                    Change::First,
+                    observed("m", &format!("/work/{i}"), 2, Some((1, i as u64, 0, 1, 1))),
+                    b"",
+                    0,
+                )
+            })
+            .collect(),
+    );
+    let (watched, _, _) = read();
+    assert_eq!(watched.len(), watches.len());
+    assert!(before.known_watched_inputs("m").unwrap().is_empty());
+    fixture.store_step(rollout(
+        &watches[0],
+        Change::Appended { from: 0 },
+        None,
+        b"a",
+        1,
+    ));
+    let (after, _, _) = read();
+    assert_eq!(after[0].stored, 1);
+    assert_eq!(after[1..], watched[1..]);
+}
