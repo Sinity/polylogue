@@ -145,6 +145,11 @@ pkgs.testers.runNixOSTest {
     systemctl = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
     # A lingering manager can have started before activation wrote environment.d.
     machine.succeed(systemctl + " daemon-reload")
+    # Both manual units must be installed and idle before the first start.
+    for unit in ("polylogue-main.service", "polylogue-second.service"):
+        assert machine.succeed(systemctl + " show --value -p LoadState " + unit).strip() == "loaded"
+        assert machine.succeed(systemctl + " show --value -p ActiveState " + unit).strip() == "inactive"
+
     machine.succeed("runuser -u alice -- ${pkgs.python3}/bin/python3 ${./isolation.py} ${polylogue}/bin/polylogue ${home} ${isolationFixture}")
     machine.succeed("runuser -u alice -- ${existingState}")
     machine.succeed(systemctl + " start polylogue-main.service polylogue-second.service")
