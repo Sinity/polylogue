@@ -236,6 +236,31 @@ fn a_changed_file_is_opened_again_only_when_it_grew() {
     }
 }
 
+#[test]
+fn a_checked_append_keeps_only_the_tail_and_suffix_of_the_header_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout");
+    let held = 8192;
+    let mut body = vec![b'a'; held];
+    body[held - 1] = b'\n';
+    body.extend_from_slice(b"new");
+    std::fs::write(&path, &body).unwrap();
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    let mut source = Source::open(&path, facts, false, None).unwrap();
+    let mut raced = Source::open(&path, facts, false, None).unwrap();
+    assert_eq!(source.range(0, 1).unwrap(), b"a");
+    source.keep_append(held as u64, true).unwrap();
+    std::fs::write(&path, b"changed during archive lookup").unwrap();
+    assert_eq!(source.range(8191, facts.size).unwrap(), b"\nnew");
+    for error in [
+        source.range(4095, 4096).unwrap_err(),
+        source.needs_whole_file().unwrap_err(),
+        raced.keep_append(held as u64, true).unwrap_err(),
+    ] {
+        assert!(crate::EngineError::from(error).source_changed());
+    }
+}
+
 /// A clone keeps the version it was made of, whatever is written after.
 #[test]
 fn a_cloned_file_is_read_as_it_was() {
