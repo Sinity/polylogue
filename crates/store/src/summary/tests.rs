@@ -937,7 +937,7 @@ fn summary_discovery_steps_independent_of_session_count() {
 /// Before each pass over a session its size is estimated against an
 /// allowance. A live session holds hundreds of thousands of events.
 #[test]
-fn a_session_with_more_events_than_the_allowance_is_estimated_without_their_rows() {
+fn a_session_over_half_the_allowance_by_row_count_alone_skips_payloads() {
     let index = rusqlite::Connection::open_in_memory().unwrap();
     crate::schema::create_index(&index).unwrap();
     crate::sql_functions::register(&index).unwrap();
@@ -953,7 +953,9 @@ fn a_session_with_more_events_than_the_allowance_is_estimated_without_their_rows
         )
         .unwrap();
     assert_eq!(super::owners::estimate_kib(&index, 1, 199).unwrap(), 200);
-    assert!(super::owners::estimate_kib(&index, 1, 200).is_err());
+    assert_eq!(super::owners::estimate_kib(&index, 1, 399).unwrap(), 400);
+    // Two exactly half-sized folds might fit. Inspect the payload sizes.
+    assert!(super::owners::estimate_kib(&index, 1, 400).is_err());
 }
 
 /// Writes sessions `from..to` from one input of their own, each a prompt and
@@ -2322,6 +2324,17 @@ fn a_fold_alone_reserves_the_batch_without_reading_the_old_events() {
     });
     let (together, _) = measure(std::collections::VecDeque::from([pk, other]));
     eprintln!("fold admission 1024 events {measured} measured vs {small} held alone VM steps");
+    let mut pending = std::collections::VecDeque::from([pk, other]);
+    let limited = super::Pass::new(&super::VERSIONS).with_work_kib(1_800);
+    let (heavy, steps) = crate::fixture::steps(&index, |_| {
+        limited
+            .commit_batch(&index, &mut pending, false, &|| false)
+            .unwrap()
+    });
+    eprintln!("large fold alone {steps} VM steps");
+    assert_eq!(heavy.sessions.len(), 1);
+    assert_eq!(pending, [other]);
+    assert!(steps * 2 < measured);
     assert_eq!(alone.kib, budget);
     assert_eq!(alone.sessions.len(), 1);
     assert_eq!(together.sessions.len(), 2);
