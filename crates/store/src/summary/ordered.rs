@@ -291,6 +291,12 @@ pub(crate) struct EventRow {
     pub hash: polylogue_model::BlobHash,
 }
 
+impl EventRow {
+    pub(super) fn times_messages(&self) -> bool {
+        matches!(self.kind.as_str(), "item_time" | "task_complete")
+    }
+}
+
 impl Suffix<EventRow> {
     pub(super) fn fill_events(&mut self, conn: &Connection) -> Result<()> {
         self.fill(
@@ -329,6 +335,7 @@ pub(crate) struct Context<'c> {
     pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
     pub(super) timing: RefCell<Option<EventData>>,
+    pub(super) timing_unchanged: bool,
 }
 
 impl<'c> Context<'c> {
@@ -338,6 +345,7 @@ impl<'c> Context<'c> {
             session_pk,
             reader: RefCell::default(),
             timing: RefCell::default(),
+            timing_unchanged: false,
         }
     }
 
@@ -712,7 +720,8 @@ impl OrderedSummaryDriver<'_> {
             began,
             sparse,
         } = initial;
-        let cx = Context::new(self.conn, session_pk);
+        let mut cx = Context::new(self.conn, session_pk);
+        let mut events_only = true;
         let mut output = super::Output::default();
         let mut kept = Vec::new();
         let mut dense_from = None;
@@ -734,6 +743,24 @@ impl OrderedSummaryDriver<'_> {
         // following the old leaf, instead of replaying a checkpoint span.
         let mut inactive = None;
         while let Some(row) = reader.next(self.conn)? {
+            events_only &= matches!(&row, SessionRow::Event(e) if !e.times_messages());
+            // A run can resume immediately before the same tail on every
+            // publication. Its first row still has a predecessor: the
+            // already settled state we resumed from.
+            let before = || -> Result<Option<ResumeState>> {
+                let (key, state) = if let Some(key) = &last {
+                    (key, settled_copy(&states)?)
+                } else if !after.is_start() {
+                    (&after, serde_json::to_vec(&states)?)
+                } else {
+                    return Ok(None);
+                };
+                Ok(Some(ResumeState {
+                    after: key.clone(),
+                    rows,
+                    state,
+                }))
+            };
             if self.end_states.is_some()
                 && let SessionRow::Message(message) = &row
                 && !message.duplicate
@@ -747,26 +774,12 @@ impl OrderedSummaryDriver<'_> {
                         .any(|call| call.result.as_ref().is_some_and(|result| result.inactive))
                 {
                     inactive = None;
-                } else if inactive.is_none()
-                    && let Some(before) = &last
-                {
-                    inactive = Some(ResumeState {
-                        after: Key::clone(before),
-                        rows,
-                        state: settled_copy(&states)?,
-                    });
+                } else if inactive.is_none() {
+                    inactive = before()?;
                 }
             }
-            if self.end_states.is_some()
-                && placed.is_none()
-                && let Some(before) = &last
-                && row.key().is_unplaced()
-            {
-                placed = Some(ResumeState {
-                    after: Key::clone(before),
-                    rows,
-                    state: settled_copy(&states)?,
-                });
+            if self.end_states.is_some() && placed.is_none() && row.key().is_unplaced() {
+                placed = before()?;
             }
             // The state kept here is a settled copy, and the run goes on
             // from its own: a run from the first row settles nothing
@@ -775,16 +788,11 @@ impl OrderedSummaryDriver<'_> {
             // later row reaches back before (which would start them over
             // from the first row each time).
             if self.end_states.is_some()
-                && let Some(before) = &last
                 && matches!(&row, SessionRow::Message(message)
                     if message.calls.iter().any(|call| !call.paired))
                 && (open.is_none() || reader.last_message(self.conn)?)
             {
-                open = Some(ResumeState {
-                    after: Key::clone(before),
-                    rows,
-                    state: settled_copy(&states)?,
-                });
+                open = before()?;
             }
             let mut step = Step {
                 row: &row,
@@ -849,6 +857,7 @@ impl OrderedSummaryDriver<'_> {
             // state without reading any more rows. Keep a small tail
             // checkpoint under the same retention rule as the last row.
             if let Some(tail) = &inactive
+                && tail.after > after
                 && let Err(at) = kept.binary_search_by(|k| k.after.cmp(&tail.after))
                 && let Some(packed) = pack_end(tail.rows, &tail.state)?
             {
@@ -866,9 +875,16 @@ impl OrderedSummaryDriver<'_> {
                 // those of the states before the row that asked for it.
                 let whole_from = states.span.whole_from();
                 if whole_from.is_some() {
-                    let timing =
-                        polylogue_model::LockExt::locked(end_states).take_timing(session_pk);
-                    *cx.timing.borrow_mut() = Some(timing);
+                    let mut cache = polylogue_model::LockExt::locked(end_states);
+                    // Only the exact end of the prior publication excludes a
+                    // removed clock or message. A durable checkpoint alone
+                    // cannot prove there used to be nothing after it.
+                    cx.timing_unchanged = events_only
+                        && cache
+                            .published(session_pk, resume_at)
+                            .and_then(|saved| saved.states.last())
+                            .is_some_and(|end| end.after == after);
+                    *cx.timing.borrow_mut() = Some(cache.take_timing(session_pk));
                 }
                 let candidates = open
                     .into_iter()

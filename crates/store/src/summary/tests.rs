@@ -2422,3 +2422,129 @@ fn a_small_append_leaves_the_process_prefix_off_the_writer() {
     assert_eq!(conn.query_row("SELECT count(*) FROM live_process WHERE ended IS NULL AND ended_at IS NULL AND ended_by IS NULL", [], |r| r.get::<_,usize>(0)).unwrap(), 4095);
     assert!(!live::processes_after(&conn, pk, &after).unwrap());
 }
+
+#[test]
+fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
+    use super::ordered::{Key, OrderedSummaryDriver};
+    let mut w = WriterArchive::new();
+    let mut tail = event("claude-code:s", "queue", 100, None);
+    tail.at = None;
+    tail.at_precision = None;
+    tail.at_quality = polylogue_model::TimeQuality::Unknown;
+    w.events.push(tail);
+    w.write(
+        "s",
+        (1..=64)
+            .map(|i| {
+                message(
+                    &i.to_string(),
+                    "s",
+                    polylogue_model::Role::Assistant,
+                    i,
+                    vec![],
+                )
+            })
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    // Simulate a tail too large to persist between periodic checkpoints.
+    db.execute("DELETE FROM summary_resume WHERE session_pk=?1", [pk])
+        .unwrap();
+    let cache = std::sync::Mutex::default();
+    let driver = OrderedSummaryDriver {
+        conn: &db,
+        end_states: Some(&cache),
+    };
+    let mut run = driver.resume(pk, &Key::start(), None, None).unwrap();
+    assert_eq!(run.read, 65);
+    let from = db
+        .query_row(
+            "SELECT session_order, id FROM event WHERE session_pk=?1 AND kind='queue'",
+            [pk],
+            |r| {
+                Ok(Key::event(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert!(from.is_unplaced());
+    for commit in 1..=3 {
+        cache.lock().unwrap().publish(pk, run.end.unwrap(), commit);
+        run = driver.resume(pk, &from, Some(commit), None).unwrap();
+        assert_eq!(run.read, 1, "after publication {commit}");
+    }
+    cache.lock().unwrap().publish(pk, run.end.unwrap(), 4);
+    assert_eq!(driver.resume(pk, &from, Some(3), None).unwrap().read, 65);
+}
+
+#[test]
+fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
+    use super::ordered::{Key, OrderedSummaryDriver};
+    for messages in [0, 512] {
+        let mut w = WriterArchive::new();
+        w.events
+            .push(event("claude-code:s", "item_time", 20_000, None));
+        w.write(
+            "s",
+            (1..=messages)
+                .flat_map(|i| prose("s", i, i64::from(i) * 10, "prompt"))
+                .collect(),
+        );
+        let pk = w.session_pk("claude-code:s");
+        let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let cache = std::sync::Mutex::default();
+        let driver = OrderedSummaryDriver {
+            conn: &db,
+            end_states: Some(&cache),
+        };
+        let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let prior = serde_json::to_value(&seed.output.span).unwrap();
+        assert!(seed.output.whole_intervals.is_some());
+        let key = |kind: &str| {
+            db.query_row(
+                "SELECT session_order,id FROM event WHERE session_pk=?1 AND kind=?2",
+                rusqlite::params![pk, kind],
+                |r| {
+                    Ok(Key::event(
+                        &r.get::<_, Vec<u8>>(0)?,
+                        &r.get::<_, String>(1)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
+        w.events.push(event("claude-code:s", "queue", 30_000, None));
+        w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let from = key("queue");
+        let (append, short) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+        assert_eq!(append.read, 1);
+        if messages == 0 {
+            assert!(append.output.whole_intervals.is_some());
+            assert_ne!(serde_json::to_value(&append.output.span).unwrap(), prior);
+            continue;
+        }
+        assert!(append.output.span.is_none() && append.output.whole_intervals.is_none());
+        cache.lock().unwrap().publish(pk, append.end.unwrap(), 2);
+        let (stale, full) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+        assert_eq!(serde_json::to_value(&stale.output.span).unwrap(), prior);
+        assert!(stale.output.whole_intervals.is_some());
+        eprintln!("event append versus replay: {short}/{full} steps");
+        assert!(short < full / 2);
+        cache.lock().unwrap().publish(pk, stale.end.unwrap(), 3);
+        w.events
+            .push(event("claude-code:s", "task_complete", 40_000, None));
+        w.write_from("clock", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let next = driver
+            .resume(pk, &key("task_complete"), Some(3), None)
+            .unwrap();
+        assert!(next.output.whole_intervals.is_some());
+    }
+}

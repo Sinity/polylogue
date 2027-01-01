@@ -485,7 +485,7 @@ impl OrderedSummary for SessionSpan {
     ) -> Result<ResumeCheck> {
         match row {
             SessionRow::Event(e) => {
-                if matches!(e.kind.as_str(), "item_time" | "task_complete") {
+                if e.times_messages() {
                     state.whole_from.get_or_insert_with(|| e.key.clone());
                 }
                 if let Some(at) = e.at {
@@ -517,6 +517,13 @@ impl OrderedSummary for SessionSpan {
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         out.interval_first = state.stream.ordinal - out.intervals.len();
         if let Some(from) = &state.whole_from {
+            // With no own messages, even ordinary events can move the
+            // endpoints. Otherwise only messages and their clocks matter.
+            if cx.timing_unchanged
+                && (!state.with_code.prefix.is_empty() || !state.with_code.pending.is_empty())
+            {
+                return Ok(());
+            }
             let (span, facts) = crate::measure::time::derive(
                 cx.conn,
                 cx.session_pk,
