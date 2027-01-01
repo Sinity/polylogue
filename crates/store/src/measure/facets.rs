@@ -54,27 +54,48 @@ pub fn families(options: &str) -> Result<Vec<&'static str>> {
     }
 }
 
-/// Token groups include every nonduplicate model-authored assistant,
-/// even on abandoned branches. Without path or copy marks that is exactly
-/// the assistant population here. Model-authored user turns are separate
-/// and seekable through the small index of messages told to the agent.
+/// Token groups cover nonduplicate model-authored assistant messages,
+/// including abandoned branches. With one distinct model, a single active
+/// assistant response proves that model belongs. With several, read the
+/// messages directly. A NULL decision also covers stale token groups.
+/// Model-authored user turns always need their own active-path check.
 fn models(own: &str) -> String {
     format!(
         "WITH source AS MATERIALIZED (
-           SELECT s.pk, {} AND {} AS ready FROM session s)
+           SELECT s.pk, CASE
+             WHEN NOT ({}) THEN NULL
+             WHEN {} THEN 'all'
+             ELSE CASE (SELECT count(*) FROM (
+                 SELECT DISTINCT t.model FROM session_tokens t WHERE t.session_pk=s.pk LIMIT 2))
+               WHEN 0 THEN 'none'
+               WHEN 1 THEN 'single'
+             END
+           END AS assistants FROM session s)
          SELECT s.pk, t.model AS value FROM source s
-           CROSS JOIN session_tokens t ON t.session_pk=s.pk WHERE s.ready
+           CROSS JOIN session_tokens t ON t.session_pk=s.pk WHERE s.assistants='all'
+         UNION SELECT s.pk, witness.model FROM source s
+           CROSS JOIN message witness ON witness.pk=(
+             SELECT m.pk FROM message m INDEXED BY message_session
+             WHERE m.session_pk=s.pk AND {own} AND m.role='assistant' AND m.written_by='model'
+             LIMIT 1)
+           WHERE s.assistants='single'
          UNION SELECT s.pk, m.model FROM source s
            CROSS JOIN message m INDEXED BY message_told ON m.session_pk=s.pk
-           WHERE s.ready AND m.role='user' AND m.written_by IN ('human','model')
-             AND m.duplicate_of IS NULL AND m.written_by='model'
+           WHERE s.assistants IS NOT NULL AND m.role='user' AND m.written_by IN ('human','model')
+             AND {own} AND m.written_by='model'
          UNION SELECT s.pk, m.model FROM source s
            CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
-           WHERE NOT s.ready AND {own} AND m.written_by='model'",
+           WHERE s.assistants IS NULL AND {own} AND m.written_by='model'",
         session_sql::current("s", "tokens"),
         session_sql::unmarked("s.pk"),
     )
 }
+
+// The writer parses each shown ID at its first colon to insert origin
+// (writer/session_rows.rs, insert_session). Session identity is immutable.
+// Reading that same prefix lets the ID index cover the whole population,
+// including sessions without transcripts.
+const ORIGINS: &str = "SELECT pk,substr(id,1,instr(id,':')-1) AS value FROM session";
 
 /// Group the selection and the unit's defaults in one read transaction. A
 /// session outside both sets is a physical part of a logical session and
@@ -86,7 +107,7 @@ pub(crate) fn query(options: &str) -> Result<String> {
     let mut parts = vec![];
     for family in families(options)? {
         let sql = match family {
-            "origins" => "SELECT pk,origin AS value FROM session".into(),
+            "origins" => ORIGINS.into(),
             "models" => models(&own),
             "repositories" => repositories(),
             "tags" => tags_sql(),

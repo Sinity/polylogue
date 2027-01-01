@@ -384,3 +384,113 @@ fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
         assert_eq!(origin["global_count"], 1);
     }
 }
+
+#[test]
+fn one_assistant_model_needs_an_active_witness_on_a_marked_path() {
+    use polylogue_model::PromptKind;
+    for spacing in [1, 86_400_000] {
+        let mut f = WriterArchive::new();
+        let id = "codex:marked";
+        let mut rows = (0..512)
+            .map(|i| {
+                let mut m = message_in(
+                    id,
+                    &format!("codex:a{i}"),
+                    Role::Assistant,
+                    i * spacing,
+                    vec![],
+                );
+                m.model = None;
+                m
+            })
+            .collect::<Vec<_>>();
+        for label in ["active", "abandoned"] {
+            let mut m = message_in(id, &format!("codex:{label}"), Role::User, 0, vec![]);
+            m.model = Some(label.into());
+            m.prompt_kind = Some(PromptKind::Model);
+            rows.push(m);
+        }
+        let mut notice = message_in(id, "codex:notice", Role::Assistant, 0, vec![]);
+        notice.prompt_kind = Some(PromptKind::Harness);
+        rows.push(notice);
+        f.write_session(session(id, SessionKind::Main), rows);
+        f.writer.summarize().unwrap();
+        f.writer.stop();
+        let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+        let read = || {
+            let pool = f.reads().unwrap();
+            let reader = pool.reader().unwrap();
+            crate::fixture::steps(reader.conn().unwrap(), |_| {
+                all(&reader, "SELECT pk AS _pk FROM session", "models").0
+            })
+        };
+        db.execute_batch(
+            "UPDATE message SET on_active_path=0 WHERE id IN ('codex:a0','codex:abandoned')",
+        )
+        .unwrap();
+        let (active, fast) = read();
+        assert_eq!(active.len(), 2);
+        assert_eq!(find(&active, "models", None)["selected_count"], 1);
+        assert_eq!(find(&active, "models", Some("active"))["selected_count"], 1);
+        db.execute_batch(
+            "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
+        )
+        .unwrap();
+        let (direct, fallback) = read();
+        assert_eq!(direct, active);
+        eprintln!(
+            "Marked model facets spacing {spacing}ms {fallback} raw, {fast} using token groups"
+        );
+        assert!(fast < fallback);
+        db.execute_batch("DELETE FROM summary_pending; UPDATE message SET on_active_path=0 WHERE id GLOB 'codex:a[0-9]*'").unwrap();
+        let (abandoned, _) = read();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(
+            find(&abandoned, "models", Some("active"))["global_count"],
+            1
+        );
+    }
+}
+
+#[test]
+fn origin_follows_the_shown_session_even_with_aliases_and_internal_ids() {
+    let body = |id: &str| {
+        vec![message_in(
+            id,
+            &format!("{id}:m"),
+            Role::User,
+            0,
+            vec![Block::Text {
+                text: "text".into(),
+            }],
+        )]
+    };
+    let mut f = WriterArchive::new();
+    let alias = "codex:copy:opaque";
+    f.write_session(session(alias, SessionKind::Main), body(alias));
+    let id = "codex:thread:child";
+    let mut named = session(id, SessionKind::Main);
+    named.aliases.push(SessionId::parse(alias).unwrap());
+    f.write_session(named, body(id));
+    for (id, kind) in [
+        ("claude-code:agent:internal:1", SessionKind::Compaction),
+        ("claude-code:agent:suggest:1", SessionKind::Suggestion),
+        ("unknown-7:custom:α:1", SessionKind::Sidechain),
+    ] {
+        f.write_session(session(id, kind), body(id));
+    }
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let origins = reader
+        .query(&format!("{ORIGINS} ORDER BY pk"), &[])
+        .unwrap();
+    let stored = reader
+        .query("SELECT pk,origin AS value FROM session ORDER BY pk", &[])
+        .unwrap();
+    assert_eq!(origins, stored);
+    assert_eq!(origins.len(), 4);
+    let rows = all(&reader, "SELECT pk AS _pk FROM session", "origins").0;
+    for (origin, n) in [("codex", 1), ("claude-code", 2), ("unknown-7", 1)] {
+        assert_eq!(find(&rows, "origins", Some(origin))["selected_count"], n);
+    }
+}
