@@ -1,30 +1,53 @@
 # Search
 
-Search matches sessions, messages and annotations by their words, by fragments of text, and by meaning. It is part of the query language, not a separate tool: a single plain word on the command line is a search, a text term is one more condition, `similar:` is a ranking, and the brief of a search is a plain query the daemon builds. This page owns the plain word, full-text and substring search, hits and ranking, the search plans, counts, index maintenance, semantic ranking and `embed`, fusion, and the lists the brief of a search fuses.
+Start with a word you remember. Then narrow the results to the person who made the decision, the command that ran or the output it produced.
 
-Designs not built are in [unbuilt.md](unbuilt.md#search).
+With the [Morrow demo daemon](../README.md#a-tour-on-the-morrow-archive) running, try these from the demo directory.
 
-The language, units, defaults, paging and replies are in [query.md](query.md); the web search view is in [web-views.md](web-views.md#search-searchq).
+```sh
+polylogue --archive ./archive chrono
+polylogue --archive ./archive 'messages where written_by:human chrono'
+polylogue --archive ./archive 'tool_calls where outcome:error'
+```
 
-The search index has no legitimately incomplete state: it follows the archive, and texts not yet searchable appear in the reply's `missing` list with a degraded outcome, never as a different reply.
-
-A tool keeps an output too long for its transcript in a file of its own ([sidecars](sessions.md#sidecars-and-linked-materials)). The entry of such a result holds both the part in the transcript and the whole file, whichever arrives first, and is written again when the file changes. Of a file that holds an MCP result's content parts it takes their texts. A hit in the file is a hit of the result, and its snippet is cut from the file. Of a file longer than 8 MiB the entry holds the first 8 MiB, and of one that is not text (a NUL byte among its first 8,000 bytes) nothing. When a result names a file the archive does not hold, or one that is read in part or not at all, a search of tool output says how many such results there are, in the session it names or in the archive. Without rows its outcome is then `incomplete`, not `empty`, since the words may stand in one of those files. The numbers are counts the index keeps as results and files arrive (`output_unread`).
+The first search finds four sessions. The second finds two human messages, one about the parser and one about the README. The third finds two recorded failures, a test run and a lint check. To check a claim about a particular run, [read the call and its result](reading.md#trace). A later success can coexist with both failures.
 
 ## The plain word
 
-A single plain word as the first argument of a line is a search for that word ([interfaces.md](interfaces.md#the-first-word), rule 9): `polylogue chrono` searches prose, tool input and tool output for "chrono", each as [Terms](#terms) describes, and ranks the sessions by relevance fused with recency ([Fusion](#fusion)). `--explain` and the reply's `read_as` show the query it ran. A plain word is a selection like any other, so verbs follow it: `polylogue chrono read` reads the first match starting at its first hit, and `polylogue chrono brief` is the brief of that search ([Recall](#recall)).
+A [single word](interfaces.md#the-first-word) such as `polylogue chrono` searches prose, tool input and tool output. Polylogue combines relevance with recency to [rank the sessions](#fusion). Add `read` to open the first match at the first hit, or `brief` to get a [summary of the search](#recall). Use `--explain` or the reply’s `read_as` to see how Polylogue interpreted the line.
 
-Command, verb and unit names and saved query names are not searched as plain words. Searching for one takes inner quotes, which make it a phrase term in a query: `polylogue '"status"'` searches prose for the word "status".
+Some words already name commands, verbs, units or saved queries. To search prose for the word *status*, pass `polylogue '"status"'`. The shell removes the outer single quotes. The inner double quotes reach Polylogue and make the word a phrase.
 
 ## Terms
 
-- A bare word or `"phrase"` in a query matches prose: text blocks written by a person or a model, text whose author is unknown, and compaction summaries. Other harness prompts are excluded. Several words joined by AND must all occur in one prose block, even when a message has several blocks; `word*` is a prefix; there is no stemming.
-- `thinking:"…"` searches thinking blocks; `output:"…"` searches tool output (tool results and the bodies of Write, Edit and `apply_patch`). Several `output:` terms joined by AND must all occur in one tool output, and several `thinking:` terms in one thinking block: each index is searched once for all of its terms, as it is for several words. That holds however the conjunction is written: in any order, in parentheses, or with part of it in a `| where` stage. Words inside `annotations where …` search annotation values; in `documents`, document text. The units that search their text without an index (`annotations`, `alternates`, `queries`, `pages`, `slots`) read a bare word as a fragment of the text (`zone` finds `ozone`), `word*` as a word beginning with it and a `"phrase"` as its words in order, tokenized as below.
-- Compaction summaries are messages ([sessions.md](sessions.md#compaction-boundaries)) and are searched like prose.
-- `command ~ "…"` and `path ~ "…"` compare Unicode lowercase substrings, as `command:"…"` and `path:"…"` do. For a needle of at least three characters without NUL, the trigram index can narrow the candidates. If a single command or path matches many calls, a default page walks the calls in time order until it fills. A time filter limits the calls checked directly. Every comparison checks the actual field, including shorter needles and needles with NUL. `input ~ "…"` narrows calls already selected.
-- **Tokenization** folds case and diacritics, and folds letters with a stroke through one shared function (`ł→l`, `ø→o`, `đ→d`, `ħ→h`, `ı→i`, `ß→ss`). Anything that is not a letter, a digit or a private-use character splits words.
+| To find | Use | Where Polylogue looks |
+| --- | --- | --- |
+| Words in a conversation | `messages where chrono` | Human, model and unattributed prose, including [compaction summaries](sessions.md#compaction-boundaries). Other harness prompts are excluded. |
+| A phrase or word prefix | `"date parser"` or `pars*` | Adjacent words in order, or a word starting with the prefix. There is no stemming. |
+| Reasoning | `thinking:"date parser"` | Thinking blocks. |
+| Tool output | `output:"test result"` | Tool results and the bodies of Write, Edit and `apply_patch`. See [files linked from results](#files-linked-from-results). |
+| A command fragment | `tool_calls where command:"git status"` | The command field of a call. Use `path:` for paths. |
+| Words in a note or document | `annotations where chrono` or `documents where chrono` | Annotation values or document text. |
 
-The prose and tool output indexes store at most 32,768 bytes of each word. When that could make two words indistinguishable, search checks the whole phrase against the stored text before selecting or counting hits. Only a trailing `*` requests a prefix. Tool output relevance still uses FTS5’s indexed frequencies, so words with the same long start can affect each other’s scores.
+**Several terms must match in the same block** when joined by AND within one kind of text. Two prose terms must occur in one prose block, even if a message contains several. Two `output:` terms must occur in one output, and two `thinking:` terms in one thinking block. Reordering the terms, adding parentheses or moving part of the conjunction into `| where` keeps that rule.
+
+**Command and path filters** compare Unicode lowercase substrings. The forms `command ~ "…"` and `command:"…"` are equivalent, as are the two path forms. For three or more characters without NUL, a trigram index can narrow the candidates. A time filter limits which calls need checking. For a common term a default page can walk the calls in time order until it fills. Polylogue always checks the field itself, including for shorter fragments and fragments containing NUL. Use `input ~ "…"` to narrow calls already selected.
+
+**Text without a search index** follows different rules. In `annotations`, `alternates`, `queries`, `pages` and `slots`, a bare word matches a fragment (`zone` finds `ozone`). A trailing `*` matches the start of a word. A quoted phrase matches its words in order.
+
+**Tokenization** ignores case and diacritics and folds letters such as `ł→l`, `ø→o`, `đ→d`, `ħ→h`, `ı→i` and `ß→ss`. Letters, digits and private-use characters form words. Everything else separates them.
+
+The prose and tool output indexes store up to 32,768 bytes per word. When that could make two words indistinguishable, search checks the whole phrase against the stored text before selecting or counting hits. Only a trailing `*` requests a prefix. Tool output relevance uses FTS5’s indexed frequencies, so words with the same long start can affect each other’s scores.
+
+## Files linked from results
+
+Tools can put long output in a [separate file](sessions.md#sidecars-and-linked-materials). Polylogue indexes the transcript excerpt and the file under the same result, whichever arrives first. It updates the entry when the file changes. For an MCP result stored as content parts, it extracts the text parts. A hit in a file points back to the result and shows a snippet from the file.
+
+Polylogue reads up to 8 MiB per file. A NUL byte in the first 8,000 bytes marks a file as binary and excludes its contents. Tool output searches report how many results have missing, partial or unreadable files in the requested session or archive. The index maintains these counts in `output_unread` as results and files arrive.
+
+**Check coverage before concluding that a search found nothing.** If files could contain further matches, a search with no rows reports `incomplete` instead of `empty`. While the search index catches up, the reply reports a degraded outcome and lists texts still awaiting indexing in `missing`.
+
+See the [query guide](query.md) for units, defaults, paging and replies, the [web search view](web-views.md#search-searchq) for the browser and [proposals](unbuilt.md#search) for features still under consideration.
 
 ## Hits and ranking
 
