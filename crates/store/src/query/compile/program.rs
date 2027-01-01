@@ -240,10 +240,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|&id| {
                 let sql = if purpose.message_group.is_some() && id == units::DefaultId::Visible {
-                    format!(
-                        "m.session_pk NOT IN (SELECT hs.pk FROM session hs WHERE hs.id IN ({}))",
-                        fields::hidden_session_ids()
-                    )
+                    fields::visible_session_key("m.session_pk")
                 } else {
                     units::default_sql(id, &scope.a)
                 };
@@ -604,18 +601,41 @@ impl<'a> Compiler<'a> {
             result.order = rel.order;
             return Ok(result);
         }
-        if let Some(fields) = &parts.purpose.message_group {
-            let mut select = vec!["m.pk AS _pk".to_owned()];
+        if let Some(group) = &parts.purpose.message_group {
+            let mut select = Vec::new();
             let mut columns = vec![];
-            for field in fields {
+            for field in &group.fields {
                 let row = self.output_field(scope, field)?;
                 select.push(format!("{} AS {}", row.sql, column_sql(&row.column.name)));
                 columns.push(RelationColumn::native(row.column, scope.unit, field));
             }
-            let sql = format!(
-                "{ctes}SELECT {} FROM message m WHERE {wh}",
-                select.join(", ")
-            );
+            let fields = select.join(", ");
+            let sql = if let Some(eligible) = &group.summary {
+                // Both arms use the same compiled predicates. Visibility was
+                // already checked once per session, and own counts were
+                // folded with the default path and duplicate rules.
+                let filters = and_all(&parts.where_sql[parts.defaults_only.len()..]);
+                let own = fields::own_messages("m", None);
+                // Combine raw rows before crossing the union. A single
+                // session can straddle the cut by thousands of messages.
+                let keys = (2..=select.len() + 1)
+                    .map(|k| k.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{ctes}SELECT * FROM (
+                  WITH eligible AS MATERIALIZED ({eligible})
+                  SELECT m._count, {fields} FROM (
+                    SELECT json_extract(v.value,'$[0]') AS role,json_extract(v.value,'$[1]') AS model,
+                           s.lo AS at,NULL AS at_until,'instant' AS at_precision,v.count AS _count
+                    FROM eligible s CROSS JOIN session_field_count v ON v.session_pk=s.pk AND v.field='own'
+                    WHERE s.ready
+                  ) m WHERE {filters}
+                  UNION ALL
+                  SELECT count(*), {fields} FROM eligible s CROSS JOIN message m ON m.session_pk=s.pk
+                  WHERE NOT s.ready AND {own} AND {filters} GROUP BY {keys})")
+            } else {
+                format!("{ctes}SELECT m.pk AS _pk, {fields} FROM message m WHERE {wh}")
+            };
             let mut input = Relation::new(
                 RowSql::Derived(sql),
                 scope.unit,

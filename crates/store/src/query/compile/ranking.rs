@@ -19,7 +19,7 @@ pub(super) struct RowPurpose {
     /// A `similar:` term may rank this selection.
     pub similar: bool,
     /// Only these fields feed an immediate grouping that counts messages.
-    pub message_group: Option<Vec<String>>,
+    pub message_group: Option<relations::MessageGroup>,
 }
 
 impl RowPurpose {

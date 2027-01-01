@@ -138,6 +138,12 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                 pk: i as i64,
                 id: format!("m{i}"),
                 order: order(i),
+                role: if author == "model" {
+                    "assistant"
+                } else {
+                    "user"
+                }
+                .into(),
                 written_by: author.into(),
                 prompt_kind: (author == "human").then(|| "prose".into()),
                 model: None,

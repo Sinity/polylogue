@@ -347,6 +347,38 @@ fn write_plain_checkpoints(conn: &rusqlite::Connection, edit: impl Fn(&mut Json)
 }
 
 #[test]
+fn older_completion_checkpoints_cannot_supply_message_groups() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "A prompt"));
+    w.write("a", prose("a", 2, 2_000, "Second prompt"));
+    let groups = "SELECT value,count FROM session_field_count WHERE field='own' ORDER BY value";
+    let fresh = w.rows(groups);
+    assert!(!fresh.is_empty());
+    w.writer.stop();
+    let index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    age_ordered_rule(&index, "values", 2);
+    index
+        .execute(
+            "DELETE FROM session_field_count WHERE field IN ('own','own_span')",
+            [],
+        )
+        .unwrap();
+    write_plain_checkpoints(&index, |state| {
+        let values = &mut state["values"];
+        *values = values["values"].take();
+        let counts = values["counts"].as_object_mut().unwrap();
+        counts.remove("own");
+        counts.remove("own_span");
+    });
+    drop(index);
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(groups), fresh);
+    assert_eq!(w.writer.summarize().unwrap(), 0);
+}
+
+#[test]
 fn reopening_replaces_work_spans_that_lacked_the_message_id() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "cd /w/api && make", true, "ok"));

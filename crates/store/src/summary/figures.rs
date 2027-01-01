@@ -175,7 +175,7 @@ fn one(values: impl IntoIterator<Item = Cell>) -> Rows {
 pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
     let mut counts = counts::Value::default();
     let mut calls: BTreeMap<(Option<String>, String), i64> = BTreeMap::new();
-    let mut values = values::Value::default();
+    let mut values = values::State::default();
     let mut title = title::State::default();
     let mut inputs = session::Spans::default();
     let mut work = work::State::default();
@@ -183,7 +183,7 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
     let mut rows = SessionRows::after(pk, &Key::start());
     while let Some(m) = rows.next_message(conn)? {
         counts.add(&m);
-        values.add(&m);
+        values.add(&m)?;
         title.add(conn, &m)?;
         inputs.add(conn, &m)?;
         work.add(&m, &mut found);
@@ -244,6 +244,7 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
         (
             &VALUES,
             values
+                .finish()?
                 .counts
                 .into_iter()
                 .flat_map(|(field, counts)| {

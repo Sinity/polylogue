@@ -28,6 +28,14 @@ fn stored_and_recounted(archive: &WriterArchive) -> (Vec<Json>, Vec<Json>) {
          WHERE m.model IS NOT NULL AND m.model <> '' GROUP BY s.id, m.model
          UNION ALL SELECT s.id, 'tool', t.tool, count(*) FROM tool_call t JOIN session s ON s.pk = t.session_pk
          WHERE t.tool IS NOT NULL GROUP BY s.id, t.tool
+         UNION ALL SELECT s.id, 'own', json_array(m.role,m.model), count(*)
+         FROM message m JOIN session s ON s.pk=m.session_pk
+         WHERE m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1
+         GROUP BY s.id,m.role,m.model
+         UNION ALL SELECT s.id, 'own_span', json_array(min(m.at),max(m.at)),1
+         FROM message m JOIN session s ON s.pk=m.session_pk
+         WHERE m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1
+         GROUP BY s.id HAVING count(*)=count(*) FILTER(WHERE m.at IS NOT NULL AND m.at_precision='instant' AND m.at_until IS NULL)
          ORDER BY 1, 2, 3",
     );
     (stored, recounted)
@@ -76,7 +84,7 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
     check(&archive, "a rewrite");
     let counts = archive.rows(
         "SELECT v.field, v.value, v.count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
-         WHERE s.id = 'claude-code:s' ORDER BY 1, 2",
+         WHERE s.id = 'claude-code:s' AND v.field IN ('tool','model') ORDER BY 1, 2",
     );
     assert_eq!(
         counts,
@@ -99,7 +107,9 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
             .unwrap()
             .is_empty()
     );
-    assert!(reader.completion_values("tool", "Bash").unwrap().is_empty());
+    for (field, prefix) in [("tool", "Bash"), ("own", ""), ("own_span", "")] {
+        assert!(reader.completion_values(field, prefix).unwrap().is_empty());
+    }
     assert_eq!(
         reader.completion_values("tool", "Gre").unwrap(),
         [crate::completion::ValueCount {
