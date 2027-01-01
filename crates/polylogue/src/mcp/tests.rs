@@ -247,6 +247,30 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
     assert!(!status.is_error(), "{status:?}");
     assert_eq!(status.value().unwrap()["store"]["messages"], 1);
 
+    let mut value = status.value().unwrap().clone();
+    let reason = format!("{} check the source", "example/".repeat(22));
+    let problems = vec![reason.clone(), "second issue".to_owned()];
+    value["headline"] =
+        json!({"state":"problem","words":reason,"problems":problems,"line":"one line"});
+    let degraded = Answer::degraded(value, problems);
+    let status_command = crate::commands::command("status").unwrap();
+    let rendered = |arguments| {
+        format_answer(
+            status_command,
+            &arguments,
+            &degraded,
+            command_surface::Format::Text,
+        )
+    };
+    let text = rendered(json!({}));
+    assert_eq!(text.matches("check the source").count(), 1, "{text}");
+    assert_eq!(text.matches("second issue").count(), 1, "{text}");
+    assert!(
+        text.lines().all(|line| line.chars().count() <= 120),
+        "{text}"
+    );
+    assert_eq!(rendered(json!({"line":true})), "one line\n");
+
     // Every option of `read` reaches the daemon.
     let text = call(
         &archive,
