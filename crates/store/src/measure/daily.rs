@@ -206,18 +206,24 @@ fn gaps(sessions: &SessionsByDay, owner: i64, [mut date, end]: [jiff::civil::Dat
     }
 }
 
-/// Read recorded times for one missing day. The time index carries the
-/// order key and rowid, so the session index can reject unrelated rows
-/// before fetching messages. Equality of order keys alone is insufficient.
-/// A busy day or an unrepresentable bound leaves the direct scan in charge.
+/// Selected parts of one logical session missing the same day.
+#[derive(Default)]
+struct MissingDay {
+    parts: Vec<i64>,
+    estimate: i64,
+}
+
+/// The first seek can have stopped on an earlier gap that a sibling
+/// subsequently filled. Check the exact clipped interval for all parts
+/// before excluding those order keys from the recorded-time search.
 fn day_witness(
     conn: &rusqlite::Connection,
-    pk: i64,
+    missing: &MissingDay,
     selection: &Selection<'_>,
     day: &DaySetting,
     date: jiff::civil::Date,
-    estimate: i64,
 ) -> Result<Option<bool>> {
+    use polylogue_model::session_order::time_prefix;
     let Ok(range) = day.day(date) else {
         return Ok(None);
     };
@@ -231,19 +237,46 @@ fn day_witness(
         .min(selection.until.unwrap_or(i64::MAX));
     let dated = "SELECT pk,session_order FROM message INDEXED BY message_time
                  WHERE at>=?2 AND at<?3";
-    let sql = format!(
-        "SELECT CASE WHEN EXISTS({dated} LIMIT 1 OFFSET ?4) THEN NULL ELSE EXISTS(
-           SELECT 1 FROM ({dated}) t CROSS JOIN message m INDEXED BY message_session
-             ON m.session_pk=?1 AND m.session_order=t.session_order AND m.pk=t.pk
-           WHERE {}) END",
+    // The time index carries the order key and rowid. Only rows with
+    // displaced order keys can still match. Verify both columns in the
+    // session index before reading the message, even for tied keys.
+    let selected = format!(
+        "SELECT 1 FROM message m INDEXED BY message_session
+         WHERE m.session_pk IN (SELECT value FROM json_each(?1)) AND {}",
         population("sessions")
     );
-    // These are narrow keys, but a day with more than twice the
-    // session's size can cost more to probe than the direct scan.
-    let limit = estimate.min(32_768) * 2;
+    // A highly reordered day can also be expensive. After 1024 displaced
+    // keys a hit still proves presence, but a miss needs the direct scan.
+    let sql = format!(
+        "SELECT CASE
+           WHEN EXISTS({selected} AND m.session_order>=?5 AND m.session_order<?6
+                                  AND m.at>=?2 AND m.at<?3) THEN 1
+           WHEN EXISTS({dated} LIMIT 1 OFFSET ?4) THEN NULL
+           ELSE (SELECT CASE
+                   WHEN count(*) FILTER (WHERE EXISTS({selected} AND m.session_order=t.session_order
+                                                                AND m.pk=t.pk))>0 THEN 1
+                   WHEN count(*)<1025 THEN 0 END
+                 FROM ({dated} AND (session_order<?5 OR session_order>=?6) LIMIT 1025) t)
+         END"
+    );
+    // Bound the probe once for the group. A single part retains the
+    // original budget. Multiple parts can share up to two such budgets.
+    let limit = missing.estimate.min(if missing.parts.len() == 1 {
+        32_768
+    } else {
+        65_536
+    }) * 2;
+    let params = rusqlite::params![
+        serde_json::to_string(&missing.parts)?,
+        start,
+        end,
+        limit,
+        time_prefix(start),
+        time_prefix(end)
+    ];
     Ok(conn
         .prepare_cached(&sql)?
-        .query_row([pk, start, end, limit], |row| row.get(0))?)
+        .query_row(params, |row| row.get(0))?)
 }
 
 /// A stored lower bound is an observed start. The upper bound is also
@@ -344,32 +377,47 @@ fn session_days(
         };
         candidates.push((pk, owner, gap, estimate));
     }
+    let mut missing = BTreeMap::<_, MissingDay>::new();
     let mut unresolved = Vec::new();
     let mut owners = std::collections::HashMap::new();
     let mut estimated_rows = 0_i64;
+    let mut scan = |pk, owner| {
+        unresolved.push(pk);
+        if owner != pk {
+            owners.insert(pk, owner);
+        }
+    };
     for (pk, owner, gap, estimate) in candidates {
         if let Some(range) = gap {
             match gaps(&sessions, owner, range) {
                 Gaps::Covered => continue,
-                Gaps::One(date)
-                    if let Some(n) = estimate.filter(|&n| n >= 8192)
-                        && let Some(found) = day_witness(conn, pk, selection, day, date, n)? =>
-                {
-                    if found {
-                        sessions.entry(date).or_default().insert(owner);
-                    }
+                Gaps::One(date) if let Some(n) = estimate.filter(|&n| n >= 8192) => {
+                    let group = missing.entry((owner, date)).or_default();
+                    group.parts.push(pk);
+                    group.estimate = group.estimate.saturating_add(n);
                     continue;
                 }
                 _ => {}
             }
         }
-        unresolved.push(pk);
-        if owner != pk {
-            owners.insert(pk, owner);
-        }
+        scan(pk, owner);
         // Even a pending session's old count can inform the plan. It
         // never supplies an answer or rules a message in or out.
         estimated_rows = estimated_rows.saturating_add(estimate.unwrap_or_default());
+    }
+    for ((owner, date), group) in missing {
+        match day_witness(conn, &group, selection, day, date)? {
+            Some(true) => {
+                sessions.entry(date).or_default().insert(owner);
+            }
+            Some(false) => {}
+            None => {
+                estimated_rows = estimated_rows.saturating_add(group.estimate);
+                for pk in group.parts {
+                    scan(pk, owner);
+                }
+            }
+        }
     }
     if !unresolved.is_empty() {
         // Membership, including origin and structural descendants, has already
