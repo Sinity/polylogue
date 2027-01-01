@@ -146,6 +146,19 @@ fn message_groups_count_visible_rows() {
         // A per-message session and annotation lookup took over 37,000
         // and 47,000 steps respectively on this same population.
         assert!(role_steps < 33_000 && model_steps < 44_000);
+        let (whole, whole_steps) =
+            read("messages where role:assistant since:1969-12-01 | group by model | count");
+        assert_eq!(
+            whole,
+            group_rows(
+                &reader,
+                "messages where origin:test role:assistant since:1969-12-01 | group by model | count"
+            )
+        );
+        assert!(
+            whole_steps < model_steps,
+            "whole {whole_steps}, crossing {model_steps}"
+        );
         // Asking for the origin requires the ordinary session join.
         assert_eq!(
             roles,
@@ -210,4 +223,71 @@ fn hidden_membership_is_exact_and_false_for_a_missing_session() {
     let rows = reader.query(&sql, &[]).unwrap();
     let hidden: Vec<_> = rows.iter().map(|r| r["hidden"].as_i64()).collect();
     assert_eq!(hidden, [Some(0), Some(1), Some(0), Some(0)]);
+}
+
+#[test]
+fn message_counts_mix_whole_sessions_with_unsettled_and_partial_ones() {
+    use crate::fixture::writer::message;
+    let mut f = WriterArchive::new();
+    let answer = |id, session, at, model: Option<&str>| {
+        let mut row = message(id, session, Role::Assistant, at, vec![]);
+        row.model = model.map(str::to_owned);
+        row
+    };
+    let compare = |f: &WriterArchive| {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        for tail in [
+            "| group by role, model | count",
+            "where role:assistant since:2026-08-01 | group by model | count",
+            "where until:2026-08-01 | group by role",
+            "where since:2026-08-01 until:2026-09-01 | group by model",
+        ] {
+            let ordinary = tail.strip_prefix("where ").unwrap_or(tail);
+            assert_eq!(
+                group_rows(&reader, &format!("messages {tail}")),
+                group_rows(
+                    &reader,
+                    &format!("messages where origin:claude-code {ordinary}")
+                ),
+                "{tail}"
+            );
+        }
+    };
+    let recent = 1_785_628_800_000;
+    let mut coarse = answer("day", "uncertain", recent, Some("day"));
+    coarse.at_precision = Some(polylogue_model::Precision::Day);
+    let mut undated = answer("unknown", "uncertain", 0, Some("undated"));
+    undated.at = None;
+    undated.at_precision = None;
+    undated.at_quality = polylogue_model::TimeQuality::Unknown;
+    f.write("uncertain", vec![coarse, undated]);
+    f.write("earlier", vec![answer("a", "earlier", 1, None)]);
+    f.write(
+        "mixed",
+        vec![
+            answer("b", "mixed", 2, Some("old")),
+            answer("c", "mixed", recent, Some("")),
+        ],
+    );
+    f.write(
+        "later",
+        vec![
+            answer("d", "later", recent, Some("new")),
+            answer("e", "later", recent + 1, None),
+        ],
+    );
+    compare(&f);
+    f.write_underived(
+        "later",
+        vec![answer("f", "later", recent + 2, Some("append"))],
+    );
+    compare(&f);
+    f.writer.summarize().unwrap();
+    compare(&f);
+    f.write_snapshot(
+        "mixed",
+        vec![answer("c", "mixed", recent, Some("replacement"))],
+    );
+    compare(&f);
 }

@@ -176,6 +176,7 @@ pub(crate) struct MessageRow {
     pub pk: i64,
     pub id: String,
     pub order: Vec<u8>,
+    pub role: String,
     pub written_by: String,
     pub prompt_kind: Option<String>,
     pub model: Option<String>,
@@ -934,7 +935,7 @@ impl Rows {
                             CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
                                 SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
                                 LIMIT 1 OFFSET 1
-                            ) THEN s.input_pk END{columns}
+                            ) THEN s.input_pk END, m.role{columns}
                      FROM message m INDEXED BY message_session
                      JOIN message_parse s ON s.pk=m.statement_pk
                      WHERE m.session_pk = ?1",
@@ -947,8 +948,9 @@ impl Rows {
                 let key = Key::message(&order, &id);
                 let duplicate: bool = r.get(9)?;
                 const INPUT_PK: usize = 14;
+                const ROLE: usize = INPUT_PK + 1;
                 let header = (laying_out && !duplicate)
-                    .then(|| lines::Header::read(r, INPUT_PK + 1))
+                    .then(|| lines::Header::read(r, ROLE + 1))
                     .transpose()?;
                 Ok((
                     MessageRow {
@@ -956,6 +958,7 @@ impl Rows {
                         pk: r.get(0)?,
                         id,
                         order,
+                        role: r.get(ROLE)?,
                         written_by: r.get(3)?,
                         prompt_kind: r.get(4)?,
                         model: r.get(5)?,

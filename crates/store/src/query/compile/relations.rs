@@ -909,7 +909,11 @@ impl<'a> Compiler<'a> {
                     && purpose.within.is_none()
                     && !matches!(self.methods, Methods::Condition(_))
             })
-            .and_then(|stage| message_group(selection, stage));
+            .and_then(|stage| message_group(selection, stage))
+            .map(|fields| MessageGroup::new(self, selection, fields));
+        let weighted = message_group
+            .as_ref()
+            .is_some_and(|group| group.summary.is_some());
         // The stages read the selection's rows whole.
         let purpose = RowPurpose {
             answer: false,
@@ -924,6 +928,19 @@ impl<'a> Compiler<'a> {
         if let Some(counting) = &call_count {
             self.call_count_rows(&mut relation, counting)?;
             stages = &stages[kept + 1..];
+        }
+        if weighted {
+            let stage = count_stage.expect("an immediate message group");
+            let aggregates = stage.get(1).and_then(counts).unwrap_or_default();
+            self.relation_aggregate(
+                &mut relation,
+                group_keys(&stage[0]),
+                aggregates,
+                &[],
+                stage[0].span.start,
+                "sum(r._count)",
+            )?;
+            stages = &stages[1..];
         }
         self.lower_stages(bound, stages, relation, bound.source_condition.as_ref())
     }
@@ -2387,6 +2404,66 @@ fn counts(transform: &Transform) -> Option<&[Aggregate]> {
             Some(aggregates)
         }
         _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MessageGroup {
+    pub fields: Vec<String>,
+    pub summary: Option<String>,
+}
+
+impl MessageGroup {
+    fn new(compiler: &Compiler<'_>, selection: &Selection, fields: Vec<String>) -> Self {
+        use polylogue_query::{defaults::DefaultId::*, fields::FieldId::*, filter::Test};
+        let summary = (|| {
+            if !matches!(
+                selection.defaults.plain.as_slice(),
+                [NotDuplicate, OnActivePath, Visible] | [NotDuplicate, OnActivePath]
+            ) || !fields
+                .iter()
+                .all(|field| matches!(field.as_str(), "role" | "model"))
+            {
+                return None;
+            }
+            let mut proof = Vec::new();
+            for term in selection.conjuncts() {
+                let Filter::Field(f) = term else { return None };
+                let edge = match (&f.field, &f.test) {
+                    (MessagesRole | MessagesModel, _) => continue,
+                    (MessagesSince, Test::Time(TimeTest::Within(at))) => {
+                        time::ceil_ms(compiler.resolved(at).start())
+                    }
+                    (MessagesUntil, Test::Time(TimeTest::Within(at))) => {
+                        time::ceil_ms(compiler.resolved(at).until_bound())
+                    }
+                    _ => return None,
+                };
+                // Every instant must give the same answer to this comparison.
+                proof.push(format!("(lo >= {edge} OR hi < {edge})"));
+            }
+            let span = if proof.is_empty() {
+                "SELECT pk, NULL AS lo FROM session"
+            } else {
+                "SELECT s.pk,json_extract(b.value,'$[0]') AS lo,json_extract(b.value,'$[1]') AS hi
+                 FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field='own_span'"
+            };
+            let shown = if selection.defaults.plain.contains(&Visible) {
+                format!(" WHERE {}", fields::visible_session_key("s.pk"))
+            } else {
+                String::new()
+            };
+            let current = crate::session_sql::current("s", "values");
+            let ready = if proof.is_empty() {
+                current
+            } else {
+                format!("CASE WHEN {} THEN {current} ELSE 0 END", and_all(&proof))
+            };
+            Some(format!(
+                "SELECT pk,lo,{ready} AS ready FROM ({span}) s{shown}"
+            ))
+        })();
+        Self { fields, summary }
     }
 }
 

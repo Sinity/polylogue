@@ -112,7 +112,7 @@ impl Reader<'_> {
                 self.check()?;
                 counts.insert(row.get(0)?, row.get::<_, i64>(1)? as u64);
             }
-        } else {
+        } else if matches!(field, "model" | "tool") {
             let mut statement = conn.prepare(
                 "SELECT value, sum(count) FROM session_field_count WHERE field = ?1
                  AND value >= ?2 AND value < coalesce(?3, X'') GROUP BY value",

@@ -1123,6 +1123,15 @@ pub fn hidden(s: &str) -> String {
     )
 }
 
+/// A row with a required session key can skip joining every message to
+/// its session. Resolve today's hidden references to keys once per read.
+pub(super) fn visible_session_key(key: &str) -> String {
+    format!(
+        "{key} NOT IN (SELECT hs.pk FROM session hs WHERE hs.id IN ({}))",
+        hidden_session_ids()
+    )
+}
+
 /// Status and grouped listings start at the same targets. Keep only exact
 /// session references, even when a more specific reference parses to an ID.
 pub fn hidden_session_ids() -> String {

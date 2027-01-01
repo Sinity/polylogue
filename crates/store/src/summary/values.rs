@@ -1,5 +1,5 @@
-//! The model and tool names each session contributes to completion, folded
-//! over its messages and calls.
+//! Completion names count every statement. Message groups count only
+//! the session's own rows, preserving missing and empty model names.
 use super::Output;
 use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
@@ -16,8 +16,35 @@ pub(crate) struct Value {
     pub(super) counts: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
-impl Value {
-    pub(super) fn add(&mut self, m: &MessageRow) {
+/// Only instant times prove a whole session lies on one side of a
+/// window boundary. A coarse or missing clock leaves it to the row query.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct State {
+    values: Value,
+    range: Option<(i64, i64)>,
+    uncertain: bool,
+}
+
+impl State {
+    pub(super) fn add(&mut self, m: &MessageRow) -> Result<()> {
+        if m.own {
+            let key = serde_json::to_string(&(&m.role, &m.model))?;
+            *self
+                .values
+                .counts
+                .entry("own".into())
+                .or_default()
+                .entry(key)
+                .or_default() += 1;
+            if let (Some(at), Some("instant"), None) = (m.at, m.at_precision.as_deref(), m.at_until)
+            {
+                let (lo, hi) = self.range.get_or_insert((at, at));
+                *lo = (*lo).min(at);
+                *hi = (*hi).max(at);
+            } else {
+                self.uncertain = true;
+            }
+        }
         let model = m.model.as_deref().filter(|m| !m.is_empty());
         // A call whose tool the source does not name counts under no name.
         let tools = m.calls.iter().filter_map(|call| call.tool.as_deref());
@@ -27,34 +54,46 @@ impl Value {
             .chain(tools.map(|tool| ("tool", tool)))
         {
             *self
+                .values
                 .counts
                 .entry(field.into())
                 .or_default()
                 .entry(value.into())
                 .or_default() += 1;
         }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<Value> {
+        if let Some(range) = self.range.filter(|_| !self.uncertain) {
+            self.values.counts.insert(
+                "own_span".into(),
+                BTreeMap::from([(serde_json::to_string(&range)?, 1)]),
+            );
+        }
+        Ok(self.values)
     }
 }
 
 impl OrderedSummary for Values {
-    type State = Value;
+    type State = State;
     const NAME: &'static str = "values";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 3;
 
     fn step(
-        state: &mut Value,
+        state: &mut State,
         row: &SessionRow,
         _: &Context<'_>,
         _: &mut Output,
     ) -> Result<ResumeCheck> {
         if let SessionRow::Message(m) = row {
-            state.add(m);
+            state.add(m)?;
         }
         Ok(ResumeCheck::Continue)
     }
 
-    fn end(state: &Value, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.values = Some(state.clone());
+    fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
+        out.values = Some(state.clone().finish()?);
         Ok(())
     }
 }
