@@ -3,7 +3,7 @@
 //! a directory was is a [`DirectoryStatement`]; the store composes the
 //! statements over time and never reads a disk for them.
 
-use crate::command::{Line, PipelineCommand, effective_commands, parse};
+use crate::command::{Line, PipelineCommand, effective_commands, effective_stages, parse};
 use crate::{Timestamp, ToolAction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -291,12 +291,12 @@ pub fn git_directories(cwd: Option<&str>, command: &str) -> GitDirectories {
 /// The stages of a command, those of a script's lines included. Heredoc
 /// bodies are data and are left out.
 fn lines_of(command: &str) -> Vec<PipelineCommand> {
-    if let Line::Stages(_) = parse(command) {
-        return effective_commands(command);
+    if let line @ Line::Stages(_) = parse(command) {
+        return effective_stages(line);
     }
     let command = without_heredocs(command);
-    if let Line::Stages(_) = parse(&command) {
-        return effective_commands(&command);
+    if let line @ Line::Stages(_) = parse(&command) {
+        return effective_stages(line);
     }
     command
         .split(['\n', ';'])
@@ -355,7 +355,7 @@ const PATTERN_PROGRAMS: &[&str] = &[
 /// its lines before the first heredoc body are read one by one.
 fn stages(command: &str) -> Vec<PipelineCommand> {
     match parse(command) {
-        Line::Stages(_) => effective_commands(command),
+        line @ Line::Stages(_) => effective_stages(line),
         Line::Script => command
             .split("<<")
             .next()

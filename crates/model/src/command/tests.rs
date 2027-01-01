@@ -137,3 +137,63 @@ fn an_option_value_spelled_like_the_subcommand_is_not_the_subcommand() {
     assert_eq!(s[0].subcommand(), Some("log"));
     assert_eq!(s[0].operands(), ["x"]);
 }
+
+#[test]
+fn words_keep_quoted_runs_escapes_and_substitutions() {
+    let body = "π中 && a | b; <<x\n".repeat(1024);
+    let line = format!(r#"run a'{body}'b "c{body}\$x\q\"d" '' $(one (two) | three) && end"#);
+    let Line::Stages(stages) = parse(&line) else {
+        panic!()
+    };
+    assert_eq!(stages.len(), 2);
+    assert_eq!(
+        stages[0].args,
+        [
+            format!("a{body}b"),
+            format!("c{body}$x\\q\"d"),
+            String::new(),
+            "$(one (two) | three)".to_owned()
+        ]
+    );
+    assert_eq!(stages[1].program, "end");
+    for (line, expected) in [
+        ("run 'α | β", "α | β"),
+        ("run \"α\\", "α"),
+        ("run $(α | β", "$(α | β"),
+        ("run a\\\nb", "ab"),
+    ] {
+        let Line::Stages(stages) = parse(line) else {
+            panic!()
+        };
+        assert_eq!(stages[0].args, [expected]);
+    }
+}
+
+#[test]
+fn runner_words_mean_the_same_as_a_quoted_command() {
+    for words in [
+        &["printf", "", "a'b", "&&", "$path", "line\nbreak"][..],
+        &["env", "A=one two", "timeout", "2", "/bin/echo", "a; b"],
+        &["git", "-C", "work tree", "status", "2>", "file"],
+        &["for", "x", "in", "y"],
+        &["(test)", "()", "<<<", "x"],
+        &["x(){", "x"],
+        &["$runner", "arg"],
+        &["bash", "-c", "one && two"],
+    ] {
+        let quoted = words
+            .iter()
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let runner = PipelineCommand {
+            program: "nix".into(),
+            args: ["develop", "--command"]
+                .into_iter()
+                .chain(words.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+        };
+        assert_eq!(runner.runs(), Some(parse(&quoted)), "{words:?}");
+    }
+}

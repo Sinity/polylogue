@@ -172,3 +172,13 @@ fn git_where_the_text_does_not_say_is_unresolved() {
     assert!(!unresolved("cd $W && ls"));
     assert!(!unresolved("cd $W; cd /w/a; git status"));
 }
+
+#[test]
+fn runner_directories_survive_quoting_and_heredoc_removal() {
+    let command = "nix develop --command git -C '/home/op/work tree' status";
+    let dir = "/home/op/work tree";
+    assert_eq!(shell(command), (vec![dir.to_owned()], vec![]));
+    assert_eq!(git_directories(None, command).named, [dir]);
+    let script = format!("cat <<'EOF'\ngit -C /home/op/wrong status\nEOF\n{command}");
+    assert_eq!(git_directories(None, &script).named, [dir]);
+}
