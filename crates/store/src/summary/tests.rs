@@ -2291,13 +2291,25 @@ fn a_fold_alone_reserves_the_batch_without_reading_the_old_events() {
         })
     };
     let (alone, small) = measure(std::collections::VecDeque::from([pk]));
-    let (together, large) = measure(std::collections::VecDeque::from([pk, other]));
-    eprintln!("fold admission one held alone {small}, two measured {large} VM steps");
+    let (sized, measured) = crate::fixture::steps(&index, |_| {
+        super::Prepared::at(
+            &index,
+            pk,
+            super::Allowance::Shared(budget),
+            &super::VERSIONS,
+        )
+        .unwrap()
+        .unwrap()
+    });
+    let (together, _) = measure(std::collections::VecDeque::from([pk, other]));
+    eprintln!("fold admission 1024 events {measured} measured vs {small} held alone VM steps");
     assert_eq!(alone.kib, budget);
     assert_eq!(alone.sessions.len(), 1);
     assert_eq!(together.sessions.len(), 2);
-    assert!((1024..budget).contains(&together.kib));
-    assert!(small * 10 < large);
+    assert!((1024..budget).contains(&sized.kib));
+    assert_eq!(together.sessions[0].kib, sized.kib);
+    assert!(together.kib > sized.kib);
+    assert!(small * 10 < measured);
 }
 
 #[test]
@@ -2311,7 +2323,8 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
             6 => ("cargo build", true),
             1 => ("cargo test", true),
             3 | 5 => ("cargo test", false),
-            _ => ("cargo check", true),
+            // Exit one means no match and cannot start another streak.
+            _ => ("rg needle", false),
         };
         messages.extend(bash("s", n, 1000 + i64::from(n) * 20, cmd, ok, "result"));
     }
