@@ -192,7 +192,9 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
         [("2026-10-24".into(), 1), ("2026-10-25".into(), 1)]
     );
     db.execute_batch(
-        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
+        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session;
+         UPDATE session SET last_active_at=CASE WHEN pk%2=0 THEN 0 END,
+             last_active_precision=CASE WHEN pk%2=0 THEN 'instant' END, last_active_until=NULL",
     )
     .unwrap();
     let (raw, raw_steps) = run(&window);
