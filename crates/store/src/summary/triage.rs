@@ -10,15 +10,36 @@ use crate::Result;
 use crate::session_sql::{ROW_FACTS, RUN_ORDER, command_runs};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+/// A strict append cannot close an older call without dirtying its message.
+/// Command runs, unlike open calls, include messages off the active path.
+#[derive(Default)]
+pub(super) struct Append {
+    unfinished: bool,
+    success: bool,
+    failure: bool,
+}
+
+impl Append {
+    pub(super) fn observe(&mut self, message: &super::ordered::MessageRow) {
+        for call in &message.calls {
+            self.unfinished |= message.own && call.missing_result_message;
+            if call.command_norm.is_some() {
+                self.failure |= call.outcome == "error";
+                self.success |= call.outcome == "ok";
+            }
+        }
+    }
+}
+
 pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
     kind: Kind::AfterOrdered(|conn, pk, out, messages| {
         out.triage = match messages {
             MessageChange::Unchanged => None,
-            MessageChange::Appended { calls: false, .. } => {
-                // A message without calls can change the last prompt. A
-                // result changing an older call would dirty that call.
+            MessageChange::Appended { triage, .. } if !triage.failure => {
+                // A success can end an outstanding run but cannot change
+                // the maximum streak. Recount if it could have recovered one.
                 let prompt = ROW_FACTS[0].1("?1");
                 let published = conn
                     .prepare_cached(&format!(
@@ -28,8 +49,13 @@ pub(super) const SUMMARY: Summary = Summary {
                     .query_row([pk], read)
                     .optional()?;
                 match published {
-                    Some(row) => Some(row),
-                    None => Some(facts(conn, pk)?),
+                    Some(Facts([prompt, open, unrecovered, streak]))
+                        if !triage.success || unrecovered == 0 =>
+                    {
+                        let open = open | i64::from(triage.unfinished);
+                        Some(Facts([prompt, open, unrecovered, streak]))
+                    }
+                    _ => Some(facts(conn, pk)?),
                 }
             }
             _ => Some(facts(conn, pk)?),

@@ -121,6 +121,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                             _ => at(i),
                         },
                         outcome: if c.failed { "error" } else { "ok" }.into(),
+                        missing_result_message: result.is_none(),
                         paired: result.is_some(),
                         counted: true,
                         result: result.map(|r| ResultRow {
