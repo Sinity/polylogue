@@ -997,7 +997,7 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
 
     // Unchanged known file reuses classification without reading its header.
     let first = scan();
-    assert!(first.found.iter().any(|f| f.path == tracked));
+    assert!(first.matching.iter().any(|f| f.path == tracked));
 
     // A newly added valid file beside it is still discovered normally.
     let added = project.join("added.jsonl");
@@ -1007,14 +1007,15 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
     )
     .unwrap();
     let second = scan();
-    assert!(second.found.iter().any(|f| f.path == tracked));
-    assert!(second.found.iter().any(|f| f.path == added));
+    assert!(second.matching.iter().any(|f| f.path == tracked));
+    assert!(second.scan.found.iter().any(|f| f.path == added));
 
     // Modifying the tracked file invalidates its facts and re-runs origin.claims().
     std::fs::write(&tracked, b"still not json and longer\n").unwrap();
     let third = scan();
-    assert!(!third.found.iter().any(|f| f.path == tracked));
-    assert!(third.found.iter().any(|f| f.path == added));
+    assert!(third.matching.is_empty());
+    assert!(!third.scan.found.iter().any(|f| f.path == tracked));
+    assert!(third.scan.found.iter().any(|f| f.path == added));
 }
 
 /// A declared file that cannot be read is reported under its own path, its

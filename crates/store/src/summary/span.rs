@@ -11,7 +11,7 @@
 //! and its result (`session_sql::counts_as_action`), which later rows
 //! decide. In a session no script ran a call in, every cell counts and the
 //! fold is the answer; otherwise the end reads the session whole by that
-//! rule, as the counts summary does.
+//! rule and supplies the same calls to the counts summary.
 use super::Output;
 use super::ordered::{CallRow, Context, Key, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
@@ -73,6 +73,10 @@ struct ClockMessage {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ClockCall {
+    // A timing key can combine or rename tools, and failed is not the raw
+    // outcome. Keep the original grouping keys in disposable replay pages.
+    tool: Option<String>,
+    outcome: String,
     pub position: i64,
     pub call_id: Option<String>,
     pub result: Option<String>,
@@ -97,6 +101,12 @@ impl ClockMessage {
                     (
                         timed_call(c, 0),
                         ClockCall {
+                            tool: if replay { c.tool.clone() } else { None },
+                            outcome: if replay {
+                                c.outcome.clone()
+                            } else {
+                                String::new()
+                            },
                             position: c.position,
                             call_id: c.call_id.clone(),
                             result: c.result.as_ref().map(|r| r.id.clone()),
@@ -126,7 +136,13 @@ impl ClockMessage {
             + self
                 .calls
                 .iter()
-                .map(|(tool, c)| tool.key.capacity() + bytes(&c.call_id) + bytes(&c.result))
+                .map(|(tool, c)| {
+                    tool.key.capacity()
+                        + bytes(&c.tool)
+                        + c.outcome.capacity()
+                        + bytes(&c.call_id)
+                        + bytes(&c.result)
+                })
                 .sum::<usize>()
     }
 }
@@ -312,13 +328,29 @@ pub(crate) fn replay_rows(
     pk: i64,
     saved: Option<&mut ReplayData>,
 ) -> Result<Rows> {
+    replay_with_calls(conn, pk, saved, None)
+}
+
+fn replay_with_calls(
+    conn: &rusqlite::Connection,
+    pk: i64,
+    saved: Option<&mut ReplayData>,
+    mut groups: Option<&mut super::counts::CallGroups>,
+) -> Result<Rows> {
     let mut saved = saved;
     let events = Events::read(conn, pk, saved.as_deref_mut())?;
     let mut prefix = saved.as_deref_mut().and_then(ReplayData::take_messages);
     let mut stream = Stream::default();
     let mut out = Output::default();
     let (mut messages, mut tools) = (Vec::new(), Vec::new());
-    let mut push = |m: ClockMessage| {
+    let mut push = |mut m: ClockMessage| {
+        if let Some(groups) = &mut groups {
+            for (_, call) in &mut m.calls {
+                *groups
+                    .entry((call.tool.take(), std::mem::take(&mut call.outcome)))
+                    .or_default() += 1;
+            }
+        }
         stream.push(
             m,
             Some(Replay {
@@ -726,14 +758,28 @@ impl OrderedSummary for SessionSpan {
             {
                 return Ok(());
             }
-            let (span, facts) = crate::measure::time::derive(
+            let mut calls = super::counts::CallGroups::new();
+            let rows = replay_with_calls(
+                cx.conn,
+                cx.session_pk,
+                cx.timing.borrow_mut().as_mut(),
+                Some(&mut calls),
+            )?;
+            if let Some(counts) = &mut out.counts {
+                super::counts::replayed_calls(counts, calls)?;
+            }
+            let (span, facts) = crate::measure::time::intervals::derive_rows(
                 cx.conn,
                 cx.session_pk,
                 CLUSTER_GAP_MS,
+                rows,
+            )?;
+            let (first, changed) = crate::measure::time::intervals::changed_suffix(
+                cx.conn,
+                cx.session_pk,
+                facts,
                 cx.timing.borrow_mut().as_mut(),
             )?;
-            let (first, changed) =
-                crate::measure::time::intervals::changed_suffix(cx.conn, cx.session_pk, facts)?;
             out.whole_intervals = Some((from.clone(), first, changed));
             out.span = Some(Box::new(span));
             return Ok(());

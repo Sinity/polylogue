@@ -286,6 +286,33 @@ fn interval_replay_reads_only_own_messages_across_pages() {
     assert!(replay < full, "timing {replay} vs all {full}");
 }
 
+fn compare_call_groups(
+    db: &rusqlite::Connection,
+    pk: i64,
+    groups: crate::summary::counts::CallGroups,
+) {
+    use crate::summary::{Kind, Output, counts, ordered::MessageChange};
+    let (expected, full) = crate::fixture::steps(db, |_| counts::refresh_tools(db, pk).unwrap());
+    let mut projection = counts::refresh_tools(db, pk).unwrap();
+    counts::replayed_calls(&mut projection, groups).unwrap();
+    assert_eq!(projection, expected);
+    let mut output = Output {
+        counts: Some(projection),
+        ..Output::default()
+    };
+    let Kind::AfterOrdered(compute) = counts::TOOL_COUNTS.kind else {
+        unreachable!()
+    };
+    let (_, reused) = crate::fixture::steps(db, |_| {
+        compute(db, pk, &mut output, &MessageChange::Replay).unwrap()
+    });
+    assert_eq!(output.counts, Some(expected));
+    assert_eq!(
+        reused, 0,
+        "grouping the same calls again cost {reused} of {full} steps"
+    );
+}
+
 #[test]
 fn timing_script_bounds_match_the_independent_call_population() {
     use crate::fixture::writer::{WriterArchive, bash};
@@ -338,6 +365,15 @@ fn timing_script_bounds_match_the_independent_call_population() {
     });
     actual.sort_unstable();
     assert_eq!(actual, expected);
+    db.execute_batch(
+        "UPDATE tool_call SET tool=NULL, outcome='error' WHERE call_id='t2';
+        UPDATE tool_call SET tool='other' WHERE call_id='t254';",
+    )
+    .unwrap();
+    let mut groups = crate::summary::counts::CallGroups::new();
+    let _rows = super::replay_with_calls(&db, pk, None, Some(&mut groups)).unwrap();
+    assert_eq!(groups.get(&(None, "error".to_owned())), Some(&1));
+    compare_call_groups(&db, pk, groups);
     eprintln!("timing script walk: {steps} steps");
 }
 
@@ -415,8 +451,11 @@ fn a_timing_edit_reuses_only_pages_whose_calls_and_results_precede_it() {
     saved.messages.before(&late);
     assert_eq!(saved.messages.pages.len(), 1);
     saved.resume(&crate::summary::Key::start(), Vec::new());
-    let (actual, fast) =
-        crate::fixture::steps(&db, |_| replay_rows(&db, pk, Some(&mut saved)).unwrap());
+    let mut groups = crate::summary::counts::CallGroups::new();
+    let (actual, fast) = crate::fixture::steps(&db, |_| {
+        super::replay_with_calls(&db, pk, Some(&mut saved), Some(&mut groups)).unwrap()
+    });
+    compare_call_groups(&db, pk, groups);
     let (full, all) = crate::fixture::steps(&db, |_| replay_rows(&db, pk, None).unwrap());
     assert_ne!(initial.facts, full.facts);
     assert_eq!(actual.facts, full.facts);
