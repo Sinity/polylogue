@@ -1496,6 +1496,21 @@ pub(super) fn listing_wait(wait: &str, channel: Channel) -> Result<Duration, Fai
     })
 }
 
+/// Explain and execute the same projection and page size. Only execution
+/// consumes a continuation or asks the ranker for scores.
+fn listing_request<'a>(
+    rows: &'a Rows,
+    text: &'a str,
+    context: Arc<Context>,
+) -> crate::daemon::query::QueryRequest<'a> {
+    crate::daemon::query::QueryRequest {
+        page_size: rows.page_size.map(std::num::NonZeroU64::get),
+        why: rows.why,
+        fields: &rows.fields,
+        ..crate::daemon::query::QueryRequest::new(text, context)
+    }
+}
+
 /// The listing's page of rows, with the ranking the archive's settings
 /// allow, and whether an empty page should wait for another read. Only
 /// a terminal page hands over to the optional count.
@@ -1519,11 +1534,7 @@ fn rows_page<'daemon>(
         |ranking_identity, near| {
             let ask = crate::daemon::query::QueryRequest {
                 cursor: call.cursor,
-                page_size: rows.page_size.map(std::num::NonZeroU64::get),
-                why: rows.why,
-                fields: &rows.fields,
-                ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
-                    .ranked(ranking_identity, near)
+                ..listing_request(rows, query, Arc::clone(&context)).ranked(ranking_identity, near)
             };
             crate::daemon::query::listing(&reader, ask, call, fixed, started, |prepared| {
                 prepared.retain_relevant_gaps(&mut missing);
@@ -1736,12 +1747,12 @@ fn explain(
         LineSubject::References(_) => SelectionForm::References,
     };
     let (plan, sessions) = match &given {
-        LineSubject::Query(text) => plan(call, text)?,
+        LineSubject::Query(text) => plan(call, rows, text)?,
         LineSubject::Reference(reference)
             if polylogue_query::catalog::reference_unit(reference).is_some()
                 || matches!(reference, Reference::Result { .. }) =>
         {
-            plan(call, &reference.selection_text())?
+            plan(call, rows, &reference.selection_text())?
         }
         LineSubject::References(references)
             if references
@@ -1826,6 +1837,7 @@ fn session_steps(
 /// The selection query's plan.
 fn plan(
     call: &Call<'_>,
+    rows: &Rows,
     text: &str,
 ) -> Result<(Option<serde_json::Value>, Vec<SessionSteps>), Failure> {
     let reader = call.reader()?;
@@ -1842,7 +1854,7 @@ fn plan(
                 crate::daemon::query::QueryRequest {
                     embeddings: true,
                     ranking_identity,
-                    ..crate::daemon::query::QueryRequest::new(text, context)
+                    ..listing_request(rows, text, context)
                 },
             )
         },

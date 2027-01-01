@@ -47,10 +47,13 @@ fn input(id: &str) -> String {
 fn read(f: &WriterArchive, id: &str) -> SessionLineage {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    reader
-        .lineage_root(&SessionId::parse(id).unwrap())
-        .unwrap()
-        .unwrap()
+    let session = SessionId::parse(id).unwrap();
+    let lineage = reader.lineage_root(&session).unwrap().unwrap();
+    assert_eq!(
+        &reader.logical_root(&session).unwrap(),
+        lineage.root.as_ref().unwrap_or(&session)
+    );
+    lineage
 }
 fn rooted(root: &str, depth: u64) -> SessionLineage {
     SessionLineage {

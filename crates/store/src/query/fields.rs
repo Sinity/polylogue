@@ -1196,13 +1196,7 @@ pub fn sessions_showing(texts: &str) -> String {
     )
 }
 
-/// The known logical root's ID, or the session's ID when its ancestry is unresolved.
-pub fn logical_root_id(s: &str) -> String {
-    format!(
-        "coalesce({}, {s}.id)",
-        crate::lineage::lineage_column_sql(&format!("{s}.pk"), "root")
-    )
-}
+pub use crate::lineage::logical_root_id;
 
 /// The logical root's integer row key for joining to stored rows.
 pub fn logical_root(s: &str) -> String {

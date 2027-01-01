@@ -160,8 +160,8 @@ pub fn summary(reader: &Reader<'_>) -> Result<Summary> {
     let (selected_sessions, global_sessions, pending) = reader.conn()?.query_row(
         &format!(
             "SELECT count(*),(SELECT count(*) FROM temp.measure_default),coalesce(sum(NOT ({})),0)
-             FROM temp.measure_member m CROSS JOIN session s ON s.pk=m.pk",
-            session_sql::current("s", "session_span")
+             FROM temp.measure_member m",
+            session_sql::current("m", "session_span")
         ),
         [],
         |r| <(u64, u64, u64)>::try_from(r),
