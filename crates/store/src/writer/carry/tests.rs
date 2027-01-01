@@ -130,3 +130,45 @@ fn carrying_fields_visits_stored_diagnostics_instead_of_every_read_path() {
     );
     assert!(all < deletes, "{all} >= {deletes}");
 }
+
+#[test]
+fn an_unchanged_start_does_not_visit_every_parse_for_each_predecessor() {
+    let mut w = WriterArchive::new();
+    w.write("s", crate::fixture::writer::prose("s", 1, 1000, "question"));
+    w.writer.stop();
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let through = crate::index::file::index_position(&index).unwrap().inputs;
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let (old, _) = origin.narrow_predecessors().next().unwrap();
+    index
+        .execute("UPDATE parse_state SET parser_version=?1", [&old])
+        .unwrap();
+    let versions = crate::stored_chains::parser_versions_at(&index, through)
+        .unwrap()
+        .unwrap();
+    assert!(versions.contains(&old));
+    assert!(
+        crate::stored_chains::parser_versions_at(&index, through + 1)
+            .unwrap()
+            .is_none()
+    );
+    index
+        .execute(
+            "UPDATE parse_state SET parser_version=?1",
+            [origin.parse_version()],
+        )
+        .unwrap();
+    index
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "parse_state",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    carry_unchanged_parses(&mut index, through).unwrap();
+    // An unfollowed input invalidates the shortcut and requires the ordinary
+    // parse-state check, which this connection deliberately refuses.
+    assert!(carry_unchanged_parses(&mut index, through + 1).is_err());
+}
