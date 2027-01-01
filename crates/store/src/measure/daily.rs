@@ -145,41 +145,45 @@ fn logical_roots(
 
 type SessionsByDay = BTreeMap<jiff::civil::Date, std::collections::HashSet<i64>>;
 
-/// Both endpoints are observed inside the selection. Stop at the first
-/// unproven day. Earlier hits remain valid if the caller also reads the
-/// rows, and sets count them once.
+/// A clipped endpoint may have lost the observation that proved it.
+/// Seek one shown message inside each unproven part of the window.
+/// A missed seek proves nothing about gaps: order time can differ from
+/// message time. Fall back to the rows and let the sets absorb repeats.
 fn occupied_days(
     sessions: &mut SessionsByDay,
     witness: &mut rusqlite::Statement<'_>,
     pk: i64,
     day: &DaySetting,
-    mut date: jiff::civil::Date,
-    last: jiff::civil::Date,
+    [start, stop]: [i64; 2],
+    [first, last]: [bool; 2],
 ) -> Result<bool> {
     use polylogue_model::session_order::time_prefix;
-    while date < last {
+    let left = crate::calendar::date(day, start)?;
+    let right = crate::calendar::date(day, stop)?;
+    let mut date = left;
+    loop {
+        if !(first && date == left || last && date == right) {
+            let Ok(range) = day.day(date) else {
+                return Ok(false);
+            };
+            let a = range.start.as_millisecond().max(start);
+            let b = range.end.as_millisecond().min(stop.saturating_add(1));
+            if !witness.query_row(
+                rusqlite::params![pk, time_prefix(a), time_prefix(b), a, b],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(false);
+            }
+        }
         sessions.entry(date).or_default().insert(pk);
+        if date == right {
+            return Ok(true);
+        }
         let Ok(next) = date.tomorrow() else {
             return Ok(false);
         };
-        if next == last {
-            sessions.entry(last).or_default().insert(pk);
-            return Ok(true);
-        }
-        let Ok(range) = day.day(next) else {
-            return Ok(false);
-        };
-        let a = range.start.as_millisecond();
-        let b = range.end.as_millisecond();
-        if !witness.query_row(
-            rusqlite::params![pk, time_prefix(a), time_prefix(b), a, b],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Ok(false);
-        }
         date = next;
     }
-    Ok(false)
 }
 
 /// A stored lower bound is an observed start. The upper bound is also
@@ -238,19 +242,15 @@ fn session_days(
             if start > stop {
                 continue;
             }
-            if first || last {
-                let left = crate::calendar::date(day, start)?;
-                let right = crate::calendar::date(day, stop)?;
-                if left == right {
-                    sessions.entry(left).or_default().insert(pk);
-                    continue;
-                }
-                if first
-                    && last
-                    && occupied_days(&mut sessions, &mut witness, pk, day, left, right)?
-                {
-                    continue;
-                }
+            if occupied_days(
+                &mut sessions,
+                &mut witness,
+                pk,
+                day,
+                [start, stop],
+                [first, last],
+            )? {
+                continue;
             }
         }
         unresolved.push(pk);
