@@ -89,16 +89,14 @@ pub(super) fn structured_read_without_deadline(
 ) -> Result<(ReadPage, usize), String> {
     let mut request = RunnableRequest::new("rows", arguments, uuid::Uuid::now_v7().to_string());
     request.deadline = command_surface::Deadline::None;
+    request.format = command_surface::Format::Json;
     read_on_peer(peer, &request)
 }
 
 fn read_on_peer(peer: &mut Peer, request: &RunnableRequest) -> Result<(ReadPage, usize), String> {
-    // The typed page travels as structured data with `format: json`.
-    let request = RunnableRequest {
-        format: command_surface::Format::Json,
-        ..request.clone()
-    };
-    let projected = crate::commands::declarations().mcp_call(&request).unwrap();
+    // Follow the returned request without supplying a missing format.
+    assert_eq!(request.format, command_surface::Format::Json);
+    let projected = crate::commands::declarations().mcp_call(request).unwrap();
     assert_eq!(projected["arguments"].get("deadline"), Some(&Value::Null));
     let (reply, wire_bytes) = peer.request_with_wire_bytes(json!({
         "jsonrpc":"2.0", "id":uuid::Uuid::now_v7().to_string(), "method":"tools/call", "params":projected
@@ -107,6 +105,12 @@ fn read_on_peer(peer: &mut Peer, request: &RunnableRequest) -> Result<(ReadPage,
     let result = &reply["result"];
     let failed = result["isError"].as_bool().unwrap_or(false);
     let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    // A client that consumes text alone must see the same page and
+    // runnable requests as a structured client, including on retries.
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        result["structuredContent"]
+    );
     let page = decode_page(text, result["structuredContent"].clone(), failed)
         .map_err(|error| error.message)?;
     Ok((page, wire_bytes))
@@ -182,6 +186,11 @@ fn mcp_read_pages_execute_the_generated_continuation_without_losing_unicode() {
         .next
         .clone()
         .expect("bounded first page has continuation");
+    let (continued, _) = read_on_peer(&mut peer, &first_next.request).unwrap();
+    let (retried, _) = read_on_peer(&mut peer, &first_next.request).unwrap();
+    assert!(!continued.document.items.is_empty());
+    assert_eq!(retried.document.items, continued.document.items);
+    assert_eq!(retried.snapshot.selection, continued.snapshot.selection);
     let mut invalid = first_next.clone();
     invalid.request.arguments["steps"][0]["view"] = json!("dialogue");
     let error = execute_ready(&archive, &invalid).unwrap_err();

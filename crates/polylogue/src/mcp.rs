@@ -76,23 +76,25 @@ fn bad_request(message: &str) -> String {
 
 /// The text of an answer: the value as its operation's own text view (a
 /// listing's table, a read's Markdown, `status`'s view, `help`'s manual),
-/// then the shared failure and footer lines. With `format: json` the value
-/// travels as data and the text is the lines alone; the tool result then
-/// carries the whole answer ([`command_surface::mcp_tool_result`]).
+/// then the shared failure and footer lines. JSON clients get the complete
+/// envelope as text from [`command_surface::mcp_tool_result`].
 fn format_answer(
     command: &Command,
     arguments: &Value,
     answer: &Answer<Value>,
     format: command_surface::Format,
 ) -> String {
-    let mut text = if format == command_surface::Format::Json {
-        String::new()
-    } else {
-        answer
-            .value()
-            .map(|value| value_text(command, arguments, value))
-            .unwrap_or_default()
-    };
+    if format == command_surface::Format::Json {
+        return if answer.is_error() {
+            agent_diagnostics(answer)
+        } else {
+            String::new()
+        };
+    }
+    let mut text = answer
+        .value()
+        .map(|value| value_text(command, arguments, value))
+        .unwrap_or_default();
     let diagnostics = agent_diagnostics(answer);
     if !diagnostics.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
@@ -350,14 +352,15 @@ fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -
         ));
         (text, answer)
     });
-    let result = command_surface::mcp_tool_result(format, text, &answer);
-    let mut blocks = result["content"].clone();
+    let mut result = command_surface::mcp_tool_result(format, text, &answer);
+    let mut blocks = result["content"].take();
     if !answer.is_error()
         && let Some(image) = attachment_image(&answer)
         && let Some(items) = blocks.as_array_mut()
     {
         items.push(image);
     }
+    drop(answer);
     let content = serde_json::from_value(blocks)
         .expect("the shared MCP result's content matches the transport schema");
     // The constructors mark the result complete for peers of newer protocols.
@@ -366,7 +369,7 @@ fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -
     } else {
         CallToolResult::success(content)
     };
-    reply.structured_content = result.get("structuredContent").cloned();
+    reply.structured_content = result.get_mut("structuredContent").map(Value::take);
     reply
 }
 
