@@ -2082,10 +2082,11 @@ fn a_repeat_of_the_shown_message_counts_for_the_sessions_title() {
 }
 
 #[test]
-fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
+fn three_distinct_copies_keep_their_own_contents_when_links_or_prefixes_arrive_last() {
+    use polylogue_model::{CopyMode, CopyObservation, CopyRun};
     let mut previous = None;
-    for links_first in [true, false] {
-        let w = test_archive();
+    for (prefix, links_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut w = test_archive();
         let mut edges = batch(
             "edges",
             Route::Live,
@@ -2094,6 +2095,18 @@ fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
             &["zebra", "apple", "berry"],
         );
         for child in ["apple", "berry"] {
+            if prefix {
+                edges.parse[0].output.copies.push(CopyObservation::Source {
+                    run: CopyRun {
+                        parent: sid("zebra"),
+                        child: sid(child),
+                        mode: CopyMode::FromChain,
+                        source: None,
+                    },
+                    expected_members: None,
+                });
+                continue;
+            }
             edges.parse[0].output.links.push(Link {
                 parent: sid("zebra"),
                 child: sid(child),
@@ -2105,6 +2118,8 @@ fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
                 evidence: "synthetic continuation".into(),
             });
         }
+        let stated = edges.parse[0].clone();
+        let source = (edges.input.clone(), edges.length);
         let mut batches = vec![edges];
         for name in ["zebra", "apple", "berry"] {
             batches.push(batch(
@@ -2118,17 +2133,25 @@ fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
         if !links_first {
             batches.reverse();
         }
-        for file in batches {
+        let shown = |w: &TestArchive| {
+            query(
+                w,
+                "SELECT s.id AS session, m.id, m.copy_of FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id",
+            )
+        };
+        let mut unlinked = None;
+        for (n, file) in batches.into_iter().enumerate() {
+            if n == 3 && !links_first {
+                w = w.reopen_after(|_| {});
+                unlinked = Some(shown(&w));
+            }
             w.store_reading(file, Some(&SOURCE_RECORD)).unwrap();
             assert!(w.writer.flush().unwrap().errors.is_empty());
         }
         for name in ["zebra", "apple", "berry"] {
             assert_eq!(texts(&w, name), [name]);
         }
-        let rows = query(
-            &w,
-            "SELECT s.id AS session, m.id, m.copy_of FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id",
-        );
+        let rows = shown(&w);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["id"], "claude-code:common");
         assert!(
@@ -2137,5 +2160,26 @@ fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
                 .all(|row| row["copy_of"] == "claude-code:common")
         );
         assert_eq!(previous.get_or_insert_with(|| rows.clone()), &rows);
+        if let Some(before) = unlinked {
+            // A reference alone cannot explain copies. Restoring the
+            // original evidence in a reparse must recover the same IDs.
+            let mut reference = stated.clone();
+            reference.output.copies.clear();
+            reference.output.links.clear();
+            for child in ["apple", "berry"] {
+                let mut link = Link::new(LinkKind::Reference, sid("zebra"), sid(child), "mention");
+                link.reason = Some(polylogue_model::ReferenceReason::Mention);
+                reference.output.links.push(link);
+            }
+            for (part, expected) in [(reference, before), (stated, rows)] {
+                let mut replacement = Replacement::new().unwrap();
+                replacement.push(part).unwrap();
+                w.writer
+                    .replace_chain(source.0.clone(), 1, source.1, replacement)
+                    .unwrap();
+                assert!(w.writer.flush().unwrap().errors.is_empty());
+                assert_eq!(shown(&w), expected);
+            }
+        }
     }
 }

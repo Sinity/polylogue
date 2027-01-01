@@ -457,6 +457,21 @@ impl ReplacedChain {
         for (session, call, ..) in before.outcomes.symmetric_difference(&after.outcomes) {
             touched.calls.insert((session.clone(), call.clone()));
         }
+        // The origin selector uses existence of a pair, independently
+        // of a run's member digest, source or commit position.
+        fn pairs(prefixes: &BTreeSet<Prefix>) -> BTreeSet<(&str, &str)> {
+            prefixes
+                .iter()
+                .map(|p| (p.parent.as_str(), p.child.as_str()))
+                .collect()
+        }
+        let old_pairs = pairs(&before.prefixes);
+        let new_pairs = pairs(&after.prefixes);
+        for &(parent, child) in old_pairs.symmetric_difference(&new_pairs) {
+            touched
+                .origin_pairs
+                .insert((parent.to_owned(), child.to_owned()));
+        }
         for prefix in before.prefixes.symmetric_difference(&after.prefixes) {
             touched.sessions.insert(prefix.parent.clone());
             touched.sessions.insert(prefix.child.clone());
@@ -486,7 +501,17 @@ fn touch_link(
          WHERE statement=?1 AND (input_pk,chain) IS NOT (?2,?3))",
         params![statement, input_pk, chain],
     )? {
-        touched.origin_links.insert(statement.to_vec());
+        let (parent, child, kind, ..): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = serde_json::from_slice(statement)?;
+        if kind != "reference" {
+            touched.origin_pairs.insert((parent, child));
+        }
     }
     touched.links.insert(statement.to_vec());
     Ok(())

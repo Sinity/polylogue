@@ -56,11 +56,9 @@ pub(crate) struct ChangedNames {
     pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
-    /// Links stated for the first time, and links no other chain states any
-    /// more when one withdraws its statement.
-    /// Only these can change which conversation is the origin of a message
-    /// both state; restating a stored link leaves every origin as it was.
-    pub origin_links: BTreeSet<Vec<u8>>,
+    /// Pairs whose link or copied prefix can change the origin of a
+    /// contested message. Several statements can name the same pair.
+    pub origin_pairs: BTreeSet<(String, String)>,
     pub documents: BTreeSet<String>,
     /// Directories affected by changed statements, including outside descendants' ancestors.
     pub directories: BTreeSet<String>,
@@ -115,7 +113,7 @@ impl ChangedNames {
         self.names_without_id.extend(unit.names_without_id);
         self.hook_rows.extend(unit.hook_rows);
         self.links.extend(unit.links);
-        self.origin_links.extend(unit.origin_links);
+        self.origin_pairs.extend(unit.origin_pairs);
         self.documents.extend(unit.documents);
         self.directories.extend(unit.directories);
         for (id, added) in unit.message_additions {
@@ -465,6 +463,15 @@ fn write_copies(
                     None => (chain.input, chain.chain, step.parse_version.as_str()),
                 };
                 chain.changes.link_child(tx, &child)?;
+                // A prefix can arrive independently of any link, in a
+                // declaration or with its first member. Subsequent parts
+                // of the same prefix leave the pair in place.
+                if !replacing && !touched.storing && !tx.exists(
+                    "SELECT EXISTS(SELECT 1 FROM shared_prefix WHERE parent_id=?1 AND child_id=?2)",
+                    params![parent, child],
+                )? {
+                    touched.origin_pairs.insert((parent.clone(), child.clone()));
+                }
                 let key: i64 = tx.prepare_cached(
                     "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,mode,source_input,source_chain,source_version,expected_members,commit_number)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -867,11 +874,15 @@ fn write_links(
         if let Some((bytes, committed)) = stored {
             stated.link = merge_link(stated.link, serde_json::from_slice(&bytes)?);
             stated.committed = stated.committed.max(committed);
-        } else if !tx.exists(
-            "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
-            [&statement],
-        )? {
-            touched.origin_links.insert(statement.clone());
+        } else if link.kind != polylogue_model::LinkKind::Reference
+            && !tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
+                [&statement],
+            )?
+        {
+            touched
+                .origin_pairs
+                .insert((link.parent.to_string(), link.child.to_string()));
         }
         if stated.write(tx, chain.input_pk, chain.chain, &statement)? {
             touched.links.insert(statement);

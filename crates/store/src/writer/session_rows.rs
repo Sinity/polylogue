@@ -693,7 +693,7 @@ impl<'c> CompositionWork<'_, 'c> {
             named_sessions: _,
             remarked,
             links,
-            origin_links,
+            origin_pairs,
             documents,
             event_additions,
             message_additions: _,
@@ -729,20 +729,10 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
-        // A link names which of two conversations is the origin of a message
-        // both state with different content: compose those messages again
-        // when such a link appears or leaves. A message stated while the
-        // link stands is composed through its own change.
+        // A link or copied prefix can decide the origin of contested
+        // messages already stated by both ends of a pair.
         let mut endpoints = Vec::new();
-        for statement in &origin_links {
-            let (parent, child, ..): (
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ) = serde_json::from_slice(statement)?;
+        for (parent, child) in origin_pairs {
             let ends = smaller_first(tx, &child, &parent)?;
             // Probe the other end by message ID. Unary + keeps SQLite
             // from scanning that session once per candidate.
