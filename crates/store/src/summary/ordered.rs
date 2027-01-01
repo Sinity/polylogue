@@ -1043,8 +1043,8 @@ impl Rows {
             String::new()
         };
         let own = crate::session_sql::own_messages("m", None);
-        let (input, join, filter) = if self.timing_only {
-            ("NULL", "", format!(" AND {own}"))
+        let (input, join, filter, own) = if self.timing_only {
+            ("NULL", "", format!(" AND {own}"), "1")
         } else {
             // One statement is enough for the usual input span. Test for a
             // second via the covering index in both initial and resumed folds.
@@ -1055,6 +1055,7 @@ impl Rows {
                  ) THEN s.input_pk END",
                 "JOIN message_parse s ON s.pk=m.statement_pk",
                 String::new(),
+                own.as_str(),
             )
         };
         self.messages.fill(
@@ -1168,6 +1169,8 @@ impl Rows {
         // Every tool-call row belongs to a tool-call block. The block scan
         // has already told us which messages can have calls.
         if m.blocks.iter().any(|block| block.kind == "tool_call") {
+            // A message has one block per position, and a block has at
+            // most one call. The result ID is unique across messages.
             m.calls = conn
                 .prepare_cached(&format!(
                     "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
@@ -1180,11 +1183,11 @@ impl Rows {
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
-                     ORDER BY b.position, t.call_id, t.command_norm, t.tool",
+                     ORDER BY b.position",
                     crate::session_sql::own_messages("rm", None),
-                    crate::session_sql::counts_as_action("t"),
+                    crate::session_sql::counts_joined_action("t", "?4", "rm"),
                 ))?
-                .query_map(params![m.pk, m.at, self.session_pk], |r| {
+                .query_map(params![m.pk, m.at, self.session_pk, m.order], |r| {
                     let order: Option<Vec<u8>> = r.get(9)?;
                     Ok(CallRow {
                         pk: r.get(0)?,
