@@ -5,24 +5,45 @@
 //! which one session's change would make stale in many others, nor any
 //! cost, which depends on the reader's prices.
 
-use super::{Kind, Summary};
+use super::{Kind, Summary, ordered::MessageChange};
 use crate::Result;
 use crate::session_sql::{ROW_FACTS, RUN_ORDER, command_runs};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
     kind: Kind::AfterOrdered(|conn, pk, out, messages| {
-        if !matches!(messages, super::ordered::MessageChange::Unchanged) {
-            out.triage = Some(facts(conn, pk)?);
-        }
+        out.triage = match messages {
+            MessageChange::Unchanged => None,
+            MessageChange::Appended { calls: false, .. } => {
+                // A message without calls can change the last prompt. A
+                // result changing an older call would dirty that call.
+                let prompt = ROW_FACTS[0].1("?1");
+                let published = conn
+                    .prepare_cached(&format!(
+                    "SELECT {prompt}, unfinished_tool_call, unrecovered_failures, failure_streak
+                     FROM session_triage WHERE session_pk=?1"
+                ))?
+                    .query_row([pk], read)
+                    .optional()?;
+                match published {
+                    Some(row) => Some(row),
+                    None => Some(facts(conn, pk)?),
+                }
+            }
+            _ => Some(facts(conn, pk)?),
+        };
         Ok(())
     }),
 };
 
 /// One row of `session_triage`: the values of [`ROW_FACTS`], in its order.
 pub(crate) struct Facts(pub(super) [i64; ROW_FACTS.len()]);
+
+fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Facts> {
+    Ok(Facts([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]))
+}
 
 pub(super) fn facts(conn: &Connection, session_pk: i64) -> Result<Facts> {
     let [(_, prompt), (_, unfinished), _, _] = ROW_FACTS;
@@ -41,9 +62,7 @@ pub(super) fn facts(conn: &Connection, session_pk: i64) -> Result<Facts> {
         prompt("?1"),
         unfinished("?1")
     );
-    Ok(conn.prepare_cached(&sql)?.query_row([session_pk], |row| {
-        Ok(Facts([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]))
-    })?)
+    Ok(conn.prepare_cached(&sql)?.query_row([session_pk], read)?)
 }
 
 pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &Facts) -> Result<()> {

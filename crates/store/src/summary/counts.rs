@@ -105,7 +105,7 @@ pub(super) const TOOL_COUNTS: Summary = Summary {
             return Ok(());
         }
         let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
-        group_calls(conn, pk, counts)
+        group_calls(conn, pk, counts, messages)
     }),
 };
 
@@ -116,21 +116,48 @@ pub(super) fn refresh_tools(conn: &Connection, pk: i64) -> Result<Projection> {
         value: read(conn, pk, true)?,
         tool_counts: Calls::Keep,
     };
-    group_calls(conn, pk, &mut counts)?;
+    group_calls(conn, pk, &mut counts, &MessageChange::Replay)?;
     Ok(counts)
 }
 
-fn group_calls(conn: &Connection, pk: i64, counts: &mut Projection) -> Result<()> {
+fn group_calls(
+    conn: &Connection,
+    pk: i64,
+    counts: &mut Projection,
+    messages: &MessageChange,
+) -> Result<()> {
     counts.value.tool_calls = 0;
     counts.value.errors = 0;
-    let groups: Vec<(Option<String>, String, i64)> = conn
-        .prepare_cached(&format!(
-            "SELECT t.tool,t.outcome,count(*) {}
+    // A published prefix includes the result of every earlier pairing.
+    // The dirty key moves back to the call when a new result changes it.
+    // Read only blocks of new messages, plus one row per published group.
+    let groups: Vec<(Option<String>, String, i64)> =
+        if let MessageChange::Appended { after, .. } = messages {
+            conn.prepare_cached(&format!(
+                "SELECT tool,outcome,sum(n) FROM (
+                SELECT g.value ->> 0 AS tool,g.value ->> 1 AS outcome,g.value ->> 2 AS n
+                FROM session s CROSS JOIN json_each(s.tool_counts) g WHERE s.pk=?1
+                UNION ALL
+                SELECT t.tool,t.outcome,1
+                FROM message m INDEXED BY message_session
+                CROSS JOIN block b ON b.message_pk=m.pk
+                CROSS JOIN tool_call t ON t.call_block_pk=b.pk
+                WHERE m.session_order>?2 AND t.session_pk=?1 AND {} AND {}
+             ) GROUP BY tool,outcome ORDER BY tool,outcome",
+                crate::session_sql::own_messages("m", Some("=?1")),
+                crate::session_sql::counts_as_action("t")
+            ))?
+            .query_map(params![pk, after], |row| <(_, _, _)>::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            conn.prepare_cached(&format!(
+                "SELECT t.tool,t.outcome,count(*) {}
                  GROUP BY t.tool,t.outcome ORDER BY t.tool,t.outcome",
-            CountPopulation::Calls.source("=?1")
-        ))?
-        .query_map([pk], |row| <(_, _, _)>::try_from(row))?
-        .collect::<rusqlite::Result<_>>()?;
+                CountPopulation::Calls.source("=?1")
+            ))?
+            .query_map([pk], |row| <(_, _, _)>::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?
+        };
     for (_, outcome, n) in &groups {
         counts.value.tool_calls += n;
         if outcome == "error" {

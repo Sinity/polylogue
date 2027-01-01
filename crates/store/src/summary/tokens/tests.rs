@@ -362,7 +362,7 @@ fn an_append_groups_new_responses_with_their_exact_prior_totals() {
     let next = driver
         .resume(pk, &pending.from, token.summary, None)
         .unwrap();
-    let MessageChange::Appended(after) = next.messages else {
+    let MessageChange::Appended { after, .. } = next.messages else {
         panic!("expected an append")
     };
     let (expected, full) =

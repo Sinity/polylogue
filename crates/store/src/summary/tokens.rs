@@ -128,7 +128,7 @@ fn compute(
     out.tokens = match messages {
         MessageChange::Unchanged => None,
         MessageChange::Replay => Some(read(conn, &rows_sql(), [session_pk])?),
-        MessageChange::Appended(after) => Some(read(
+        MessageChange::Appended { after, .. } => Some(read(
             conn,
             &groups(true),
             rusqlite::params![session_pk, after],
