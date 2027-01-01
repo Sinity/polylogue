@@ -70,11 +70,10 @@ pub(crate) fn state(conn: &Connection, session_pk: i64) -> Result<Option<LineSta
         .transpose()
 }
 
-/// What a run computed, for the writer to apply ([`apply`]): the lines
-/// from `from` on, which replace those stored there, and the new state.
+/// Lines and state to publish together ([`apply`]).
 pub(super) struct Lines {
-    /// The first old line to delete, absent for a pure append.
-    from: Option<i64>,
+    /// The new lines overlap previously published positions.
+    replacing: bool,
     lines: Output,
     state: LineState,
 }
@@ -139,8 +138,6 @@ impl Output {
             file.write_all(&page)?;
             self.pages += 1;
         }
-        #[cfg(any(test, feature = "fixture"))]
-        counted::add(&counted::LINES, self.tail.len() as u64);
         self.tail.clear();
         self.bytes = 0;
         Ok(())
@@ -170,13 +167,17 @@ impl Output {
 
 /// Replace only the changed suffix and publish its counters.
 pub(super) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
-    if let Some(from) = lines.from {
+    if lines.replacing {
         tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND position >= ?2")?
-            .execute(params![session_pk, from])?;
+            .execute(params![session_pk, lines.state.entries])?;
+        lines
+            .lines
+            .visit(|page| replace_lines(tx, session_pk, page))?;
+    } else {
+        lines
+            .lines
+            .visit(|page| insert_lines(tx, session_pk, page))?;
     }
-    lines
-        .lines
-        .visit(|page| insert_lines(tx, session_pk, page))?;
     // A session without lines keeps no line state, however it came to have
     // none (never had a line, or its last line moved to another session):
     // its next run starts whole and a read finds it empty.
@@ -192,6 +193,43 @@ pub(super) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
              WHERE state <> excluded.state",
         )?
         .execute(params![session_pk, state])?;
+    }
+    Ok(())
+}
+
+/// Compare one contiguous page at a time. A changed call must still
+/// pass through DELETE and INSERT so the spawn-card triggers see it move.
+fn replace_lines(tx: &Connection, session_pk: i64, lines: &[Line]) -> Result<()> {
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return Ok(());
+    };
+    let mut changed = Vec::new();
+    let mut start = 0;
+    let mut select = tx.prepare_cached(
+        "SELECT position AS seq, source_key AS unit, message_pk, event_pk,
+                counts, body AS entry, class, call_id
+         FROM transcript_line WHERE session_pk=?1 AND position BETWEEN ?2 AND ?3
+         ORDER BY position",
+    )?;
+    for old in select.query_map(params![session_pk, first.seq, last.seq], Line::from_row)? {
+        let old = old?;
+        let i = (old.seq - first.seq) as usize;
+        if lines[i] == old {
+            if start < i {
+                changed.push(&lines[start..i]);
+            }
+            start = i + 1;
+        }
+    }
+    if start < lines.len() {
+        changed.push(&lines[start..]);
+    }
+    for run in changed {
+        tx.prepare_cached(
+            "DELETE FROM transcript_line WHERE session_pk=?1 AND position BETWEEN ?2 AND ?3",
+        )?
+        .execute(params![session_pk, run[0].seq, run[run.len() - 1].seq])?;
+        insert_lines(tx, session_pk, run)?;
     }
     Ok(())
 }
@@ -219,6 +257,8 @@ fn insert_lines(tx: &Connection, session_pk: i64, lines: &[Line]) -> Result<()> 
             9,
             &rows,
         )?;
+        #[cfg(any(test, feature = "fixture"))]
+        counted::add(&counted::LINES, rows.len() as u64);
         rows.clear();
     }
     Ok(())
@@ -935,12 +975,9 @@ impl Layout {
             ),
         };
         #[cfg(any(test, feature = "fixture"))]
-        {
-            counted::add(&counted::UNITS, self.read);
-            counted::add(&counted::LINES, self.lines.tail.len() as u64);
-        }
+        counted::add(&counted::UNITS, self.read);
         Ok(Lines {
-            from: replaced,
+            replacing: replaced.is_some(),
             lines: self.lines,
             state: LineState {
                 append_seq,

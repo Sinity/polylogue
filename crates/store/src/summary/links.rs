@@ -195,6 +195,30 @@ fn pull_requests(output: &str) -> Vec<(String, i64, String)> {
         .collect()
 }
 
+/// Compare only the portion being replayed. Keep earlier evidence and
+/// other producers' rows. Finish the read before changing the same table.
+fn withdraw<P: rusqlite::Params>(
+    tx: &Connection,
+    session_pk: i64,
+    after: &Key,
+    select: &str,
+    delete: &str,
+    stale: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Option<P>>,
+) -> Result<()> {
+    let removed = tx
+        .prepare_cached(select)?
+        .query_map(params![session_pk, after.0], stale)?
+        .filter_map(|row| row.transpose())
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !removed.is_empty() {
+        let mut statement = tx.prepare_cached(delete)?;
+        for key in removed {
+            statement.execute(key)?;
+        }
+    }
+    Ok(())
+}
+
 /// Replaces the links this summary found for the session after `after`
 /// (the row a run started after) with `found`; those found before stay.
 pub(super) fn apply(
@@ -203,19 +227,66 @@ pub(super) fn apply(
     after: &Key,
     found: &CallLinks,
 ) -> Result<()> {
-    tx.prepare_cached(
-        "DELETE FROM commit_link
-         WHERE session_pk = ?1 AND evidence = 'commit-output' AND row_key > ?2",
-    )?
-    .execute(params![session_pk, after.0])?;
-    tx.prepare_cached(
-        "DELETE FROM pull_request_link WHERE session_pk = ?1 AND evidence = 'gh-output' AND row_key > ?2",
-    )?
-    .execute(params![session_pk, after.0])?;
-    tx.prepare_cached("DELETE FROM issue_link WHERE session_pk=?1 AND row_key>?2")?
-        .execute(params![session_pk, after.0])?;
-    tx.prepare_cached("DELETE FROM session_url WHERE session_pk = ?1 AND row_key > ?2")?
-        .execute(params![session_pk, after.0])?;
+    withdraw(
+        tx,
+        session_pk,
+        after,
+        "SELECT commit_hash, evidence_block_pk, row_key FROM commit_link
+         WHERE session_pk=?1 AND evidence='commit-output' AND row_key>?2",
+        "DELETE FROM commit_link WHERE session_pk=?1 AND commit_hash=?2",
+        |r| {
+            let hash: String = r.get(0)?;
+            let block: Option<i64> = r.get(1)?;
+            let at = Key(r.get(2)?);
+            let kept = found
+                .commits
+                .get(&hash)
+                .is_some_and(|(b, k)| Some(*b) == block && *k == at);
+            Ok((!kept).then_some((session_pk, hash)))
+        },
+    )?;
+    withdraw(
+        tx,
+        session_pk,
+        after,
+        "SELECT repo, number, url, row_key FROM pull_request_link
+         WHERE session_pk=?1 AND evidence='gh-output' AND row_key>?2",
+        "DELETE FROM pull_request_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
+        |r| {
+            let repo: String = r.get(0)?;
+            let number: i64 = r.get(1)?;
+            let url: Option<String> = r.get(2)?;
+            let at = Key(r.get(3)?);
+            let kept =
+                url.is_some_and(|url| found.pulls.get(&(repo.clone(), number, url)) == Some(&at));
+            Ok((!kept).then_some((session_pk, repo, number)))
+        },
+    )?;
+    withdraw(
+        tx,
+        session_pk,
+        after,
+        "SELECT repo, number, evidence_block_pk, row_key FROM issue_link
+         WHERE session_pk=?1 AND row_key>?2",
+        "DELETE FROM issue_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
+        |r| {
+            let key: (String, i64) = (r.get(0)?, r.get(1)?);
+            let kept = found.issues.get(&key) == Some(&(r.get(2)?, Key(r.get(3)?)));
+            Ok((!kept).then_some((session_pk, key.0, key.1)))
+        },
+    )?;
+    withdraw(
+        tx,
+        session_pk,
+        after,
+        "SELECT url, row_key FROM session_url WHERE session_pk=?1 AND row_key>?2",
+        "DELETE FROM session_url WHERE session_pk=?1 AND url=?2",
+        |r| {
+            let url: String = r.get(0)?;
+            let kept = found.urls.get(&url) == Some(&Key(r.get(1)?));
+            Ok((!kept).then_some((session_pk, url)))
+        },
+    )?;
     let mut url = tx.prepare_cached(
         "INSERT OR IGNORE INTO session_url(session_pk, url, row_key) VALUES (?1, ?2, ?3)",
     )?;
