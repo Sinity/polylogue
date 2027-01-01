@@ -201,3 +201,47 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
         assert_eq!(snippets[0].as_ref().unwrap().message, "claude-code:own-0");
     }
 }
+
+#[test]
+fn common_output_postings_decide_before_the_block_index() {
+    let count = (SMALL_SCOPE + 1) * SCOPE_ADVANTAGE;
+    let mut fixture = WriterArchive::new();
+    let id = "claude-code:distinct";
+    let mut messages: Vec<_> = (0..count)
+        .map(|n| {
+            said(
+                id,
+                &format!("claude-code:item-{n}"),
+                n as i64,
+                &format!("common edge item{n}"),
+            )
+        })
+        .collect();
+    messages.push(said(id, "claude-code:last", 0, "common"));
+    fixture.write_session(session(id), messages);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let scope = format!("SELECT 1 FROM block LIMIT {}", SMALL_SCOPE + 1);
+    let driver = |word| {
+        reader
+            .search_driver(&scope, &[], SnippetIndex::Output, word, false, || Ok(false))
+            .unwrap()
+    };
+    // Exactly the bound must exhaust the expansion and drive by index.
+    assert_eq!(driver("edge"), SearchDriver::Index);
+    let (plan, steps) = crate::fixture::steps(conn, |_| driver("common"));
+    assert_eq!(plan, SearchDriver::Scope);
+    // Compare the entire decision to just the old occurrence probe.
+    let (_, seeks) = crate::fixture::steps(conn, |_| {
+        let sql = format!(
+            "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id LIMIT ?2",
+            matching_texts("?1", "common")
+        );
+        let mut probe = conn.prepare(&sql).unwrap();
+        let mut rows = probe.query(params!["common", count + 1]).unwrap();
+        while rows.next().unwrap().is_some() {}
+    });
+    eprintln!("Output planner steps {seeks} occurrence probe, {steps} whole decision");
+    assert!(steps < seeks, "{steps} vs {seeks}");
+}
