@@ -1688,6 +1688,25 @@ impl IndexWriterThread {
                 .is_some_and(|done| self.after_log_copy(done));
             if !turn.group.is_empty() {
                 self.write_group(std::mem::take(&mut turn.group));
+                // Work can arrive while SQLite writes the first group.
+                // Give those rows one chance to share the live commit.
+                // Never wait, chase the queue or cross a log copy or flush.
+                if turn.drained
+                    && hold == turn::Hold::Nothing
+                    && !turn.follow
+                    && self
+                        .batch
+                        .as_ref()
+                        .is_some_and(|batch| batch.waited_for && !batch.full(self.log_per_row))
+                {
+                    match rx.try_recv() {
+                        Ok(IndexWriterMessage::Batch(next)) if next.waits == Waits::Reader => {
+                            self.write_group([Rows::Parsed(next)]);
+                        }
+                        Ok(other) => held_back.push_front(other),
+                        Err(_) => {}
+                    }
+                }
             }
             self.apply_summaries(&mut turn);
             self.settle_search(&mut turn, &mut held_back);
@@ -2043,7 +2062,7 @@ impl IndexWriterThread {
 
     /// Queue neighbours share publication, never commit. Release each
     /// payload before answering its sender or taking the next unit.
-    fn write_group(&mut self, group: Vec<Rows>) {
+    fn write_group(&mut self, group: impl IntoIterator<Item = Rows>) {
         for rows in group {
             let mut parsed = match rows {
                 Rows::Parsed(parsed) => parsed,

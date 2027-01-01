@@ -1520,8 +1520,8 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     assert_eq!(appended.output.counts, whole.output.counts);
     assert_eq!(appended.output.values, whole.output.values);
     assert_eq!(
-        serde_json::to_value(&appended.output.span).unwrap(),
-        serde_json::to_value(&whole.output.span).unwrap()
+        serde_json::to_value(appended.output.span.as_deref()).unwrap(),
+        serde_json::to_value(whole.output.span.as_deref()).unwrap()
     );
 }
 
@@ -2299,8 +2299,8 @@ fn late_clocks_resume_from_the_nearest_compatible_prefix() {
         assert_eq!(resumed.output.counts, whole.output.counts);
         assert_eq!(resumed.output.values, whole.output.values);
         assert_eq!(
-            serde_json::to_value(resumed.output.span).unwrap(),
-            serde_json::to_value(whole.output.span).unwrap()
+            serde_json::to_value(resumed.output.span.as_deref()).unwrap(),
+            serde_json::to_value(whole.output.span.as_deref()).unwrap()
         );
     }
 }
@@ -2676,7 +2676,7 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             end_states: Some(&cache),
         };
         let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
-        let prior = serde_json::to_value(&seed.output.span).unwrap();
+        let prior = serde_json::to_value(seed.output.span.as_deref()).unwrap();
         assert!(seed.output.whole_intervals.is_some());
         let key = |kind: &str| {
             db.query_row(
@@ -2700,14 +2700,20 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         assert_eq!(append.read, 1);
         if messages == 0 {
             assert!(append.output.whole_intervals.is_some());
-            assert_ne!(serde_json::to_value(&append.output.span).unwrap(), prior);
+            assert_ne!(
+                serde_json::to_value(append.output.span.as_deref()).unwrap(),
+                prior
+            );
             continue;
         }
         assert!(append.output.span.is_none() && append.output.whole_intervals.is_none());
         cache.lock().unwrap().publish(pk, append.end.unwrap(), 2);
         let (stale, full) =
             crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
-        assert_eq!(serde_json::to_value(&stale.output.span).unwrap(), prior);
+        assert_eq!(
+            serde_json::to_value(stale.output.span.as_deref()).unwrap(),
+            prior
+        );
         assert!(stale.output.whole_intervals.is_some());
         eprintln!("event append versus replay: {short}/{full} steps");
         assert!(short < full / 2);
@@ -2719,6 +2725,7 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             .resume(pk, &key("task_complete"), Some(3), None)
             .unwrap();
         assert!(next.output.whole_intervals.is_some());
+        assert_eq!(next.output.previous_span, stale.output.span);
 
         // The new event precedes the published tail but follows every
         // message. Rediscover the clocks without rebuilding message inputs.
@@ -2731,10 +2738,12 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         let (whole, rebuilt) =
             crate::fixture::steps(&db, |_| driver.resume(pk, &from, None, None).unwrap());
         assert!(late.output.whole_intervals.is_some());
+        assert_eq!(late.output.previous_span, next.output.span);
+        assert!(whole.output.previous_span.is_none());
         assert_eq!(late.output.whole_intervals, whole.output.whole_intervals);
         assert_eq!(
-            serde_json::to_value(late.output.span).unwrap(),
-            serde_json::to_value(whole.output.span).unwrap()
+            serde_json::to_value(late.output.span.as_deref()).unwrap(),
+            serde_json::to_value(whole.output.span.as_deref()).unwrap()
         );
         eprintln!("late event, published messages {kept} vs {rebuilt} steps");
         assert!(kept < rebuilt);

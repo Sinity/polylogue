@@ -53,6 +53,9 @@ pub(crate) struct ReplayData {
     key_bytes: usize,
     reuse: Reuse,
     pub(crate) messages: ClockMessages,
+    /// Only a published end can offer these as previous output.
+    span: Option<std::sync::Arc<Timing>>,
+    span_bytes: usize,
     // Final rows from a publication or compared with that publication.
     intervals: Vec<blake3::Hash>,
 }
@@ -68,14 +71,35 @@ enum Reuse {
 impl ReplayData {
     pub(crate) fn size(&self) -> usize {
         self.events_size()
+            + self.span_bytes
             + self.messages.size()
             + self.intervals.capacity() * size_of::<blake3::Hash>()
+    }
+
+    pub(crate) fn span(&self) -> Option<std::sync::Arc<Timing>> {
+        self.span.clone()
+    }
+
+    /// Count owned strings once on the worker, outside the end-state lock.
+    pub(crate) fn set_span(&mut self, span: Option<std::sync::Arc<Timing>>) {
+        self.span_bytes = span.as_deref().map_or(0, |(span, parties)| {
+            size_of::<Timing>()
+                + span.active.capacity() * size_of::<(i64, i64)>()
+                + parties.capacity() * size_of::<PartyTime>()
+                + parties.iter().map(|row| row.key.capacity()).sum::<usize>()
+                + span.time_source.capacity()
+                + span.ends_with.capacity()
+                + span.ends_with_message.as_ref().map_or(0, String::capacity)
+                + span.last_stop_reason.as_ref().map_or(0, String::capacity)
+        });
+        self.span = span;
     }
 
     const PAGE: usize = 256;
 
     pub(crate) fn keep_verified(&mut self, rows: usize) {
         self.intervals.truncate(rows / Self::PAGE);
+        self.set_span(None);
     }
 
     fn events_size(&self) -> usize {
@@ -418,7 +442,7 @@ impl Rows {
     }
 }
 
-pub(crate) type Derived = ((Span, Vec<PartyTime>), Vec<Interval>);
+pub(crate) type Derived = (Timing, Vec<Interval>);
 pub(crate) fn derive(
     conn: &Connection,
     pk: i64,

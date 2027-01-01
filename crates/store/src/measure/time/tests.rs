@@ -1439,3 +1439,73 @@ fn the_first_item_clock_needs_the_calls_original_turn() {
     assert_eq!(actual, derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
     assert!(actual.1.iter().any(|f| f.end == Some(2917)));
 }
+
+#[test]
+fn a_published_timing_changes_only_its_edited_keys() {
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 1000, "question"));
+    w.writer.summarize().unwrap();
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = Connection::open(w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+        .unwrap();
+    let apply = |next: &Timing, prior: Option<&Timing>| {
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        let before = db.total_changes();
+        let start = std::time::Instant::now();
+        let ((), steps) = crate::fixture::steps(&db, |_| {
+            let tx = db.unchecked_transaction().unwrap();
+            write(&tx, pk, next, prior).unwrap();
+            tx.commit().unwrap();
+        });
+        let elapsed = start.elapsed();
+        let changed = db.total_changes() - before;
+        let frames: i64 = db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
+            .unwrap();
+        let (span, parties, _) = read(&db, pk, false).unwrap();
+        assert_eq!(span.as_ref(), Some(&next.0));
+        assert_eq!(parties, next.1);
+        (changed, frames, steps, elapsed)
+    };
+    for n in [8, 11883] {
+        let mut old = Prefix::of_events(100, 800).finish();
+        old.0.active = vec![(100, 110), (120, 130), (300, 400), (500, 600)];
+        old.1 = (0..n)
+            .map(|i| PartyTime {
+                party: Party::Tool,
+                key: format!("command {i:05}"),
+                ms: i,
+            })
+            .collect();
+        let mut next = old.clone();
+        next.0.active = vec![(100, 130), (200, 230), (300, 400)];
+        next.1[1].ms = 88;
+        next.1.remove(3);
+        next.1.push(PartyTime {
+            party: Party::Tool,
+            key: "new".into(),
+            ms: 1,
+        });
+        apply(&old, None);
+        let full = apply(&next, None);
+        apply(&old, None);
+        let delta = apply(&next, Some(&old));
+        let unchanged = apply(&next, Some(&next));
+        eprintln!(
+            "{n} keys, (changes, WAL frames, VM steps, time) full {full:?}, delta {delta:?}, identical {unchanged:?}"
+        );
+        assert_eq!(delta.0, 7);
+        assert_eq!((unchanged.0, unchanged.1), (0, 0));
+        if n > 1000 {
+            assert!(delta.1 * 4 < full.1 && delta.2 * 100 < full.2);
+        }
+        let removed = Prefix::default().finish();
+        apply(&removed, Some(&next));
+    }
+}

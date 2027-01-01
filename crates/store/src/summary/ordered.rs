@@ -121,6 +121,10 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let _ = replay_rows(&db, pk, Some(&mut timing)).unwrap();
     let size = timing.size();
     assert!(size > 0);
+    timing.set_span(Some(Arc::new(
+        crate::measure::time::Prefix::of_events(1, 2).finish(),
+    )));
+    assert!(timing.size() > size);
     let mut cache = EndStates::default();
     let order = |at| polylogue_model::session_order::message_order(Some(at), "input", 0, 0);
     let prefix = Arc::new(MessagePrefix {
@@ -1183,23 +1187,30 @@ impl OrderedSummaryDriver<'_> {
                 // As with stored states: intervals written whole replace
                 // those of the states before the row that asked for it.
                 let whole_from = states.span.whole_from();
-                if whole_from.is_some() {
+                {
                     let mut cache = polylogue_model::LockExt::locked(end_states);
-                    // A stored checkpoint cannot prove membership. A
-                    // matching publication proves it only through the
-                    // chosen state. Replace everything that followed it.
+                    // A retry can reuse immutable inputs, never the totals
+                    // its rejected write proposed. Take this before moving
+                    // the replay data out of the published end.
                     let published = cache.published(session_pk, resume_at);
-                    let messages_intact = published.and_then(|s| s.messages_before(from)).is_some();
-                    let appended = published
-                        .and_then(|saved| saved.states.last())
-                        .is_some_and(|end| end.after == after);
-                    let mut timing = cache.take_timing(session_pk, resume_at);
-                    cx.timing_unchanged = appended && events_only;
-                    if !appended && !messages_intact {
-                        timing.messages.before(from);
+                    output.previous_span = published.and_then(|s| s.timing.span());
+                    if whole_from.is_some() {
+                        // A stored checkpoint cannot prove membership. A
+                        // matching publication proves it only through the
+                        // chosen state. Replace everything that followed it.
+                        let messages_intact =
+                            published.and_then(|s| s.messages_before(from)).is_some();
+                        let appended = published
+                            .and_then(|saved| saved.states.last())
+                            .is_some_and(|end| end.after == after);
+                        let mut timing = cache.take_timing(session_pk, resume_at);
+                        cx.timing_unchanged = appended && events_only;
+                        if !appended && !messages_intact {
+                            timing.messages.before(from);
+                        }
+                        timing.resume(&after, clocks);
+                        *cx.timing.borrow_mut() = Some(timing);
                     }
-                    timing.resume(&after, clocks);
-                    *cx.timing.borrow_mut() = Some(timing);
                 }
                 let candidates = open
                     .into_iter()
@@ -1267,10 +1278,12 @@ impl OrderedSummaryDriver<'_> {
                     }
                 }
             }
+            let mut timing = cx.timing.take().unwrap_or_default();
+            timing.set_span(output.span.clone().or_else(|| output.previous_span.take()));
             let id = polylogue_model::LockExt::locked(cache).put(
                 session_pk,
                 candidates,
-                cx.timing.take().unwrap_or_default(),
+                timing,
                 last_message,
                 prefix,
                 process_bound,
