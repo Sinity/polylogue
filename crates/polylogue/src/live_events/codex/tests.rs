@@ -31,7 +31,7 @@ fn fake_codex(dir: &Path, notifications: Vec<Value>) -> crate::live_events::fake
 fn closing_signals_the_reader_before_waiting_for_its_socket() {
     use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
-    let _server = fake_codex(dir.path(), Vec::new());
+    let _server: crate::live_events::fake_codex::FakeCodex = fake_codex(dir.path(), Vec::new());
     let connection = CodexConnection::open(&dir.path().join("app-server-control.sock")).unwrap();
     let socket = std::sync::Arc::clone(&connection.socket);
     let open = std::sync::Arc::clone(&connection.open);
