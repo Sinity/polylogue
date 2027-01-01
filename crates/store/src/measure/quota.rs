@@ -6,10 +6,10 @@
 //! labelled so. A figure no source gives is `None`.
 
 use super::{Selection, UsageMeasure, usage};
-use crate::{Reader, Result, SqlValue};
+use crate::{Reader, Result};
 use polylogue_model::{QuotaLimit, QuotaSample, Timestamp};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 const MINUTE: i64 = 60_000;
@@ -699,13 +699,18 @@ impl NewestReports {
             } else {
                 ("event m INDEXED BY event_kind", "?3 = 0")
             };
+            // The report's place, including the event ID, settles ties.
+            // Read ranges in storage order so neighboring reports share
+            // one decoded group even when their clocks are interleaved.
+            let mut content = crate::content::Reader::default();
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT s.origin, m.at, m.id, {}
+                "SELECT s.origin, m.at, m.id, p.content_group,
+                        p.content_start + p.content_length, p.data_length
                  FROM {events}
                  CROSS JOIN event_parse p ON p.pk=m.statement_pk
                  CROSS JOIN session s ON s.pk=m.session_pk
-                 WHERE m.kind=?1 AND m.at>=?2 AND {after}",
-                crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
+                 WHERE m.kind=?1 AND m.at>=?2 AND {after}
+                 ORDER BY p.content_group",
             ))?;
             let mut rows = stmt.query(rusqlite::params![
                 polylogue_model::reports::QUOTA_REPORT,
@@ -716,9 +721,14 @@ impl NewestReports {
                 let tool: String = row.get(0)?;
                 let at: i64 = row.get(1)?;
                 let id: String = row.get(2)?;
-                let value: serde_json::Value =
-                    crate::encoding::read_json(&row.get::<_, Vec<u8>>(3)?)?;
-                let report: polylogue_model::QuotaReport = serde_json::from_value(value)?;
+                let report: polylogue_model::QuotaReport = content.json(
+                    conn,
+                    crate::content::ContentRange {
+                        group: row.get(3)?,
+                        start: row.get(4)?,
+                        length: row.get(5)?,
+                    },
+                )?;
                 for mut sample in observations(&tool, Some(at), &report.sample) {
                     sample.measured_at = report.measured_at.map(Timestamp::unix_ms).or(Some(at));
                     let Some(measured) = measured(&sample) else {
@@ -775,32 +785,28 @@ pub fn current_cached(
         .iter()
         .map(|(key, held)| (key.clone(), held.sample.clone()))
         .collect();
-    let tools: Vec<&str> = known.iter().map(|(tool, _)| *tool).collect();
-    if !tools.is_empty() {
-        let placeholders = (0..tools.len())
-            .map(|n| format!("?{}", n + 2))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut sessions = conn.prepare(&format!(
-            "SELECT pk, origin, last_active_at, commit_number FROM session
-         WHERE last_active_at >= ?1 AND origin IN ({placeholders})
-         ORDER BY last_active_at DESC"
-        ))?;
-        let params = std::iter::once(SqlValue::Int(since))
-            .chain(tools.iter().map(|tool| SqlValue::Text((*tool).to_owned())));
-        let recent = sessions.query_map(rusqlite::params_from_iter(params), |row| {
-            <(i64, String, i64, i64)>::try_from(row)
+    // Only transcripts can hold embedded message samples. Visit each
+    // origin separately so that once its limits are settled, no older
+    // sessions of that origin need to be opened or even enumerated.
+    let mut sessions = conn.prepare_cached(
+        "SELECT pk, last_active_at, commit_number FROM session INDEXED BY session_origin_activity
+         WHERE has_transcript=1 AND origin=?1 AND last_active_at>=?2
+         ORDER BY last_active_at DESC, id DESC",
+    )?;
+    for tool in known.iter().map(|(tool, _)| *tool).collect::<BTreeSet<_>>() {
+        let recent = sessions.query_map(rusqlite::params![tool, since], |row| {
+            <(i64, i64, i64)>::try_from(row)
         })?;
         // A time range here would revisit every other session's messages
         // for each session whose samples need refreshing.
-        let mut samples = conn.prepare(
+        let mut samples = conn.prepare_cached(
             "SELECT at, json_extract(attrs_json, '$.production.quota')
              FROM message INDEXED BY message_session
              WHERE session_pk = ?1 AND at >= ?2
                AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
         )?;
         for session in recent {
-            let (session, tool, last_activity, changed) = session?;
+            let (session, last_activity, changed) = session?;
             // Each limit of the tool, declared or read, is settled once a
             // reading of it is at least as new as this session's last
             // activity, which bounds every sample the session holds.
@@ -821,7 +827,7 @@ pub fn current_cached(
                     mine().any(|((_, _, minutes), held)| *minutes == limit.minutes && as_new(held))
                 }) && mine().all(|(_, held)| as_new(held));
             if settled {
-                continue;
+                break;
             }
             let held = cache.sessions.get(&session).filter(|held| {
                 cache.index == index && held.changed == changed && held.since <= since
@@ -836,7 +842,7 @@ pub fn current_cached(
                 for row in rows {
                     let (at, sample) = row?;
                     let sample: QuotaSample = serde_json::from_str(&sample)?;
-                    for sample in observations(&tool, Some(at), &sample) {
+                    for sample in observations(tool, Some(at), &sample) {
                         offer(&mut latest, sample);
                     }
                 }

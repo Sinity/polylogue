@@ -199,6 +199,18 @@ fn current_quota_skips_unrelated_recent_events_and_settled_sessions() {
             sample("five_hour", 300, true, Some(17.0), T0 + DAY, None),
         )],
     );
+    // Older sessions of the settled origin must not cost a step per
+    // session, even while another tool has no report at all.
+    crate::archive::open_write(&fixture.archive.paths().index_db(), 16)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024)
+             INSERT INTO session(id,origin,native_id,kind,commit_number,has_transcript,
+                                 last_active_at,last_active_precision)
+             SELECT 'claude-code:old-'||i,'claude-code','old-'||i,'main',1,1,?1-i,'ms' FROM n",
+            [T0],
+        )
+        .unwrap();
     // With statistics the time indexes can look cheaper for both reads.
     crate::archive::open_write(&fixture.archive.paths().index_db(), 16)
         .unwrap()
@@ -552,6 +564,16 @@ fn quota_reports_are_read_from_where_the_last_read_ended() {
         steps * 10 < whole,
         "two new reports cost {steps} steps, all of them {whole}"
     );
+
+    // A report recorded last can describe an older provider reading.
+    let mut delayed = report("delayed", 95.0);
+    delayed.measured_at = Timestamp::from_unix_ms(T0 - 20);
+    fixture.events = vec![event("quota_report", T0 + 8, delayed)];
+    fixture.write(
+        "observed",
+        vec![message("delayed", "observed", Role::User, T0 + 8, vec![])],
+    );
+    assert_eq!(read(T0 + 10).0, Some(20.0));
 
     // The newest one is gone: the one before it counts again.
     crate::archive::open_write(&fixture.archive.paths().index_db(), 16)
