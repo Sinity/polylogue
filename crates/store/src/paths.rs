@@ -172,6 +172,11 @@ impl HomePaths {
         self.home.join("run-state.json")
     }
 
+    /// Disposable file positions at a proven inputs.db commit.
+    pub(crate) fn watched_positions(&self) -> PathBuf {
+        self.home.join("watched-positions.zst")
+    }
+
     /// The comparison cache of tool-database reads: what each input's newest
     /// stored dump states, stamped with the revision it was built from
     /// (`tool_databases/catalog.rs`). Run state, not archive content:

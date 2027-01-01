@@ -187,7 +187,9 @@ are kept. The slow request itself has no statements, only its sample.
 
 `background` lists the threads that follow commits (`polylogue-notices`,
 `polylogue-status`, `polylogue-warm`, `polylogue-live`, `polylogue-acts` and
-`polylogue-embed`): the runs, SQLite steps and time of all their statements
+`polylogue-embed`), the summary workers and the parse pool. Idle parse workers
+can borrow a session summary, so a busy parser can be folding a transcript.
+Use `threads[].doing` to distinguish the two. The counters give the runs, SQLite steps and time of all their statements
 since the daemon started, and the 16 statements with the most steps, without
 literals or values. Work repeated after every commit shows here, though no
 single run of it is slow. Two readings some minutes apart give the rate. It
@@ -236,7 +238,7 @@ Every cache and every kind of work in flight has a fixed size, except the lookup
 
 | Component | Size |
 |---|---:|
-| the serving index writer's page cache | 512 MiB |
+| the serving index writer's page cache | 64 MiB |
 | an index writer's page cache while its index fills from empty, a private replacement beside the serving writer included | 2 GiB |
 | each archive file writer's page cache | 32 MiB |
 | each search and summary connection's page cache | 16 MiB |

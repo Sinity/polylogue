@@ -25,7 +25,7 @@ pub(crate) use segments::{insert_extent, load_extent, record_committed_end};
 pub const LEVEL: i32 = 3;
 
 /// What one look at a file found. Equal facts mean nothing is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileFacts {
     pub device: u64,
     pub inode: u64,

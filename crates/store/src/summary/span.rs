@@ -62,7 +62,7 @@ struct Stream {
 /// The inputs to a timing replay, before any late event is applied.
 /// Keep the derived command key and classifications, never the command
 /// body or the message's blocks.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ClockMessage {
     message: Message,
     coarse: bool,
@@ -71,7 +71,7 @@ struct ClockMessage {
     turn: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ClockCall {
     pub position: i64,
     pub call_id: Option<String>,
@@ -104,7 +104,7 @@ impl ClockMessage {
                             poll: c.poll,
                             result_at: c.result_at.is_some(),
                             edit: matches!(c.action.as_deref(), Some("file_edit" | "file_write")),
-                            check: c.command.as_deref().is_some_and(check),
+                            check: c.command.as_ref().is_some_and(|c| check(c.effective())),
                         },
                     )
                 })
@@ -133,17 +133,81 @@ impl ClockMessage {
 
 #[derive(Default)]
 pub(crate) struct ClockMessages {
+    pages: Vec<ClockPage>,
+    packed_bytes: usize,
+    through: Vec<u8>,
     rows: Vec<ClockMessage>,
     after: Option<Key>,
     has_items: bool,
     heap: usize,
 }
 
+// Keep old rows in bounded groups. A script's membership depends on
+// every message through its result, including ones outside this group.
+struct ClockPage {
+    after: Key,
+    through: Vec<u8>,
+    data: Box<[u8]>,
+}
+
+impl ClockPage {
+    fn bytes(&self) -> usize {
+        self.data.len() + self.after.0.capacity() + self.through.capacity()
+    }
+}
+
 impl ClockMessages {
     pub(crate) fn size(&self) -> usize {
-        self.heap
+        self.pages.capacity() * size_of::<ClockPage>()
+            + self.packed_bytes
+            + self.through.capacity()
+            + self.heap
             + self.rows.capacity() * size_of::<ClockMessage>()
             + self.after.as_ref().map_or(0, |key| key.0.capacity())
+    }
+
+    pub(crate) fn before(&mut self, from: &Key) {
+        let n = self
+            .pages
+            .iter()
+            .take_while(|p| p.after.order() < from.order() && p.through.as_slice() < from.order())
+            .count();
+        self.pages.truncate(n);
+        self.packed_bytes = self.pages.iter().map(ClockPage::bytes).sum();
+        self.rows.clear();
+        self.heap = 0;
+        self.through.clear();
+        self.after = self.pages.last().map(|p| p.after.clone());
+    }
+
+    fn keep_message(&mut self, row: &ClockMessage, m: &MessageRow) -> Result<bool> {
+        const LIMIT: usize = 16 << 20;
+        if !self.keep(row, m.key.clone(), LIMIT) {
+            return Ok(false);
+        }
+        for result in m.calls.iter().filter_map(|c| c.result.as_ref()) {
+            if result.order > self.through {
+                self.through.clone_from(&result.order);
+            }
+        }
+        if self.rows.len() == 1024 {
+            let data = crate::encoding::pack_json(&self.rows)?;
+            let page = ClockPage {
+                after: m.key.clone(),
+                through: std::mem::take(&mut self.through),
+                data: data.into_boxed_slice(),
+            };
+            self.packed_bytes += page.bytes();
+            self.pages.push(page);
+            self.rows.clear();
+            self.heap = 0;
+            if self.size() > LIMIT {
+                self.packed_bytes -= self.pages.pop().expect("just pushed").bytes();
+                self.after = self.pages.last().map(|p| p.after.clone());
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Keep a contiguous prefix. The next replay can still start at its
@@ -154,15 +218,13 @@ impl ClockMessages {
         } else {
             0
         };
-        let heap = self.heap + row.heap();
-        if heap + (self.rows.capacity() + extra) * size_of::<ClockMessage>() + key.0.capacity()
-            > limit
-        {
+        let bytes = row.heap();
+        if self.size() + bytes + extra * size_of::<ClockMessage>() + key.0.capacity() > limit {
             return false;
         }
         self.rows.reserve_exact(extra);
         self.rows.push(row.clone());
-        self.heap = heap;
+        self.heap += bytes;
         self.after = Some(key);
         true
     }
@@ -277,6 +339,11 @@ pub(crate) fn replay_rows(
         if let Some(after) = &prior.after {
             source = super::ordered::Rows::for_timing_after(pk, after);
         }
+        for page in &prior.pages {
+            for m in crate::encoding::unpack_json::<Vec<ClockMessage>>(&page.data)? {
+                push(m);
+            }
+        }
         for m in &prior.rows {
             push(m.clone());
         }
@@ -294,7 +361,7 @@ pub(crate) fn replay_rows(
         let row = ClockMessage::new(&m, turn, true);
 
         if let Some(prior) = &mut filling
-            && !prior.keep(&row, m.key, 16 << 20)
+            && !prior.keep_message(&row, &m)?
         {
             filling = None;
         }
@@ -420,7 +487,7 @@ pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
         key: tool_time_key(
             call.action.as_deref(),
             call.tool.as_deref(),
-            call.command.as_deref(),
+            call.command.as_ref(),
             call.command_norm.as_deref(),
         ),
         start: call.at,

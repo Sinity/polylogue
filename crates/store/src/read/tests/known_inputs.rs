@@ -42,6 +42,46 @@ fn rollout<'a>(
     }
 }
 
+fn compare_restart(fixture: &WriterArchive) {
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let expected = reader.known_watched_inputs("m").unwrap();
+    assert_eq!(reader.resume_watched_inputs("m").unwrap(), expected);
+    assert_eq!(reader.resume_watched_inputs("m").unwrap(), expected);
+}
+
+#[test]
+fn restart_needs_the_same_archive_prefix_and_complete_checkpoint() {
+    let left = WriterArchive::new();
+    let right = WriterArchive::new();
+    for (fixture, input) in [(&left, "left"), (&right, "right")] {
+        fixture.store_step(rollout(
+            input,
+            Change::First,
+            observed("m", SESSION, 1, Some((1, 2, 1, 3, 4))),
+            b"x",
+            1,
+        ));
+    }
+    compare_restart(&left);
+    let path = right.archive.paths().watched_positions();
+    std::fs::copy(left.archive.paths().watched_positions(), &path).unwrap();
+    compare_restart(&right);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    std::fs::write(&path, bytes).unwrap();
+    compare_restart(&right);
+    let pool = right.reads().unwrap();
+    assert!(
+        pool.reader()
+            .unwrap()
+            .resume_watched_inputs("elsewhere")
+            .unwrap()
+            .is_empty()
+    );
+    compare_restart(&right);
+}
+
 #[test]
 fn known_inputs_choose_the_latest_usable_observation() {
     let fixture = WriterArchive::new();
@@ -54,6 +94,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         &[b'r'; 10],
         10,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "watched",
         Change::Appended { from: 10 },
@@ -61,6 +102,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         &[b'r'; 10],
         20,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "watched",
         Change::Disappeared,
@@ -68,6 +110,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         b"",
         20,
     ));
+    compare_restart(&fixture);
     // An import of the same path, named by its bytes.
     let manual = polylogue_model::BlobHash::of(&[b'r'; 5]).to_string();
     let mut import = observed("m", SESSION, 300, Some((5, 6, 5, 7, 8)));
@@ -82,6 +125,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         });
     }
     fixture.store_step(rollout(&manual, Change::First, import, &[b'r'; 5], 5));
+    compare_restart(&fixture);
     // A later observation of the imported bytes is 'back'. The input is
     // still an import and must not hide the watched disappearance.
     fixture.store_step(rollout(
@@ -91,6 +135,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         b"",
         5,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         &manual,
         Change::Unchanged,
@@ -98,6 +143,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         b"",
         5,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "watched",
         Change::Unchanged,
@@ -105,6 +151,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         b"",
         20,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "other",
         Change::First,
@@ -112,6 +159,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         &[b'r'; 99],
         99,
     ));
+    compare_restart(&fixture);
     // `watched` parsed to 17 of its 20 bytes, reading to their end.
     let mut parse = step(
         "watched",
@@ -342,6 +390,7 @@ fn discovery_prefers_the_last_entry_over_a_later_commit_at_the_same_path() {
             b"r",
             1,
         ));
+        compare_restart(&fixture);
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -398,12 +447,36 @@ fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
     let known = reader.known_watched_inputs("m").unwrap();
     let pages = reader.take_page_reads().unwrap();
     eprintln!("watched inputs: {pages} pages of {total}");
+    assert_eq!(reader.resume_watched_inputs("m").unwrap(), known);
+    drop(reader);
+    let reader = pool.reader().unwrap();
+    reader.take_page_reads().unwrap();
+    assert_eq!(reader.resume_watched_inputs("m").unwrap(), known);
+    let resumed = reader.take_page_reads().unwrap();
+    eprintln!("unchanged restart: {resumed} pages versus {pages}");
+    assert!(resumed < pages / 4);
     assert_eq!(known.len(), inputs.len());
     assert!(known.iter().all(|input| input.facts.unwrap().inode == 4));
     assert!(
         pages <= total,
         "read {pages} pages from a {total}-page archive"
     );
+    drop(reader);
+    fixture.store_step(rollout(
+        &inputs[0],
+        Change::Appended { from: 0 },
+        None,
+        b"a",
+        1,
+    ));
+    let reader = pool.reader().unwrap();
+    reader.take_page_reads().unwrap();
+    let updated = reader.resume_watched_inputs("m").unwrap();
+    let delta = reader.take_page_reads().unwrap();
+    assert_eq!(updated[0].stored, 1);
+    assert_eq!(updated, reader.known_watched_inputs("m").unwrap());
+    eprintln!("one unobserved append: {delta} pages versus {pages}");
+    assert!(delta < pages / 2);
 }
 
 #[test]
@@ -425,8 +498,11 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
         Some(o)
     };
     let first = fixture.store_step(rollout("a", Change::First, at(old, 3), b"abc", 3));
+    compare_restart(&fixture);
     fixture.store_step(rollout("a", Change::Disappeared, at(old, 3), b"", 3));
+    compare_restart(&fixture);
     fixture.store_step(rollout("a", Change::Unchanged, at(new, 3), b"", 3));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "a",
         Change::Appended { from: 3 },
@@ -434,6 +510,7 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
         b"de",
         5,
     ));
+    compare_restart(&fixture);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let known = reader.known_watched_inputs("m").unwrap();
@@ -474,6 +551,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         b"one",
         3,
     ));
+    compare_restart(&fixture);
     fixture.store_step(rollout(
         "rollout",
         Change::Unchanged,
@@ -481,6 +559,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         b"",
         3,
     ));
+    compare_restart(&fixture);
     let second = fixture.store_step(rollout(
         "rollout",
         Change::Rewritten,
@@ -488,6 +567,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         b"second",
         6,
     ));
+    compare_restart(&fixture);
     {
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
@@ -519,6 +599,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         b"!",
         7,
     ));
+    compare_restart(&fixture);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let positions = reader.known_watched_inputs("m").unwrap();

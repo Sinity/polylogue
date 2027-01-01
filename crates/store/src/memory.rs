@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// The serving index writer's page cache: an append touches the tail pages
 /// of the append-ordered tables and a few hash-ordered leaves per message.
-pub const INDEX_WRITER_CACHE: u64 = 512 << 20;
+pub const INDEX_WRITER_CACHE: u64 = 64 << 20;
 /// The index writer while the index fills from empty, a private replacement
 /// beside the serving writer included: random inserts into the keyed indexes
 /// read pages back once these no longer fit.
@@ -45,11 +45,12 @@ pub const SUMMARY_WORK: u64 = 256 << 20;
 /// The page caches together of the workers that read the index at the end
 /// of a fill nobody reads and in the summary pass after it.
 pub const AFTER_FILL_CACHES: u64 = 256 << 20;
-/// What the pass after a fill nobody reads may add to [`SUMMARY_WORK`]: the
-/// page cache the fill's writer gives back at its end, less those caches. A
-/// few sessions of several hundred thousand rows can hold most of an
-/// archive's rows; one larger than the allowance is folded alone.
-pub const AFTER_FILL_WORK: u64 = INDEX_FILL_CACHE - INDEX_WRITER_CACHE - AFTER_FILL_CACHES;
+/// The first summary pass after an unread fill borrows part of the fill
+/// cache. Reducing the serving cache should release memory to the system,
+/// without growing the work in flight. A session larger than the allowance
+/// is folded alone.
+pub const AFTER_FILL_WORK: u64 = 1280 << 20;
+const _: () = assert!(INDEX_WRITER_CACHE + AFTER_FILL_CACHES + AFTER_FILL_WORK <= INDEX_FILL_CACHE);
 /// Decoded groups retain their former quarter of the resident budget.
 pub const RESIDENT: u64 = 128 << 20;
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::places::attribution::Checkouts;
 use crate::row::Columns as _;
 use polylogue_model::{
-    BlobHash, CallOutcome, ToolAction, command::effective_commands, place::call_directories,
+    BlobHash, CallOutcome, ToolAction, command::Invocation, place::invocation_directories,
 };
 
 impl Reader<'_> {
@@ -45,14 +45,14 @@ impl Reader<'_> {
                 .unwrap_or_else(|| "unknown".into());
             let directory: Option<String> = row.get(4)?;
             let path: Option<String> = row.get(5)?;
-            let command: Option<String> = row.get(6)?;
+            let command = row.get::<_, Option<String>>(6)?.map(Invocation::from);
             let outcome: String = row.get(7)?;
             let exit_code: Option<i64> = row.get(8)?;
             let at: Option<i64> = row.get(10)?;
             let script: bool = row.get(11)?;
             let stages = command
-                .as_deref()
-                .map(effective_commands)
+                .as_ref()
+                .map(Invocation::effective)
                 .unwrap_or_default();
             let git: Vec<_> = stages
                 .iter()
@@ -64,7 +64,9 @@ impl Reader<'_> {
                 && (matches!(
                     git.first().map(String::as_str),
                     Some("commit" | "cherry-pick" | "revert")
-                ) || command.as_deref().is_some_and(git::inspection))
+                ) || command
+                    .as_ref()
+                    .is_some_and(|c| git::inspection(c.source())))
                 && outcome == "ok"
                 && exit_code.is_none_or(|c| c == 0);
             let pair = if direct {
@@ -123,11 +125,11 @@ impl Reader<'_> {
             {
                 card.chain.push(step);
             }
-            let places = call_directories(
+            let places = invocation_directories(
                 ToolAction::from_name(&action).unwrap_or(ToolAction::Other),
                 directory.as_deref(),
                 path.as_deref(),
-                command.as_deref(),
+                command.as_ref(),
             );
             for (basis, paths) in [
                 ("working or write directory", places.worked),
