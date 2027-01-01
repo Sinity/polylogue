@@ -118,3 +118,42 @@ fn conflicting_history_rolls_back_its_question_and_run() {
         previous
     );
 }
+
+#[test]
+fn idle_query_history_stays_in_the_log_and_survives_reopen_and_later_writes() {
+    let archive = WriterArchive::new();
+    let object = sample_object("sessions");
+    let log = crate::index::file::with_suffix(&archive.archive.paths.queries_db(), "-wal");
+    let record = |archive: &WriterArchive, id: &str| {
+        let pool = crate::ReadPool::open(&archive.archive).unwrap();
+        let run = run(
+            &object,
+            id,
+            123,
+            pool.reader().unwrap().read_position().unwrap(),
+        );
+        let done = outcome(&run, 3);
+        archive
+            .writer
+            .archive()
+            .reserve_history()
+            .unwrap()
+            .record(vec![object.clone()], run.clone(), done.clone())
+            .unwrap();
+        (run, done)
+    };
+    let first = record(&archive, "before-idle");
+    let frames = std::fs::read(&log).unwrap();
+    assert!(!frames.is_empty());
+    std::thread::sleep(crate::archive::IDLE_AFTER + std::time::Duration::from_millis(500));
+    assert!(std::fs::read(&log).unwrap() == frames);
+    let archive = archive.reopen_after(|_| {});
+    let second = record(&archive, "after-idle");
+    let archive = archive.reopen_after(|_| {});
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    for (run, done) in [first, second] {
+        assert_eq!(reader.query_run(&run.id).unwrap().unwrap(), run);
+        assert_eq!(reader.query_run_outcome(&run.id).unwrap().unwrap(), done);
+    }
+}

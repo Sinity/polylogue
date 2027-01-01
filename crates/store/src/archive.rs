@@ -600,6 +600,17 @@ pub(crate) fn restart_full_log(
     limit: i64,
     wait: std::time::Duration,
 ) -> Result<bool> {
+    let page: i64 = conn.scalar(&format!("PRAGMA {schema}.page_size"), [])?;
+    restart_log_over(conn, schema, path, limit.saturating_mul(page), wait)
+}
+
+fn restart_log_over(
+    conn: &mut Connection,
+    schema: &str,
+    path: &Path,
+    bytes: i64,
+    wait: std::time::Duration,
+) -> Result<bool> {
     let mut log = path.as_os_str().to_owned();
     log.push("-wal");
     let size = match std::fs::metadata(&log) {
@@ -607,8 +618,7 @@ pub(crate) fn restart_full_log(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    let page: i64 = conn.scalar(&format!("PRAGMA {schema}.page_size"), [])?;
-    if size <= limit.saturating_mul(page) as u64 {
+    if size <= bytes as u64 {
         return Ok(false);
     }
     copy_and_truncate_log(conn, schema, wait)
@@ -723,7 +733,7 @@ impl Default for IndexLogLimit {
     }
 }
 
-/// How long an archive writer waits with nothing to do before it truncates
+/// How long an archive writer waits with nothing to do before it checks
 /// its write-ahead log (docs/operations.md, idle and steady-state work).
 pub(crate) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
