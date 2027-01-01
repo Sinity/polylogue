@@ -327,7 +327,7 @@ Status refreshes the pending counts after commits and samples the rate at most e
 
 A live event still in memory after a failed spool write is outside the archive that `--wait` checks. While the writer retries, `caught_up` stays false. See `pending_writes.live_event_lines` for the count and `pending_writes.last_error` for the reason.
 
-**Quota.** Each subscription limit's current window, from the snapshot: `measured` with its `used_percent`, when it was measured and its reset, or `not_measured` with the reason (`no_sample` within the window's length, `no_percent` when the newest sample gives a state but no percent, `window_reset` when the window of the newest sample has ended).
+**Quota.** Each subscription limit's current window, from the snapshot: `measured` with its `used_percent`, when it was measured and its reset, or `not_measured` with the reason (`no_sample` within the window's length, `no_percent` when the newest sample gives a state but no percent, `window_reset` when the window of the newest sample has ended). The status worker reads recent reports in storage order and uses the measurement time to choose the newest report. It checks embedded readings from the most recent sessions of each tool until older sessions cannot change the known limits.
 
 **Vectors.** `status --vectors` counts stored vectors per embedding key, including distinct texts, chunks, dimensions and failures, at idle priority outside the short status deadline. Ordinary status does not recount them.
 
