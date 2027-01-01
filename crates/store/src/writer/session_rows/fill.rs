@@ -336,24 +336,26 @@ fn settlement_probes_only_its_stub_and_links_share_one_copy_scan() {
 
     let origins = |ids: &[i64]| {
         crate::fixture::steps(&*tx, |_| {
-            tx.prepare(super::LINK_COPY_ORIGINS)
-                .unwrap()
-                .query_map([serde_json::to_string(ids).unwrap()], |r| {
-                    r.get::<_, String>(0)
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
+            let mut rows = Vec::new();
+            super::visit_copy_origins(&tx, ids, |id| rows.push(id)).unwrap();
+            rows
         })
     };
     let (none, single) = origins(&[stub]);
     assert!(none.is_empty());
+    let (none, pair) = origins(&[stub, -1]);
+    assert!(none.is_empty());
+    assert!(pair <= 2 * single);
     // Additional endpoints with no copies must not each rescan the index.
     let mut affected: Vec<_> = (1..=64).map(|id| -id).collect();
     affected.push(stub);
     let (none, many) = origins(&affected);
     assert!(none.is_empty());
-    assert!(many < 2 * single);
+    eprintln!("link origins {single} {pair} {many}");
+    assert!(many < 3 * single);
+    let one = origins(&[a]).0;
+    assert_eq!(one.len(), 1024);
+    assert_eq!(origins(&[a, stub]).0, one);
     affected.push(a);
-    assert_eq!(origins(&affected).0.len(), 1024);
+    assert_eq!(origins(&affected).0, one);
 }

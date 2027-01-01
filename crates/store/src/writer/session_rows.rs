@@ -67,10 +67,41 @@ pub(crate) const SESSION_STATED_WITH_A_TRANSCRIPT: &str =
 const SESSION_SHOWS_COPY: &str = "SELECT EXISTS(SELECT 1 FROM message INDEXED BY message_session
                    WHERE session_pk=?1 AND copy_of IS NOT NULL)";
 
-// The partial index is ordered by origin, not by session. Read it once
-// for all affected link endpoints, including those shared by many links.
-const LINK_COPY_ORIGINS: &str = "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
-     WHERE copy_of IS NOT NULL AND session_pk IN (SELECT value FROM json_each(?1))";
+// The partial index is ordered by origin, then by session. Share one
+// pass across affected links. Direct comparisons cost less than building
+// and probing a membership table for a single link.
+fn visit_copy_origins(
+    tx: &Connection,
+    endpoints: &[i64],
+    mut visit: impl FnMut(String),
+) -> Result<()> {
+    let mut read = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
+        let mut statement = tx.prepare_cached(sql)?;
+        let mut rows = statement.query(args)?;
+        while let Some(row) = rows.next()? {
+            visit(row.get(0)?);
+        }
+        Ok(())
+    };
+    match endpoints {
+        [] => Ok(()),
+        [id] => read(
+            "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
+                      WHERE copy_of IS NOT NULL AND session_pk=?1",
+            params![id],
+        ),
+        [left, right] => read(
+            "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
+                      WHERE copy_of IS NOT NULL AND session_pk IN (?1,?2)",
+            params![left, right],
+        ),
+        _ => read(
+            "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
+                   WHERE copy_of IS NOT NULL AND session_pk IN (SELECT value FROM json_each(?1))",
+            params![serde_json::to_string(endpoints)?],
+        ),
+    }
+}
 
 /// Which messages can read a changed fact, in increasing order of scope.
 /// A statement in another session can supply a parent only if it resolves there.
@@ -702,7 +733,7 @@ impl<'c> CompositionWork<'_, 'c> {
         // both state with different content: compose those messages again
         // when such a link appears or leaves. A message stated while the
         // link stands is composed through its own change.
-        let mut endpoints = BTreeSet::new();
+        let mut endpoints = Vec::new();
         for statement in &origin_links {
             let (parent, child, ..): (
                 String,
@@ -729,20 +760,15 @@ impl<'c> CompositionWork<'_, 'c> {
             for session in [parent, child] {
                 let shown = self.reducer.ids.session(&session)?;
                 if let Some(pk) = self.session_pk(&shown)? {
-                    endpoints.insert(pk);
+                    endpoints.push(pk);
                 }
             }
         }
-        if !endpoints.is_empty() {
-            for origin in tx
-                .prepare_cached(LINK_COPY_ORIGINS)?
-                .query_map([serde_json::to_string(&endpoints)?], |row| {
-                    row.get::<_, String>(0)
-                })?
-            {
-                message_ids.entry(origin?).or_default();
-            }
-        }
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        visit_copy_origins(tx, &endpoints, |origin| {
+            message_ids.entry(origin).or_default();
+        })?;
         // Resolve old and new source names together at the commit position.
         // Whole composition also visits every row previously shown there.
         let mut scopes = BTreeMap::new();
