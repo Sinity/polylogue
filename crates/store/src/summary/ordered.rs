@@ -13,7 +13,7 @@
 use super::lines;
 use super::suffix::Suffix;
 use crate::Result;
-use crate::measure::time::intervals::ReplayData;
+use crate::measure::time::intervals::{Clock, ReplayData};
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -797,7 +797,7 @@ impl OrderedSummaryDriver<'_> {
                 SessionRow::Event(e) => {
                     events_only = false;
                     if self.end_states.is_some() && clocks.len() <= ReplayData::MAX_MEMBERS {
-                        clocks.push(e.pk);
+                        clocks.push(Clock::new(e.key.clone(), &e.kind, e.data, e.pk));
                     }
                 }
                 SessionRow::Message(m) => {
@@ -941,9 +941,9 @@ impl OrderedSummaryDriver<'_> {
                 let whole_from = states.span.whole_from();
                 if whole_from.is_some() {
                     let mut cache = polylogue_model::LockExt::locked(end_states);
-                    // Only the exact end of the prior publication excludes a
-                    // removed clock or message. A durable checkpoint alone
-                    // cannot prove there used to be nothing after it.
+                    // A stored checkpoint cannot prove membership. A
+                    // matching publication proves it only through the
+                    // chosen state. Replace everything that followed it.
                     let published = cache.published(session_pk, resume_at);
                     let messages_intact = published.and_then(|s| s.messages_before(from)).is_some();
                     let appended = published
@@ -952,13 +952,13 @@ impl OrderedSummaryDriver<'_> {
                     let can_reuse_prefix = published.is_some();
                     let mut timing = cache.take_timing(session_pk);
                     cx.timing_unchanged = appended && events_only;
-                    if !appended && can_reuse_prefix {
-                        if !messages_intact {
+                    if can_reuse_prefix {
+                        if !appended && !messages_intact {
                             timing.messages.before(from);
                         }
-                        timing.resume_messages();
+                        timing.resume(&after, clocks);
                     } else {
-                        timing.resume(appended.then_some(&clocks));
+                        timing = ReplayData::default();
                     }
                     *cx.timing.borrow_mut() = Some(timing);
                 }

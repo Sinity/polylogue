@@ -370,7 +370,7 @@ fn replay_continues_after_the_last_message_that_fit() {
     assert_eq!(prefix.after.as_ref(), Some(&first.key));
     assert_eq!(prefix.size(), bytes);
     saved.messages = prefix;
-    saved.resume(Some(&[]));
+    saved.resume(&crate::summary::Key::past_every_row(), Vec::new());
     let continued = replay_rows(&db, pk, Some(&mut saved)).unwrap();
     assert_eq!(continued.facts, full.facts);
     assert_eq!(continued.messages.len(), 8);
@@ -414,7 +414,7 @@ fn a_timing_edit_reuses_only_pages_whose_calls_and_results_precede_it() {
     .unwrap();
     saved.messages.before(&late);
     assert_eq!(saved.messages.pages.len(), 1);
-    saved.resume_messages();
+    saved.resume(&crate::summary::Key::start(), Vec::new());
     let (actual, fast) =
         crate::fixture::steps(&db, |_| replay_rows(&db, pk, Some(&mut saved)).unwrap());
     let (full, all) = crate::fixture::steps(&db, |_| replay_rows(&db, pk, None).unwrap());
