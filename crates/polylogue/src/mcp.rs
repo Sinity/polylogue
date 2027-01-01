@@ -91,9 +91,19 @@ fn format_answer(
             String::new()
         };
     }
+    // Like the CLI, status renders the whole answer: the daemon puts
+    // missing reasons in the headline and problems, and the coverage
+    // note in sources. A generic footer would repeat them unwrapped.
+    if command.name == "status"
+        && !answer.is_error()
+        && let Some(value) = answer.value()
+        && let Some(text) = crate::cli::status_text(value, arguments)
+    {
+        return text;
+    }
     let mut text = answer
         .value()
-        .map(|value| value_text(command, arguments, value))
+        .map(|value| value_text(command, value))
         .unwrap_or_default();
     let diagnostics = agent_diagnostics(answer);
     if !diagnostics.is_empty() {
@@ -106,7 +116,7 @@ fn format_answer(
 }
 
 /// A value as its operation's text view for a model.
-fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
+fn value_text(command: &Command, value: &Value) -> String {
     match command.name {
         "rows" => match LineAnswer::deserialize(value) {
             Ok(line) => crate::print::line_for(
@@ -116,7 +126,6 @@ fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
             ),
             Err(error) => bad_request(&error.to_string()),
         },
-        "status" => crate::cli::status_text(value, arguments),
         name => crate::commands::declarations()
             .render_text(
                 name,
