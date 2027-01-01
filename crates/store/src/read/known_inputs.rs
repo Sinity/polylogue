@@ -53,15 +53,34 @@ fn sources(
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
-    // SQLite takes bare columns from the unique max(number) row. Any
-    // imported revision excludes the input, even at other locations.
-    let mut revisions = conn.prepare_cached(&format!(
-        "SELECT input, count(*) FILTER (WHERE kind = 'imported') > 0,
-                chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
-                coalesce(compared_length < length AND agreed IS NULL, 0)
-         FROM inputs.revision {} GROUP BY input",
-        selection("input")
-    ))?;
+    // With imports accounted for, walk input keys in order and seek only
+    // the latest revision. Point reads already restrict history to the
+    // inputs observed at the requested path.
+    let latest = path.is_none()
+        && (include_imported
+            || crate::stored_chains::visit_imports(conn, |id| {
+                inputs.remove(&id);
+            })?);
+    let mut revisions = if latest {
+        conn.prepare_cached(
+            "SELECT i.id, 0, r.chain, r.length, r.file_mtime_ns, r.file_ctime_ns,
+                    r.commit_number, r.number,
+                    coalesce(r.compared_length < r.length AND r.agreed IS NULL, 0)
+             FROM inputs.input i CROSS JOIN inputs.revision r ON r.input=i.id
+                 AND r.number=(SELECT number FROM inputs.revision
+                               WHERE input=i.id ORDER BY number DESC LIMIT 1)
+             ORDER BY i.id",
+        )?
+    } else {
+        // SQLite takes bare columns from the unique max(number) row.
+        conn.prepare_cached(&format!(
+            "SELECT input, count(*) FILTER (WHERE kind = 'imported') > 0,
+                    chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
+                    coalesce(compared_length < length AND agreed IS NULL, 0)
+             FROM inputs.revision {} GROUP BY input",
+            selection("input")
+        ))?
+    };
     let mut rows = revisions.query(args)?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

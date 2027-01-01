@@ -926,6 +926,33 @@ fn prepared_source(archive: &Archive, input: &str, body: &[u8]) -> PreparedBatch
 }
 
 #[test]
+fn discovery_includes_new_files_and_excludes_new_imports_before_following() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let result = w
+        .writer
+        .archive()
+        .commit_batches(vec![
+            prepared_source(&w.archive, "watched", b"live"),
+            super::imported(&w.archive, b"export"),
+        ])
+        .unwrap();
+    assert!(result.outcome.iter().all(Result::is_ok));
+    let pool = w.reads().unwrap();
+    let positions = || {
+        let reader = pool.reader().unwrap();
+        assert_eq!(reader.known_inputs("test-machine").unwrap().len(), 2);
+        let watched = reader.known_watched_inputs("test-machine").unwrap();
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].input_id, "watched");
+        assert_eq!(watched[0].stored, 4);
+        watched
+    };
+    let before = positions();
+    w.writer.followed(result.position, None).unwrap();
+    assert_eq!(before, positions());
+}
+
+#[test]
 fn independent_units_rollback_in_order_and_keep_synced_bodies() {
     let w = crate::fixture::writer::WriterArchive::new();
     let make = |input: &str, body: &[u8]| prepared_source(&w.archive, input, body);
