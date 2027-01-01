@@ -127,22 +127,6 @@ fn population(metric: &str) -> String {
     }
 }
 
-/// The logical root of each of the sessions `pks`.
-fn logical_roots(
-    reader: &Reader<'_>,
-    pks: impl IntoIterator<Item = i64>,
-) -> Result<std::collections::HashMap<i64, String>> {
-    let pks = serde_json::to_string(&pks.into_iter().collect::<Vec<_>>())
-        .map_err(crate::StoreError::internal)?;
-    let conn = reader.conn()?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT s.pk, {} FROM session s WHERE s.pk IN (SELECT value FROM json_each(?1))",
-        crate::query::fields::logical_root_id("s")
-    ))?;
-    let rows = stmt.query_map([pks], |r| <(i64, String)>::try_from(r))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 type SessionsByDay = BTreeMap<jiff::civil::Date, std::collections::HashSet<i64>>;
 
 /// A clipped endpoint may have lost the observation that proved it.
@@ -215,13 +199,21 @@ fn session_days(
         ));
     }
     let conn = reader.conn()?;
+    // Resolve ancestry while visiting the selected session, once even
+    // when it occupies many days. The physical series needs no ancestry.
+    let root = if logical {
+        crate::query::fields::logical_root_id("s")
+    } else {
+        "NULL".into()
+    };
+    let mut roots = std::collections::HashMap::new();
     let mut statement = conn.prepare(&format!(
-        "SELECT s.pk, {current}, b.value, b.field IS 'own_span'
+        "SELECT s.pk, {current}, b.value, b.field IS 'own_span', {root}
          FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
          WHERE {condition}"
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(i64, bool, Option<String>, bool)>::try_from(r)
+        <(i64, bool, Option<String>, bool, Option<String>)>::try_from(r)
     })?;
     let mut sessions = SessionsByDay::new();
     // Order time is only a seek hint. A hit must also have a recorded
@@ -234,7 +226,10 @@ fn session_days(
     ))?;
     let mut unresolved = Vec::new();
     for row in rows {
-        let (pk, current, span, exact) = row?;
+        let (pk, current, span, exact, root) = row?;
+        if let Some(root) = root {
+            roots.insert(pk, root);
+        }
         if current && !selection.undated {
             // A current fold with no range saw no dated own message.
             let Some(span) = span else { continue };
@@ -294,7 +289,6 @@ fn session_days(
     }
     let mut counts = BTreeMap::new();
     if logical {
-        let roots = logical_roots(reader, sessions.values().flatten().copied())?;
         for (d, s) in sessions {
             let logical: std::collections::HashSet<_> =
                 s.iter().filter_map(|pk| roots.get(pk)).collect();

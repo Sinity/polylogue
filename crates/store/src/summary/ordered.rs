@@ -263,6 +263,8 @@ pub(crate) struct CallRow {
     /// The call's own time, else its message's.
     pub at: Option<i64>,
     pub outcome: String,
+    /// Triage checks for the result message itself, including on background calls.
+    pub missing_result_message: bool,
     /// A result names the call.
     pub paired: bool,
     /// Whether it counts as an action ([`crate::session_sql::counts_as_action`]).
@@ -575,7 +577,10 @@ impl std::fmt::Display for RunStart {
 pub(super) enum MessageChange {
     Replay,
     Unchanged,
-    Appended { after: Vec<u8>, calls: bool },
+    Appended {
+        after: Vec<u8>,
+        triage: super::triage::Append,
+    },
 }
 
 /// What a run folded: from where, every fold's output and the states to
@@ -722,7 +727,7 @@ impl OrderedSummaryDriver<'_> {
         } = initial;
         let mut cx = Context::new(self.conn, session_pk);
         let mut events_only = true;
-        let mut new_calls = false;
+        let mut triage = super::triage::Append::default();
         let mut clocks = Vec::new();
         let mut output = super::Output::default();
         let mut kept = Vec::new();
@@ -757,7 +762,9 @@ impl OrderedSummaryDriver<'_> {
                     events_only = false;
                     // The run can start at a checkpoint before the dirty key.
                     // In a proven append only the suffix can change triage.
-                    new_calls |= !m.calls.is_empty() && m.order.as_slice() >= from.order();
+                    if m.order.as_slice() >= from.order() {
+                        triage.observe(m);
+                    }
                 }
             }
             // A run can resume immediately before the same tail on every
@@ -944,7 +951,7 @@ impl OrderedSummaryDriver<'_> {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if old < new => MessageChange::Appended {
                     after: old.to_vec(),
-                    calls: new_calls,
+                    triage,
                 },
                 _ => MessageChange::Replay,
             };
@@ -1204,7 +1211,7 @@ impl Rows {
                             CASE WHEN {} THEN CASE WHEN t.background THEN t.result_at ELSE coalesce(t.result_at, CASE WHEN rm.at_precision IS NULL OR rm.at_precision IN ('instant','second') THEN rm.at END) END END,
                             (t.result_message_id IS NOT NULL OR (t.background AND t.result_at IS NOT NULL))
                               AND t.outcome_reason IS NOT 'running_in_background', t.directory, t.path, {}, rm.on_active_path IS 0,
-                            b.position,t.call_id,t.result_at,t.background,t.poll
+                            b.position,t.call_id,t.result_at,t.background,t.poll,t.result_message_id IS NULL
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
@@ -1232,6 +1239,7 @@ impl Rows {
                         at: r.get(7)?,
                         outcome: r.get(8)?,
                         paired: r.get(12)?,
+                        missing_result_message: r.get(22)?,
                         counted: r.get(15)?,
                         result: match order {
                             Some(order) => Some(ResultRow {

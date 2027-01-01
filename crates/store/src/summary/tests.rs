@@ -2665,7 +2665,18 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         Json::Null,
         Ok("result"),
     ));
-    for (calls, messages) in [(true, more), (false, prose("s", 131, 32000, "next step"))] {
+    let mut open = bash("s", 134, 35000, "cargo test", true, "result");
+    open.truncate(1);
+    for (n, messages) in [
+        more,
+        prose("s", 131, 32000, "next step"),
+        bash("s", 132, 33000, "cargo build", true, "result"),
+        bash("s", 133, 34000, "cargo build", true, "result"),
+        open,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let cache = std::sync::Mutex::default();
         let driver = OrderedSummaryDriver {
             conn: &db,
@@ -2690,7 +2701,7 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         let next = driver
             .resume(pk, &pending.from, token.summary, None)
             .unwrap();
-        assert!(matches!(next.messages,MessageChange::Appended { calls:found,.. } if calls==found));
+        assert!(matches!(next.messages, MessageChange::Appended { .. }));
         let measure = |change| {
             let mut out = driver.resume(pk, &Key::start(), None, None).unwrap().output;
             let steps = |rule: super::Summary, out: &mut super::Output| {
@@ -2706,10 +2717,16 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         let (merged, fast, triage) = measure(next.messages);
         let (expected, full, replay) = measure(MessageChange::Replay);
         assert_eq!(merged, expected);
-        eprintln!("new calls {calls}, groups {full}->{fast}, triage {replay}->{triage}");
+        eprintln!("append {n}, groups {full}->{fast}, triage {replay}->{triage}");
         assert!(fast < full / 2);
-        if !calls {
+        if n == 1 {
             assert_eq!(merged.1[0], 1);
+        }
+        if n == 4 {
+            assert_eq!(merged.1[1], 1);
+        }
+        assert_eq!(merged.1[2], i64::from(n < 2));
+        if matches!(n, 1 | 3 | 4) {
             assert!(triage < replay / 2);
         }
         pause.release();

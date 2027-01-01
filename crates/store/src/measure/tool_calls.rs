@@ -62,19 +62,27 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
             // The index orders missing and present results separately,
             // with unknown outcomes under NULL. Take both sides of 'ok'
             // so an unrecognised value still counts as unknown.
+            let (time, mut probe) = selection.time_clauses();
+            let window = time.join(" AND ");
             let exceptions = ["IS NULL", "<'ok'", ">'ok'"]
                 .map(|test| {
                     format!(
-                        "SELECT pk FROM tool_call INDEXED BY tool_call_outcome_time
-                 WHERE (result_message_id IS NULL) IN (0,1) AND NULLIF(outcome,'unknown') {test}"
+                        "SELECT pk FROM tool_call m INDEXED BY tool_call_outcome_time
+                 WHERE (result_message_id IS NULL) IN (0,1) AND NULLIF(outcome,'unknown') {test} AND {window}"
                     )
                 })
                 .join(" UNION ALL ");
             // Probe at most one index entry per eight selected calls. If
             // exceptions are common, scan the selection directly instead.
+            probe.to_mut().push(crate::SqlValue::Int(
+                i64::try_from(n / 8).expect("one eighth of u64 fits i64"),
+            ));
             let many: bool = conn.query_row(
-                &format!("SELECT EXISTS({exceptions} LIMIT 1 OFFSET ?1)"),
-                [n / 8],
+                &format!(
+                    "SELECT EXISTS({exceptions} LIMIT 1 OFFSET ?{})",
+                    probe.len()
+                ),
+                rusqlite::params_from_iter(probe.iter()),
                 |row| row.get(0),
             )?;
             if !many {

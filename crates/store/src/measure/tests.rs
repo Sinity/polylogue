@@ -1713,6 +1713,26 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     assert!(fast < full);
     drop(reader);
 
+    // Even many exceptions outside the measured window must not
+    // send the adaptive probe back to the full rows.
+    let old = "claude-code:old";
+    w.write_session(
+        session(old),
+        shell_runs(
+            old,
+            "claude-code:old-failure",
+            T0 - DAY,
+            &[("excluded", Some(1)); 150],
+        ),
+    );
+    let reader = pool.reader().unwrap();
+    let (bounded, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        tool_calls::outcomes(&reader, &broad).unwrap()
+    });
+    assert_eq!(bounded, expected);
+    assert!(steps < full, "{steps} vs {full}");
+    drop(reader);
+
     // Enough unrelated failures make the exception scan unattractive.
     // They must change neither the answer nor its time boundaries.
     let failures = "claude-code:failures";
@@ -1728,5 +1748,5 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     let reader = pool.reader().unwrap();
     assert_eq!(tool_calls::outcomes(&reader, &broad).unwrap(), expected);
     let all = tool_calls::outcomes(&reader, &Selection::default()).unwrap();
-    assert_eq!(all.error, 154);
+    assert_eq!(all.error, 304);
 }
