@@ -1778,10 +1778,10 @@ impl Compiler<'_> {
         } else {
             format!("{step} r")
         };
-        // A saved result already knows its size. Filters, windows and other
-        // changes to the population invalidate the relation's count.
+        // The same exact total as a page needs neither the displayed
+        // columns nor their order. A filter, window or other change to the
+        // population invalidates it, leaving the stage to count its rows.
         let rows_count = if group.is_none()
-            && input.kept.is_some()
             && let Some(count) = &input.count
             && aggregates
                 .iter()

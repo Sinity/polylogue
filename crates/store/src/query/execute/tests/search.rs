@@ -317,6 +317,30 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
             "{query}"
         );
     }
+    // An explicit count has no page boundary. It can use the same
+    // unordered population as a page's optional exact total.
+    for (phrase, expected) in [("cargo test", 4995), ("cargo bench", 5), ("test cargo", 0)] {
+        let selection = format!(r#"tool_calls where command:"{phrase}""#);
+        let program = crate::query::compile(&selection, &options).unwrap();
+        let (total, direct) = counted(&reader, || reader.query_count(&program).unwrap());
+        assert_eq!(total, Some((expected, 0)));
+        let run = |stage: &str| {
+            let query = format!("{selection} {stage} | count");
+            counted(&reader, || {
+                group_rows(&reader, &query)[0]["count"].as_u64().unwrap()
+            })
+        };
+        let (actual, steps) = run("");
+        assert_eq!(actual, expected);
+        let (limited, ordered) = run("| limit 5000");
+        assert_eq!(limited, expected);
+        eprintln!("{phrase}: count {steps} steps, page total {direct}, ordered {ordered}");
+        assert!(steps <= direct + 256, "{phrase}: {steps} vs {direct}");
+        assert_eq!(run("| limit 3").0, expected.min(3));
+        assert_eq!(run("| offset 4").0, expected.saturating_sub(4));
+        assert_eq!(run("| count").0, 1);
+        assert_eq!(run("| group by tool | count").0, u64::from(expected > 0));
+    }
 }
 
 /// Calls are found from the word: by their result's output, by the body
