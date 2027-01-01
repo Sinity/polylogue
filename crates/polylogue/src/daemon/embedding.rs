@@ -406,16 +406,7 @@ impl Stage {
                 Turn::Stopped(self.stopped.clone().unwrap_or_default())
             }
             Ok(Some(provider)) => {
-                let stored = self.sent.vectors;
                 let turn = self.turn(daemon, provider, wait);
-                // The vectors in memory and their file follow each turn, so
-                // no query has more than a turn's rows to read.
-                if self.sent.vectors > stored
-                    && let Ok(reader) = daemon.reads.reader()
-                {
-                    // A cache miss can be loaded at query time. The new vectors are already stored.
-                    daemon.warm.vectors(&reader, provider).ok();
-                }
                 self.settled(turn)
             }
         };

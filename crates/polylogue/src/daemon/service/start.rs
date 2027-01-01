@@ -27,8 +27,6 @@ pub struct Runtime {
     /// stopped by itself.
     failure_wakes: Vec<polylogue_store::cancellation::CancellationWake>,
     drained: bool,
-    /// Prepares document vectors and recent transcript content.
-    warm: Option<JoinHandle<()>>,
     /// Embeds prose without a vector while model calls are on.
     embedding: Option<JoinHandle<()>>,
     /// In-process callers have no enclosing server run.
@@ -198,16 +196,9 @@ impl Runtime {
                 }),
             );
         }
-        // The closed reader pool ends the first one's reads, and the stop
-        // request the second one's wait and request.
-        for (worker, name) in [
-            (self.warm.take(), "read preparation"),
-            (self.embedding.take(), "embedding"),
-        ] {
-            if let Some(worker) = worker {
-                steps.next(name);
-                ended(join_worker(worker, name));
-            }
+        if let Some(worker) = self.embedding.take() {
+            steps.next("embedding");
+            ended(join_worker(worker, "embedding"));
         }
         self.failure_wakes.clear();
         steps.next("closing readers");
@@ -397,7 +388,6 @@ pub(crate) fn start_owned(
         engine: None,
         failure_wakes: vec![storage, writer_stopped],
         drained: false,
-        warm: None,
         embedding: None,
         local_owner: None,
         worker_events,
@@ -477,11 +467,6 @@ pub(crate) fn start_owned(
         polylogue_store::activity::keep_statements();
         crate::live_events::run(daemon, paths, clock, stopped)
     })?);
-    let daemon = Arc::clone(&runtime.daemon);
-    runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
-        polylogue_store::activity::keep_statements();
-        prepare_reads(&daemon)
-    })?);
     if runtime.daemon.config.embeds_in_background {
         let daemon = Arc::clone(&runtime.daemon);
         runtime.embedding = Some(polylogue_model::spawn_named(
@@ -505,18 +490,4 @@ pub(super) fn resume_acts(daemon: &Daemon) {
     // the index has not caught up yet, so none is closed before the live
     // worker's sweep after the catch-up.
     acts::finish_ended(daemon, daemon.config.requests.now().unix_ms(), true);
-}
-
-/// Loads the vectors in use.
-fn prepare_reads(daemon: &Daemon) {
-    if let Ok(reader) = daemon.reads.reader()
-        && let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
-        && let Ok(Some(provider)) = crate::embeddings::Provider::from_settings(
-            &settings,
-            &daemon.config.embedding_credentials,
-        )
-    {
-        // Loading is speculative. A read that needs these vectors checks its own snapshot.
-        daemon.warm.vectors(&reader, &provider).ok();
-    }
 }
