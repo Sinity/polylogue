@@ -352,10 +352,24 @@ fn only_complete_instant_counts_survive_the_clock_rule_change() {
     for name in ["exact", "uncertain", "edited"] {
         w.write(name, prose(name, 1, 1000, "row"));
     }
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    let pending = |conn: &rusqlite::Connection| -> String {
+        conn.query_row(
+            "SELECT coalesce(group_concat(s.native_id, ',' ORDER BY s.native_id),'') FROM summary_pending p JOIN session s ON s.pk=p.session_pk",
+            [], |row| row.get(0)).unwrap()
+    };
+    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
+    assert_eq!(pending(&index), "", "unchanged restart");
+    drop(index);
+    w.restart();
     w.write_underived("edited", prose("edited", 2, 2000, "append"));
     w.writer.stop();
     let mut index =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
+    assert_eq!(pending(&index), "edited", "one appended session");
     age_ordered_rule(&index, "values", 3);
     index
         .execute(
@@ -365,10 +379,7 @@ fn only_complete_instant_counts_survive_the_clock_rule_change() {
         )
         .unwrap();
     super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
-    let pending: String = index.query_row(
-        "SELECT group_concat(s.native_id, ',' ORDER BY s.native_id) FROM summary_pending p JOIN session s ON s.pk=p.session_pk",
-        [], |row| row.get(0)).unwrap();
-    assert_eq!(pending, "edited,uncertain");
+    assert_eq!(pending(&index), "edited,uncertain", "rule upgrade");
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();

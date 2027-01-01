@@ -365,6 +365,36 @@ fn a_group_gains_a_later_file_and_keeps_its_rows() {
 }
 
 #[test]
+fn adding_or_losing_the_key_cache_never_requeues_inputs() {
+    let (conn, mut versions) = index();
+    conn.execute("INSERT INTO input_key(id) VALUES ('kept')", [])
+        .unwrap();
+    versions.remove("key_blocks");
+    record(&conn, &versions);
+    // First upgrade, then a rollback which dropped undeclared tables
+    // while leaving their version stamps.
+    for _ in 0..2 {
+        conn.execute_batch("DROP TABLE row_key_block").unwrap();
+        assert_eq!(
+            check_groups(&conn).unwrap(),
+            GroupCheck::Recompute(vec!["key_blocks"])
+        );
+        assert_eq!(
+            crate::meta_get(&conn, "recompute_queue")
+                .unwrap()
+                .as_deref(),
+            Some("[]")
+        );
+        assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
+        assert!(
+            conn.query_row("SELECT id='kept' FROM input_key", [], |row| row
+                .get::<_, bool>(0))
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     let (conn, mut versions) = index();
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);

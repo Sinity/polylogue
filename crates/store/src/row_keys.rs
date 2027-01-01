@@ -16,6 +16,12 @@
 //! round, and an entry costs about its own sixteen bytes eight times over
 //! the life of the index.
 //!
+//! Between rounds the same writer saves complete blocks of unmerged pairs
+//! in row order. After a restart only the suffix after the last block needs
+//! a scan of the wide source table. No block is needed for correctness:
+//! an index gaining this table starts with the same scan as before, and
+//! advancing the merge position retires the covered blocks atomically.
+//!
 //! A lookup takes the candidates of both and reads their rows: a candidate
 //! counts only when its row holds the wanted hash or ID. So an entry left
 //! by a row since removed, or by a transaction that did not commit, is
@@ -30,7 +36,7 @@ use crate::unit::Unit;
 use crate::{ConnExt as _, Result};
 use polylogue_model::LockExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// A table whose rows are found by a hash or an ID.
@@ -115,6 +121,8 @@ const ROUND_MIN: usize = if cfg!(test) { 48 } else { 16_384 };
 const ROUND_SHARE: usize = 8;
 /// Entries one step of a round merges.
 const STEP_ENTRIES: usize = if cfg!(test) { 20 } else { 32_768 };
+/// Pairs in one sequential 128 KiB write between batches.
+const BLOCK: usize = 8192;
 /// Keys or rows one statement names.
 const PER_STATEMENT: usize = 500;
 
@@ -178,12 +186,29 @@ struct Unmerged {
     /// Every row after `through` up to this one is held, or was removed.
     seen: i64,
     entries: Entries,
+    /// Last row covered by the merge or a verified prefix of saved blocks.
+    saved: i64,
+    /// (row, key) in row order since the last saved block or merge.
+    pending: VecDeque<(i64, i64)>,
     /// The rows the last round merged, and the last row merged before it:
     /// a reader whose snapshot is from before that round's end still finds
     /// them here.
     before: Entries,
     covers_from: i64,
     round: Option<Round>,
+}
+
+impl Unmerged {
+    fn retire(&mut self, through: i64) {
+        self.saved = through;
+        while self.pending.front().is_some_and(|&(id, _)| id <= through) {
+            self.pending.pop_front();
+        }
+        // A first upgrade can load a large suffix all at once.
+        if self.pending.len() < BLOCK && self.pending.capacity() > 2 * BLOCK {
+            self.pending.shrink_to(BLOCK);
+        }
+    }
 }
 
 /// One merge of the rows held in memory into the key table.
@@ -224,6 +249,9 @@ pub(crate) fn watch_inserts(conn: &mut Connection) -> rusqlite::Result<()> {
                     && row <= state.seen
                 {
                     state.seen = row - 1;
+                    while state.pending.back().is_some_and(|&(id, _)| id >= row) {
+                        state.pending.pop_back();
+                    }
                 }
             });
         },
@@ -254,6 +282,48 @@ fn highest_row(conn: &Connection, kind: Keyed) -> Result<i64> {
         ),
         [],
     )
+}
+
+/// Read the compact prefix visible in this snapshot. Only the transaction
+/// advancing the merge position removes blocks, so a reader can always start
+/// at its own position, including while a later round is in progress.
+fn blocks(
+    conn: &Connection,
+    kind: Keyed,
+    mut through: i64,
+    mut visit: impl FnMut(i64, i64),
+) -> Result<i64> {
+    let mut statement = conn.prepare_cached(
+        "SELECT through, pairs, after_row FROM row_key_block WHERE kind=?1 AND through>?2 ORDER BY through",
+    )?;
+    let mut rows = statement.query(params![kind.table(), through])?;
+    while let Some(row) = rows.next()? {
+        let pairs = row.get_ref(1)?.as_blob().expect("strict blob column");
+        // Row numbers can have gaps. Require a chain from the merge
+        // position and validate each end before skipping any source rows.
+        let end: i64 = row.get(0)?;
+        let id_of = |pair: &[u8]| i64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
+        let mut last = through;
+        if row.get::<_, i64>(2)? != through
+            || pairs.len() != BLOCK * 16
+            || !pairs.chunks_exact(16).all(|pair| {
+                let id = id_of(pair);
+                let ordered = id > last;
+                last = id;
+                ordered
+            })
+            || last != end
+        {
+            break;
+        }
+        for pair in pairs.chunks_exact(16) {
+            let id = id_of(pair);
+            let key = i64::from_le_bytes(pair[8..].try_into().expect("eight bytes"));
+            visit(id, key);
+        }
+        through = end;
+    }
+    Ok(through)
 }
 
 /// The unmerged rows `conn` sees whose keys are among `keys`, as
@@ -290,6 +360,7 @@ fn unmerged_rows(
                 through,
                 merged,
                 seen: through,
+                saved: through,
                 covers_from: through,
                 ..Unmerged::default()
             };
@@ -298,6 +369,10 @@ fn unmerged_rows(
             return Ok(None);
         }
         let mut candidates = Vec::new();
+        if writes && state.seen == through && highest > through {
+            state.seen = blocks(conn, kind, through, |row, key| state.entries.add(key, row))?;
+            state.saved = state.seen;
+        }
         if highest > state.seen {
             // Rows the process does not hold yet. The connection that
             // writes takes them in; a reader, whose snapshot may hold rows
@@ -318,7 +393,10 @@ fn unmerged_rows(
                 };
                 let key = kind.key(bytes);
                 if writes {
-                    state.entries.add(key, row.get(0)?);
+                    let id = row.get(0)?;
+                    state.entries.add(key, id);
+                    state.pending.push_back((id, key));
+                    state.seen = id;
                 } else if keys.binary_search(&key).is_ok() {
                     candidates.push(row.get(0)?);
                 }
@@ -430,6 +508,11 @@ fn keyed_rows(conn: &Connection, kind: Keyed, keys: &[i64], writes: bool) -> Res
             // last one merged are read from the table.
             let (through, _) = merged_state(conn, kind)?;
             let mut candidates = Vec::new();
+            let through = blocks(conn, kind, through, |row, key| {
+                if keys.binary_search(&key).is_ok() {
+                    candidates.push(row);
+                }
+            })?;
             let mut rows = conn.prepare_cached(&format!(
                 "SELECT {row}, {found_by} FROM {table} WHERE {row} > ?1",
                 row = kind.row(),
@@ -637,7 +720,7 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
         )))
     })?;
     let Some((slice, last, through, entries)) = slice else {
-        return Ok(false);
+        return save_block(conn, &at);
     };
     let merged = (|| -> Result<()> {
         let unit = Unit::begin(conn)?;
@@ -650,6 +733,10 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
         }
         drop(insert);
         if last {
+            unit.execute(
+                "DELETE FROM row_key_block WHERE kind=?1 AND through<=?2",
+                params![kind.table(), through],
+            )?;
             unit.prepare_cached(&format!(
                 "INSERT INTO {state}(kind, through, entries) VALUES (?1, ?2, ?3)
                  ON CONFLICT(kind) DO UPDATE SET through = excluded.through,
@@ -677,6 +764,7 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
                 state.covers_from = state.through;
                 state.through = through;
                 state.merged += entries;
+                state.retire(through);
                 let mut kept = Entries::default();
                 let mut before = Entries::default();
                 for (key, row) in state.entries.pairs() {
@@ -692,6 +780,47 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
         }
     });
     merged.map(|()| !last)
+}
+
+/// Save at most one complete block per turn. Leave the incomplete suffix in
+/// memory. A failed transaction can leave candidates above the committed
+/// maximum, whose numbers SQLite can give out again.
+fn save_block(conn: &Connection, at: &(String, Keyed)) -> Result<bool> {
+    let Some((after, through, pairs)) = with_all(|all| {
+        let state = all.get(at)?;
+        let pending = &state.pending;
+        let through = pending.get(BLOCK - 1)?.0;
+        let mut pairs = Vec::with_capacity(BLOCK * 16);
+        for (row, key) in pending.iter().take(BLOCK) {
+            pairs.extend_from_slice(&row.to_le_bytes());
+            pairs.extend_from_slice(&key.to_le_bytes());
+        }
+        Some((state.saved, through, pairs))
+    }) else {
+        return Ok(false);
+    };
+    if through > highest_row(conn, at.1)? {
+        return Ok(false);
+    }
+    let unit = Unit::begin(conn)?;
+    // Normally empty. If a reader found a gap, replace only the untrusted
+    // suffix, in the same commit that saves its first complete block.
+    unit.execute(
+        "DELETE FROM row_key_block WHERE kind=?1 AND through>?2",
+        params![at.1.table(), after],
+    )?;
+    unit.execute(
+        "INSERT INTO row_key_block(kind,through,pairs,after_row) VALUES (?1,?2,?3,?4)",
+        params![at.1.table(), through, pairs, after],
+    )?;
+    unit.commit()?;
+    Ok(with_all(|all| {
+        let Some(state) = all.get_mut(at) else {
+            return false;
+        };
+        state.retire(through);
+        state.pending.len() >= BLOCK
+    }))
 }
 
 #[cfg(test)]

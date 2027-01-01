@@ -45,6 +45,7 @@ const SKIPPED_TABLES: &[&str] = &[
     "event_key",
     "event_parse_key",
     "row_key_state",
+    "row_key_block",
     // A declaration no chain's row names any more stays; the rows that name
     // one are compared by what it declares.
     "field_declaration",

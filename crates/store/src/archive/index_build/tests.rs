@@ -452,7 +452,8 @@ fn opening_a_newer_parse_layout_selects_an_empty_index_and_retires_the_old_one()
     crate::sql_functions::register(&future).unwrap();
     future
         .execute_batch(
-            "ALTER TABLE session ADD COLUMN extra TEXT;
+            "INSERT INTO row_key_block VALUES ('text',1,zeroblob(16),0);
+             ALTER TABLE session ADD COLUMN extra TEXT;
              UPDATE meta SET value = json_set(value, '$.parse.steps',
                  json_extract(value, '$.parse.steps') + 1) WHERE key = 'group_versions';",
         )
@@ -469,6 +470,11 @@ fn opening_a_newer_parse_layout_selects_an_empty_index_and_retires_the_old_one()
     assert_eq!(file::index_position(&conn).unwrap(), Position::default());
     assert_eq!(
         conn.scalar::<i64>("SELECT count(*) FROM session", [])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM row_key_block", [])
             .unwrap(),
         0
     );

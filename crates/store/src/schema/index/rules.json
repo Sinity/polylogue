@@ -1,6 +1,7 @@
 {
   "base": 1,
   "parse": 4,
+  "key_blocks": 1,
   "summary": 1,
   "work_indexes": 1,
   "spawn_cards": 1,
