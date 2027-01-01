@@ -48,7 +48,6 @@ pub(crate) fn state(
         .until
         .map(|until| until.unix_ms())
         .filter(|until| at.is_some_and(|at| *until > at));
-    touched.insert(path.to_owned());
     let last: Option<(i64, DirectoryFacts, Option<i64>)> = tx
         .prepare_cached(
             "SELECT position, was, repository, remote, root, main, from_at
@@ -64,19 +63,23 @@ pub(crate) fn state(
         && from.is_some() == at.is_some()
     {
         if let Some(at) = at {
-            tx.prepare_cached(
+            let changed = tx.prepare_cached(
                 "UPDATE directory_statement SET
                     until_at = nullif(max(from_at, coalesce(until_at, from_at), ?4), min(from_at, ?5)),
                     from_at = min(from_at, ?5)
-                 WHERE input_pk = ?1 AND chain = ?2 AND position = ?3",
+                 WHERE input_pk = ?1 AND chain = ?2 AND position = ?3
+                   AND (from_at > ?5 OR coalesce(until_at, from_at) < ?4)",
             )?
             .execute(params![
                 input_pk,
                 chain,
                 position,
-                until.unwrap_or(at).max(at),
+                until.unwrap_or(at),
                 at
             ])?;
+            if changed > 0 {
+                affect(touched, path, row.was == "outside");
+            }
         }
         return Ok(());
     }
@@ -86,6 +89,7 @@ pub(crate) fn state(
              WHERE input_pk = ?1 AND chain = ?2",
         )?
         .query_row(params![input_pk, chain], |r| r.get(0))?;
+    affect(touched, path, row.was == "outside");
     insert(tx, (input_pk, chain), position, path, (at, until), &row)
 }
 
@@ -206,16 +210,23 @@ impl Stretch {
     }
 }
 
-/// Composes again the directories whose statements changed, and those above
-/// them: a directory outside any checkout answers for each one above it.
-pub(crate) fn compose(tx: &Connection, changed: &BTreeSet<String>) -> Result<()> {
-    let mut paths: BTreeSet<&str> = BTreeSet::new();
-    for path in changed {
-        paths.extend(directories_above(path));
-        paths.insert(path);
+/// Only an observation outside a checkout also speaks for directories
+/// above it. The same paths must be reconsidered when it is withdrawn.
+pub(crate) fn affect(changed: &mut BTreeSet<String>, path: &str, outside: bool) {
+    changed.insert(path.to_owned());
+    if outside {
+        changed.extend(
+            directories_above(path)
+                .into_iter()
+                .skip(1)
+                .map(str::to_owned),
+        );
     }
+}
+
+pub(crate) fn compose(tx: &Connection, changed: &BTreeSet<String>) -> Result<()> {
     let mut moved = false;
-    for path in paths {
+    for path in changed {
         moved |= compose_one(tx, path)?;
     }
     if moved {

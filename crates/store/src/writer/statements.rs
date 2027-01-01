@@ -788,8 +788,14 @@ impl Scope {
                     }
                 }
                 StatementKind::Directory => {
-                    for (path, _) in items()? {
-                        touched.directories.extend(text(path));
+                    for (path, was) in declared.read(tx, self, "t.path, t.was")? {
+                        if let Some(path) = text(path) {
+                            crate::places::affect(
+                                &mut touched.directories,
+                                &path,
+                                text(was).as_deref() == Some("outside"),
+                            );
+                        }
                     }
                 }
                 PartOf | ReadAsStated | Computed => {}
