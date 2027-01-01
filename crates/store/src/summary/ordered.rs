@@ -722,6 +722,7 @@ impl OrderedSummaryDriver<'_> {
         } = initial;
         let mut cx = Context::new(self.conn, session_pk);
         let mut events_only = true;
+        let mut clocks = Vec::new();
         let mut output = super::Output::default();
         let mut kept = Vec::new();
         let mut dense_from = None;
@@ -743,7 +744,16 @@ impl OrderedSummaryDriver<'_> {
         // following the old leaf, instead of replaying a checkpoint span.
         let mut inactive = None;
         while let Some(row) = reader.next(self.conn)? {
-            events_only &= matches!(&row, SessionRow::Event(e) if !e.times_messages());
+            match &row {
+                SessionRow::Event(e) if !e.times_messages() => {}
+                SessionRow::Event(e) => {
+                    events_only = false;
+                    if self.end_states.is_some() && clocks.len() <= EventData::MAX_MEMBERS {
+                        clocks.push(e.pk);
+                    }
+                }
+                SessionRow::Message(_) => events_only = false,
+            }
             // A run can resume immediately before the same tail on every
             // publication. Its first row still has a predecessor: the
             // already settled state we resumed from.
@@ -879,12 +889,14 @@ impl OrderedSummaryDriver<'_> {
                     // Only the exact end of the prior publication excludes a
                     // removed clock or message. A durable checkpoint alone
                     // cannot prove there used to be nothing after it.
-                    cx.timing_unchanged = events_only
-                        && cache
-                            .published(session_pk, resume_at)
-                            .and_then(|saved| saved.states.last())
-                            .is_some_and(|end| end.after == after);
-                    *cx.timing.borrow_mut() = Some(cache.take_timing(session_pk));
+                    let appended = cache
+                        .published(session_pk, resume_at)
+                        .and_then(|saved| saved.states.last())
+                        .is_some_and(|end| end.after == after);
+                    let mut timing = cache.take_timing(session_pk);
+                    cx.timing_unchanged = appended && events_only;
+                    timing.resume(appended.then_some(&clocks));
+                    *cx.timing.borrow_mut() = Some(timing);
                 }
                 let candidates = open
                     .into_iter()

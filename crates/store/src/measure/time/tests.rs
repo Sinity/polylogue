@@ -1094,6 +1094,49 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
 }
 
 #[test]
+fn timing_membership_tracks_an_append_then_a_replacement_after_skipping_replay() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 1, 1000, "begin"));
+    let pk = w.session_pk("claude-code:s");
+    let conn = w.archive.open_index_read().unwrap();
+    let mut saved = intervals::EventData::default();
+    let read = |cache: &mut intervals::EventData| {
+        intervals::Events::read(&conn, pk, Some(cache))
+            .unwrap()
+            .completed
+    };
+    assert!(read(&mut saved).is_empty());
+    let mut publish = |at| {
+        w.events.push(event(
+            "claude-code:s",
+            "task_complete",
+            at,
+            Some("claude-code:s-p1"),
+        ));
+        w.write_from("clock", Session::new(sid("s"), SessionKind::Main), vec![]);
+    };
+    publish(2000);
+    let id = conn
+        .query_row("SELECT pk FROM event WHERE kind='task_complete'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    saved.resume(Some(&[id]));
+    assert_eq!(read(&mut saved)["claude-code:s-p1"], 2000);
+    saved.resume(Some(&[]));
+    publish(3000);
+    saved.resume(None);
+    let replaced = read(&mut saved);
+    assert_eq!(replaced["claude-code:s-p1"], 3000);
+    assert_eq!(
+        replaced,
+        intervals::Events::read(&conn, pk, None).unwrap().completed
+    );
+}
+
+#[test]
 fn timing_replay_reuses_only_unchanged_event_ranges() {
     use crate::fixture::writer::{event, sid};
     use polylogue_model::{Session, SessionKind};
@@ -1141,6 +1184,13 @@ fn timing_replay_reuses_only_unchanged_event_ranges() {
     );
     assert_eq!(again, first);
 
+    saved.resume(Some(&[]));
+    let (indexed, steps) = crate::fixture::steps(&conn, |_| {
+        derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
+    });
+    eprintln!("published timing membership {steps} steps vs {warm}");
+    assert_eq!(indexed, first);
+    assert!(steps < warm);
     // Keep the event and its ordinal, but replace its timing statement.
     let change = index(&archive);
     change

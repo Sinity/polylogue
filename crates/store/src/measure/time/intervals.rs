@@ -12,12 +12,37 @@ use crate::summary::ordered::CallRow;
 pub(crate) struct EventData {
     pieces: Vec<(ContentRange, Box<[u8]>)>,
     bytes: usize,
+    // Membership is reusable only across the ordered fold's published cut.
+    // The byte ranges above have their own, independent identity check.
+    members: Option<Vec<i64>>,
+    appended: bool,
 }
 
 impl EventData {
     pub(crate) fn size(&self) -> usize {
-        self.bytes + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
+        self.bytes
+            + self
+                .members
+                .as_ref()
+                .map_or(0, |ids| ids.capacity() * size_of::<i64>())
+            + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
     }
+
+    /// The caller folded precisely the rows following this publication.
+    /// No earlier timing input disappeared, moved, or changed kind.
+    pub(crate) fn resume(&mut self, tail: Option<&[i64]>) {
+        self.appended = false;
+        if let (Some(ids), Some(tail)) = (&mut self.members, tail) {
+            if ids.len() + tail.len() <= Self::MAX_MEMBERS {
+                ids.extend_from_slice(tail);
+                self.appended = true;
+            } else {
+                self.members = None;
+            }
+        }
+    }
+
+    pub(crate) const MAX_MEMBERS: usize = 1 << 17;
 
     fn truncate(&mut self, count: usize) {
         while self.pieces.len() > count {
@@ -63,20 +88,49 @@ impl Events {
     ) -> Result<Self> {
         let mut events = Self::default();
         let mut content = crate::content::Reader::with_group_cache();
-        let mut statement = conn.prepare_cached(
+        // A task can name a message which arrived later. Even on an append,
+        // resolve that link, its turn and every statement in this snapshot.
+        let members = saved.as_deref_mut().and_then(|cache| {
+            if std::mem::take(&mut cache.appended) {
+                cache.members.as_deref()
+            } else {
+                None
+            }
+        });
+        let (source, order) = if members.is_some() {
+            (
+                "json_each(?2) ids CROSS JOIN event e ON e.pk=ids.value",
+                "ids.key",
+            )
+        } else {
+            ("event e", "e.session_order,e.id")
+        };
+        let mut statement = conn.prepare_cached(&format!(
             "SELECT e.kind,e.after_message_id,e.at,p.content_group,
                     p.content_start+p.content_length,p.data_length,
                     CASE WHEN e.kind='task_complete' THEN (
                         SELECT json_extract(m.attrs_json,'$.attrs.turn_id')
                         FROM message m WHERE m.id=e.after_message_id AND m.session_pk=e.session_pk
-                    ) END
-             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+                    ) END,e.pk
+             FROM {source} JOIN event_parse p ON p.pk=e.statement_pk
              WHERE e.session_pk=?1 AND e.kind IN ('item_time','task_complete')
-             ORDER BY e.session_order,e.id",
-        )?;
-        let mut rows = statement.query([pk])?;
+             ORDER BY {order}"
+        ))?;
+        let mut rows = match members {
+            Some(ids) => statement.query(rusqlite::params![pk, serde_json::to_string(ids)?])?,
+            None => statement.query([pk])?,
+        };
+        let discover = members.is_none();
+        let mut found = (discover && saved.is_some()).then(Vec::new);
         let mut count = 0;
         while let Some(row) = rows.next()? {
+            if let Some(ids) = &mut found {
+                if ids.len() < EventData::MAX_MEMBERS {
+                    ids.push(row.get(7)?);
+                } else {
+                    found = None;
+                }
+            }
             let range = ContentRange {
                 group: row.get(3)?,
                 start: row.get(4)?,
@@ -115,6 +169,9 @@ impl Events {
         }
         if let Some(cache) = saved {
             cache.truncate(count);
+            if discover {
+                cache.members = found;
+            }
         }
         Ok(events)
     }
