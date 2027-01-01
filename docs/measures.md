@@ -424,7 +424,18 @@ figures while the session span is behind.
 
 **Submitted shell stages.** `sessions | measure shell-stages` extracts the normalized stages in recorded shell calls over the selected sessions and message times. A supported wrapper contributes the stages inside it. Each occurrence counts, including repeated commands and conditional branches. Each stage also reports its distinct call and session counts. The report gives the total recorded shell calls and how many yielded no recognized stages, including missing command text and unsupported scripts. The counts describe submitted text. A call's outcome and timing belong to the call as a whole. A stage has its own duration only when the archive has timing evidence for its execution.
 
-**Outcome counts and call sequences.** Outcomes `ok`, `error`, `unknown` (with reason) and `pending` (at read). Pairing a call with its result or a background outcome writes its outcome and reason with its row, and nothing else writes them. The reason of a call with neither is read from the rows after it: `passed_without_result` once a later model response in its session marks where its response ends (its boundaries known, and the call's own response's too), `no_result` otherwise. It is a per-call computation at read, so composing a session again never changes a call's reason for a moment and back. An explicit Codex process exit of zero is stored as `exit_zero` in the result block and reported as `ok` with `exit_code` 0. Success without a recorded code leaves that field null. The harness verdict and `exit_code != 0` are two definitions, never mixed. `| measure outcomes` reports the counts. `| measure transitions` counts which call directly follows which, and what follows a failure. A wrapper call has its own outcome.
+**Outcome counts and call sequences.** Run `polylogue 'sessions | measure outcomes'` to count recorded calls, including wrappers. The time filter selects calls by the call’s clock. Evidence after the cutoff can still settle an earlier call.
+
+| Count | Evidence |
+| --- | --- |
+| `ok` or `error` | The paired result or background process reports the outcome. |
+| `passed_without_result` | No result arrived and a later model response proves the original response ended. Both response boundaries must be known. |
+| `no_result` | No result arrived and the transcript leaves open whether one still can. |
+| `unknown` | The outcome is unresolved for another reason, such as an unreadable result. |
+
+Polylogue checks later responses at read time. Pairing alone writes the stored outcome and reason. The harness verdict and the process exit code answer different questions. An explicit Codex exit of zero is stored as `exit_zero` in the result block and reported as `ok` with `exit_code` 0. Success without a recorded code leaves that field null.
+
+For a broad selection with few exceptions, Polylogue counts all selected calls and reads the non-successes in the same snapshot. It subtracts these from the total to count successes. A narrow or failure-heavy selection reads its calls directly. Use `| measure transitions` to see which call comes next and what follows a failure.
 
 **Reruns.** `| measure reruns` pairs each failed normalized command with its next decided attempt in the same session. It shows the session directory when recorded. Consecutive failures form a chain. A pass ends it. The report cites both calls and the message, block position and path of each intervening edit. It makes no claim about what fixed a failure.
 

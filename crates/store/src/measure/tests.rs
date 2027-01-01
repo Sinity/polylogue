@@ -1657,3 +1657,76 @@ fn status_skips_priced_sessions_but_resolves_uncertain_days_from_the_rows() {
     eprintln!("status pricing: current {fast}, stale {slow} steps");
     assert!(fast * 4 < slow, "{fast} vs {slow}");
 }
+
+#[test]
+fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
+    let mut w = WriterArchive::new();
+    let id = "claude-code:many";
+    let mut calls = vec![("done", Some(0)); 1030];
+    calls[0] = ("before", Some(1));
+    calls[19] = ("failure", Some(1));
+    calls[96] = ("unreadable", None);
+    calls[1028] = ("passed", None);
+    calls[1029] = ("later", Some(1));
+    let mut rows = shell_runs(id, "claude-code:many-run", T0, &calls);
+    rows.remove(2 * 1028 + 1);
+    w.write_session(session(id), rows);
+    let other = "claude-code:other";
+    w.write_session(
+        session(other),
+        shell_runs(
+            other,
+            "claude-code:other-run",
+            T0 + 1,
+            &[("excluded", Some(1))],
+        ),
+    );
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut narrow = only(&w, id);
+    narrow.since = Some(T0 + 1);
+    narrow.until = Some(T0 + 1029);
+    let params = [crate::SqlValue::Int(w.session_pk(id))];
+    let broad = Selection {
+        members: super::Members::Query("SELECT ?1", &params),
+        ..narrow.clone()
+    };
+    let measure = |scope| {
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            tool_calls::outcomes(&reader, scope).unwrap()
+        })
+    };
+    let (expected, full) = measure(&narrow);
+    let (actual, fast) = measure(&broad);
+    assert_eq!(
+        expected,
+        tool_calls::Outcomes {
+            ok: 1025,
+            error: 1,
+            unknown: 1,
+            passed_without_result: 1,
+            no_result: 0
+        }
+    );
+    assert_eq!(actual, expected);
+    eprintln!("outcome selection {full}->{fast} VM steps");
+    assert!(fast < full);
+    drop(reader);
+
+    // Enough unrelated failures make the exception scan unattractive.
+    // They must change neither the answer nor its time boundaries.
+    let failures = "claude-code:failures";
+    w.write_session(
+        session(failures),
+        shell_runs(
+            failures,
+            "claude-code:other-failure",
+            T0,
+            &[("excluded", Some(1)); 150],
+        ),
+    );
+    let reader = pool.reader().unwrap();
+    assert_eq!(tool_calls::outcomes(&reader, &broad).unwrap(), expected);
+    let all = tool_calls::outcomes(&reader, &Selection::default()).unwrap();
+    assert_eq!(all.error, 154);
+}
