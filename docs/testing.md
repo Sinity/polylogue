@@ -277,7 +277,8 @@ It reports fill time and completed reads separately. Writer peaks measure
 the largest rise in Rust allocations on the index writer thread during
 the fill, final settlement and any one append. They include writer-side
 profiling, exclude SQLite and other threads, and are separate from the
-process high-water mark across sizes. Writer edits also
+process high-water mark across sizes. The final index writer page cache
+is reported separately as `index_writer_cache_bytes`. Writer edits also
 count SQL executions and returned and changed rows.
 
 The restore-while-live case interrupts a
