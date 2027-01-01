@@ -625,4 +625,114 @@ fn startup_positions_after_imports_and_a_watched_append() {
     let (after, _, _) = read();
     assert_eq!(after[0].stored, 1);
     assert_eq!(after[1..], watched[1..]);
+
+    // Sixty-four recently active files suffice, including a file which
+    // appeared in both recent commits. No older batch need be read.
+    fixture.store_steps(
+        watches[1..=64]
+            .iter()
+            .map(|id| rollout(id, Change::Appended { from: 0 }, None, b"a", 1))
+            .collect(),
+    );
+    fixture.store_step(rollout(
+        &watches[2],
+        Change::Appended { from: 1 },
+        None,
+        b"b",
+        2,
+    ));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    reader.take_page_reads().unwrap();
+    let (mut recent, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        reader.recent_watched_paths("m", 64).unwrap()
+    });
+    eprintln!(
+        "recent files {steps} VM steps, {} pages",
+        reader.take_page_reads().unwrap()
+    );
+    assert!(steps < 15_000, "read older revisions in {steps} steps");
+    recent.sort();
+    let mut expected = (1..=64)
+        .map(|i| format!("/work/{i}").into_bytes())
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(recent, expected);
+}
+
+#[test]
+fn active_path_ignores_old_sightings_at_another_location() {
+    fn lookup(count: u64) -> (u64, u64) {
+        let fixture = WriterArchive::new();
+        let other = "/synthetic/archive";
+        let mut steps = vec![rollout(
+            "active",
+            Change::First,
+            observed("m", SESSION, 1, Some((1, 1, 1, 1, 1))),
+            b"r",
+            1,
+        )];
+        for i in 1..=count {
+            steps.push(rollout(
+                "active",
+                Change::Unchanged,
+                observed("m", other, i as i64, Some((1, i, 1, 1, 1))),
+                b"",
+                1,
+            ));
+        }
+        // A different machine before the append and a new path after it
+        // cannot displace the local owner of that revision.
+        steps.push(rollout(
+            "active",
+            Change::Unchanged,
+            observed("remote", other, 2, Some((1, 3, 1, 1, 1))),
+            b"",
+            1,
+        ));
+        steps.push(rollout(
+            "active",
+            Change::Appended { from: 1 },
+            None,
+            b"r",
+            2,
+        ));
+        steps.push(rollout(
+            "active",
+            Change::Unchanged,
+            observed("m", "/synthetic/new", 3, Some((1, 4, 2, 1, 1))),
+            b"",
+            2,
+        ));
+        fixture.store_steps(steps);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader
+                .known_watched_input_at("m", SESSION.as_bytes())
+                .unwrap()
+                .unwrap()
+        });
+        let pages = reader.take_page_reads().unwrap();
+        assert_eq!(found.stored, 2);
+        assert_eq!(found.facts.unwrap().size, 1);
+        let all = reader.known_watched_inputs("m").unwrap();
+        assert!(all.contains(&found));
+        assert_eq!(all.len(), 3);
+        let owner = reader
+            .known_watched_input_at("m", other.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(all.contains(&owner));
+        // The append has no recorded file times, so older facts are stale.
+        assert!(owner.facts.is_none());
+        (steps, pages)
+    }
+    let small = lookup(32);
+    let large = lookup(4096);
+    eprintln!(
+        "active file at 32 and 4096 sightings elsewhere (VM steps, pages): {small:?} and {large:?}"
+    );
+    assert!(large.0 <= small.0 + 100 && large.1 <= small.1 + 8);
 }

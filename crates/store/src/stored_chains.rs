@@ -230,14 +230,14 @@ fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
 /// and let discovery use archive history.
 pub(crate) fn visit_imports(
     conn: &Connection,
-    at: Option<(&str, &[u8])>,
+    inputs_json: Option<&str>,
     mut visit: impl FnMut(String),
 ) -> Result<bool> {
     let Some((after, last)) = unfollowed(conn)? else {
         return Ok(false);
     };
-    let filter = if at.is_some() {
-        "AND input IN (SELECT input FROM inputs.observation WHERE machine=?3 AND path_bytes=?4)"
+    let filter = if inputs_json.is_some() {
+        "AND input IN (SELECT value FROM json_each(?3))"
     } else {
         ""
     };
@@ -247,8 +247,8 @@ pub(crate) fn visit_imports(
          SELECT input FROM inputs.revision
          WHERE commit_number > ?1 AND commit_number <= ?2 AND kind = 'imported'",
     ))?;
-    let mut rows = match at {
-        Some((machine, path)) => statement.query(rusqlite::params![after, last, machine, path])?,
+    let mut rows = match inputs_json {
+        Some(ids) => statement.query(rusqlite::params![after, last, ids])?,
         None => statement.query([after, last])?,
     };
     while let Some(row) = rows.next()? {

@@ -39,19 +39,15 @@ impl SourceRevision {
 /// A point read only needs the inputs ever observed at that path.
 fn sources(
     conn: &Connection,
-    machine: &str,
-    path: Option<&[u8]>,
+    inputs_json: Option<&str>,
     include_imported: bool,
 ) -> Result<HashMap<String, Source>> {
-    let selection = |key: &str| match path {
-        Some(_) => format!(
-            "WHERE {key} IN (SELECT input FROM inputs.observation
-                             WHERE machine = ?1 AND path_bytes = ?2)"
-        ),
+    let selection = |key: &str| match inputs_json {
+        Some(_) => format!("WHERE {key} IN (SELECT value FROM json_each(?1))"),
         None => String::new(),
     };
-    let args = params![machine, path];
-    let args = if path.is_some() { args } else { &[] };
+    let args = params![inputs_json];
+    let args = if inputs_json.is_some() { args } else { &[] };
     let mut origins = conn.prepare_cached(&format!(
         "SELECT id, origin FROM inputs.input {}",
         selection("id")
@@ -71,7 +67,7 @@ fn sources(
     // With imports accounted for, seek only the last revision of each
     // selected input, including in the early look at active files.
     let latest = include_imported
-        || crate::stored_chains::visit_imports(conn, path.map(|p| (machine, p)), |id| {
+        || crate::stored_chains::visit_imports(conn, inputs_json, |id| {
             inputs.remove(&id);
         })?;
     if latest {
@@ -172,22 +168,33 @@ impl Reader<'_> {
     /// among the last few thousand revisions.
     pub fn recent_watched_paths(&self, machine: &str, inputs: usize) -> Result<Vec<Vec<u8>>> {
         let conn = self.conn()?;
-        if crate::stored_chains::imports_only(conn)? {
+        if inputs == 0 || crate::stored_chains::imports_only(conn)? {
             return Ok(Vec::new());
+        }
+        // The first occurrence of each input in commit order is its most
+        // recent. Stop at the requested number instead of grouping the rest
+        // of the window. Inputs in the same commit are equally recent.
+        let mut recent = std::collections::BTreeSet::<String>::new();
+        let mut revisions = conn.prepare_cached(
+            "SELECT input FROM inputs.revision
+             WHERE kind <> 'imported' ORDER BY commit_number DESC LIMIT 4096",
+        )?;
+        let mut rows = revisions.query([])?;
+        while let Some(row) = rows.next()? {
+            recent.insert(row.get(0)?);
+            if recent.len() == inputs {
+                break;
+            }
         }
         Ok(conn
             .prepare_cached(
-                "WITH last AS MATERIALIZED (
-                    SELECT input, commit_number FROM inputs.revision
-                    WHERE kind <> 'imported' ORDER BY commit_number DESC LIMIT 4096
-                 ), recent AS MATERIALIZED (
-                    SELECT input FROM last GROUP BY input
-                    ORDER BY max(commit_number) DESC LIMIT ?2)
-                 SELECT DISTINCT o.path_bytes
-                 FROM recent CROSS JOIN inputs.observation o ON o.input = recent.input
+                "SELECT DISTINCT o.path_bytes FROM json_each(?2) recent
+                 CROSS JOIN inputs.observation o ON o.input = recent.value
                  WHERE o.machine = ?1 AND o.path_bytes IS NOT NULL",
             )?
-            .query_map(params![machine, inputs as i64], |row| row.get(0))?
+            .query_map(params![machine, serde_json::to_string(&recent)?], |row| {
+                row.get(0)
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -198,63 +205,52 @@ impl Reader<'_> {
         include_imported: bool,
     ) -> Result<Vec<KnownInput>> {
         let conn = self.conn()?;
-        let mut inputs = sources(conn, machine, path, include_imported)?;
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // The path index covers both columns, including the observation ID
-        // from the primary key. Within a path, archive commit order need
-        // not match entry order: a pack can bring an earlier entry later.
-        let args = params![machine, path];
-        let (location, args) = match path {
-            // Other paths of these same inputs can own the latest revision.
-            Some(_) => (
-                "+machine = ?1 AND input IN (SELECT input FROM inputs.observation
-                         WHERE machine = ?1 AND path_bytes = ?2)",
-                args,
-            ),
-            None => ("machine = ?1 ORDER BY path_bytes", &args[..1]),
-        };
-        let mut observations = conn.prepare_cached(&format!(
-            "SELECT path_bytes, id FROM inputs.observation WHERE {location}"
-        ))?;
-        let mut rows = observations.query(args)?;
-        let mut latest = Vec::<String>::new();
-        let mut previous = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id = row.get_ref(1)?.as_str().map_err(|error| {
-                StoreError::stored_data(format!("invalid observation ID: {error}"))
-            })?;
-            let (number, input) = crate::input_rows::observation_key(id)?;
-            let Some(source) = inputs.get_mut(input) else {
-                continue;
-            };
-            // Even a path later taken by a different input may own the
-            // latest revision. Retain its observation number separately.
-            if let Some(revision) = &mut source.revision
-                && number <= revision.number
-            {
-                revision.observation = revision.observation.max(Some(number));
-            }
-            let observed = row.get_ref(0)?.as_blob().map_err(|error| {
-                StoreError::stored_data(format!("invalid observation path: {error}"))
-            })?;
-            if path.is_some_and(|requested| requested != observed) {
-                continue;
-            }
-            if observed == previous
-                && let Some(best) = latest.last_mut()
-            {
-                if id > best.as_str() {
-                    id.clone_into(best);
+        let (inputs, mut latest) = match path {
+            Some(path) => {
+                let at = observations_at(conn, machine, path)?;
+                if at.is_empty() {
+                    return Ok(Vec::new());
                 }
-            } else {
-                observed.clone_into(&mut previous);
-                latest.push(id.to_owned());
+                let ids = serde_json::to_string(&at.keys().collect::<Vec<_>>())?;
+                let mut inputs = sources(conn, Some(&ids), include_imported)?;
+                let Some((number, input)) = at
+                    .into_iter()
+                    .filter(|(input, _)| inputs.contains_key(input))
+                    .map(|(input, number)| (number, input))
+                    .max()
+                else {
+                    return Ok(Vec::new());
+                };
+                let id = crate::input_rows::observation_id(number, &input);
+                // Only an unobserved append needs an ownership check. An
+                // intervening sighting on this machine gives another path
+                // the revision, even if a different input took it over.
+                if let Some(revision) = inputs.get_mut(&input).and_then(|s| s.revision.as_mut())
+                    && revision.number > number
+                    && !conn.exists(
+                        "SELECT EXISTS(SELECT 1 FROM inputs.observation
+                         WHERE input=?1 AND id>?2 AND id<=?3 AND +machine=?4)",
+                        params![
+                            input,
+                            id,
+                            crate::input_rows::observation_id(revision.number, &input),
+                            machine
+                        ],
+                    )?
+                {
+                    revision.observation = Some(number);
+                }
+                (inputs, vec![id])
             }
-        }
-
+            None => {
+                let mut inputs = sources(conn, None, include_imported)?;
+                if inputs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let latest = latest_paths(conn, machine, &mut inputs)?;
+                (inputs, latest)
+            }
+        };
         // Read file facts only for the surviving paths, in storage order.
         latest.sort_unstable();
         let mut facts = conn.prepare_cached(
@@ -296,4 +292,73 @@ impl Reader<'_> {
         out.sort_unstable_by(|a, b| a.path_bytes.cmp(&b.path_bytes));
         Ok(out)
     }
+}
+
+/// The path index covers observation IDs. Keep one entry per input until
+/// imports have been excluded, since an import may obscure a watched file.
+fn observations_at(conn: &Connection, machine: &str, path: &[u8]) -> Result<HashMap<String, i64>> {
+    let mut at = HashMap::<String, i64>::new();
+    let mut statement = conn
+        .prepare_cached("SELECT id FROM inputs.observation WHERE machine=?1 AND path_bytes=?2")?;
+    let mut rows = statement.query(params![machine, path])?;
+    while let Some(row) = rows.next()? {
+        let (number, input) = crate::input_rows::observation_key(observation_id(row, 0)?)?;
+        if let Some(best) = at.get_mut(input) {
+            *best = (*best).max(number);
+        } else {
+            at.insert(input.to_owned(), number);
+        }
+    }
+    Ok(at)
+}
+
+fn observation_id<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<&'a str> {
+    row.get_ref(column)?
+        .as_str()
+        .map_err(|error| StoreError::stored_data(format!("invalid observation ID: {error}")))
+}
+
+fn latest_paths(
+    conn: &Connection,
+    machine: &str,
+    inputs: &mut HashMap<String, Source>,
+) -> Result<Vec<String>> {
+    // The path index covers both columns, including the observation ID
+    // from the primary key. Within a path, archive commit order need
+    // not match entry order: a pack can bring an earlier entry later.
+    let mut observations = conn.prepare_cached(
+        "SELECT path_bytes, id FROM inputs.observation WHERE machine = ?1 ORDER BY path_bytes",
+    )?;
+    let mut rows = observations.query([machine])?;
+    let mut latest = Vec::<String>::new();
+    let mut previous = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = observation_id(row, 1)?;
+        let (number, input) = crate::input_rows::observation_key(id)?;
+        let Some(source) = inputs.get_mut(input) else {
+            continue;
+        };
+        // Even a path later taken by a different input may own the
+        // latest revision. Retain its observation number separately.
+        if let Some(revision) = &mut source.revision
+            && number <= revision.number
+        {
+            revision.observation = revision.observation.max(Some(number));
+        }
+        let observed = row.get_ref(0)?.as_blob().map_err(|error| {
+            StoreError::stored_data(format!("invalid observation path: {error}"))
+        })?;
+        if observed == previous
+            && let Some(best) = latest.last_mut()
+        {
+            if id > best.as_str() {
+                id.clone_into(best);
+            }
+        } else {
+            observed.clone_into(&mut previous);
+            latest.push(id.to_owned());
+        }
+    }
+
+    Ok(latest)
 }
