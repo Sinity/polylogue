@@ -206,14 +206,16 @@ fn session_days(
     } else {
         "NULL".into()
     };
+    let bounded = selection.since.is_some() && selection.until.is_some() && !selection.undated;
+    let estimate = if bounded { "s.message_count" } else { "NULL" };
     let mut roots = std::collections::HashMap::new();
     let mut statement = conn.prepare(&format!(
-        "SELECT s.pk, {current}, b.value, b.field IS 'own_span', {root}
+        "SELECT s.pk, {current}, b.value, b.field IS 'own_span', {root}, {estimate}
          FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
          WHERE {condition}"
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(i64, bool, Option<String>, bool, Option<String>)>::try_from(r)
+        <(i64, bool, Option<String>, bool, Option<String>, Option<i64>)>::try_from(r)
     })?;
     let mut sessions = SessionsByDay::new();
     // Order time is only a seek hint. A hit must also have a recorded
@@ -225,8 +227,9 @@ fn session_days(
         population("sessions")
     ))?;
     let mut unresolved = Vec::new();
+    let mut estimated_rows = 0_i64;
     for row in rows {
-        let (pk, current, span, exact, root) = row?;
+        let (pk, current, span, exact, root, estimate) = row?;
         if let Some(root) = root {
             roots.insert(pk, root);
         }
@@ -260,6 +263,9 @@ fn session_days(
             }
         }
         unresolved.push(pk);
+        // Even a pending session's old count can inform the plan. It
+        // never supplies an answer or rules a message in or out.
+        estimated_rows = estimated_rows.saturating_add(estimate.unwrap_or_default());
     }
     if !unresolved.is_empty() {
         // Membership, including origin and structural descendants, has already
@@ -270,10 +276,31 @@ fn session_days(
             origins: None,
             ..selection.clone()
         };
+        // An order hint can miss a day in a long session. When the
+        // entire recorded-time window is smaller, intersect covering
+        // keys before reading message rows. Bound both the index probe
+        // and the temporary set. Unary + keeps the session scan in charge.
+        let mut intersect = String::new();
+        if estimated_rows >= 1024 {
+            let (time, bindings) = fallback.time_clauses();
+            let timed = format!(
+                "SELECT m.pk FROM message m INDEXED BY message_time WHERE {}",
+                time.join(" AND ")
+            );
+            let limit = (estimated_rows / 2).min(262_144);
+            let wide: bool = conn.query_row(
+                &format!("SELECT EXISTS({timed} LIMIT 1 OFFSET {limit})"),
+                rusqlite::params_from_iter(bindings.iter()),
+                |row| row.get(0),
+            )?;
+            if !wide {
+                intersect = format!("+m.pk IN ({timed}) AND ");
+            }
+        }
         let (condition, params) = fallback.condition();
         let mut statement = conn.prepare(&format!(
             "SELECT m.at, m.session_pk FROM message m INDEXED BY message_session
-             WHERE m.at IS NOT NULL AND {} AND {condition}",
+             WHERE {intersect}m.at IS NOT NULL AND {} AND {condition}",
             population("sessions")
         ))?;
         let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
