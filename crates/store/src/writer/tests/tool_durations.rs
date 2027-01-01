@@ -244,7 +244,7 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
 fn reused_call_ids_only_answer_their_own_turn_even_when_results_arrive_first() {
     let archive = test_archive();
     let mut rows = Vec::new();
-    for (turn, duration) in [("first", 17), ("second", 42)] {
+    for (turn, duration) in [("first", 17), ("second", 42), ("third", 76)] {
         let (mut call, mut result) = messages(duration);
         for (prefix, message) in [("result", &mut result), ("call", &mut call)] {
             message.id = MessageId::parse(&format!("claude-code:{prefix}-{turn}")).unwrap();
@@ -260,7 +260,17 @@ fn reused_call_ids_only_answer_their_own_turn_even_when_results_arrive_first() {
             )
             .unwrap();
     }
-    let mut updates = batch("turns", Route::Live, 400, vec![], &["s"]);
+    assert!(archive.writer.flush().unwrap().errors.is_empty());
+    // All three turns share a call ID. Only the first two have new results.
+    let index = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
+    index
+        .execute_batch(
+            "CREATE TRIGGER reject_repeated_pair BEFORE UPDATE OF result_message_id ON tool_call
+         WHEN OLD.reported_duration_ms IS NEW.reported_duration_ms
+         BEGIN SELECT RAISE(ABORT,'unchanged pairing rewritten'); END;",
+        )
+        .unwrap();
+    let mut updates = batch("turns", Route::Live, 600, vec![], &["s"]);
     updates.parse[0].counts.records = 1;
     updates.parse[0].counts.add("notice", &RecordOutcome::Used);
     for (turn, elapsed) in [("second", 54), ("first", 29)] {
@@ -287,8 +297,12 @@ fn reused_call_ids_only_answer_their_own_turn_even_when_results_arrive_first() {
     let pool = ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let rows=reader.query("SELECT m.id AS caller,t.result_message_id AS result,t.reported_duration_ms AS elapsed FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.call_id='t1' ORDER BY m.id",&[]).unwrap();
-    assert_eq!(rows.len(), 2);
-    for (row, turn, elapsed) in [(&rows[0], "first", 29), (&rows[1], "second", 54)] {
+    assert_eq!(rows.len(), 3);
+    for (row, turn, elapsed) in [
+        (&rows[0], "first", 29),
+        (&rows[1], "second", 54),
+        (&rows[2], "third", 76),
+    ] {
         assert_eq!(row["caller"], format!("claude-code:call-{turn}"));
         assert_eq!(row["result"], format!("claude-code:result-{turn}"));
         assert_eq!(row["elapsed"], elapsed);

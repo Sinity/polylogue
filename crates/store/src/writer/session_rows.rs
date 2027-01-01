@@ -1164,15 +1164,23 @@ impl<'c> CompositionWork<'_, 'c> {
             let call_rows = self
                 .tx()
                 .prepare_cached(
-                    "SELECT t.pk,json_extract(m.attrs_json,'$.attrs.turn_id') FROM tool_call t
+                    "SELECT t.pk,m.pk,json_extract(m.attrs_json,'$.attrs.turn_id') FROM tool_call t
                  JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
                  WHERE t.session_pk=?1 AND t.call_id=?2",
                 )?
                 .query_map(params![session_pk, call_id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (pk, turn) in call_rows {
+            for (pk, message_pk, turn) in call_rows {
+                // A result's time or position can change a summary even when
+                // the pairing stays the same. Reach each call's own message.
+                self.context.changes.message(self.tx(), message_pk)?;
+                self.context.changes.session(session_pk);
                 let result: Option<(String, i64, crate::content::ContentPiece, Option<i64>)> = self
                 .tx()
                 .prepare_cached(
@@ -1208,28 +1216,14 @@ impl<'c> CompositionWork<'_, 'c> {
                 };
                 let background = self.background_outcome(&session, &call_id, turn.as_deref())?;
                 let columns = Pairing::of(result, background.as_ref());
-                let same = self.tx().exists(
-                "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND pk=?2 AND NOT (
-                     result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
-                     AND outcome_reason IS ?6
-                     AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9 AND background IS ?10))",
-                params![session_pk, pk, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration,columns.background],
-            )?;
-                // The summaries read the result's message beside the call's
-                // row (its time, its place), so the call's message is reached
-                // whether or not the row changes.
-                self.context
-                    .changes
-                    .call_result(self.tx(), session_pk, &call_id)?;
-                self.context.changes.session(session_pk);
-                if same {
-                    continue;
-                }
                 self.tx()
                     .prepare_cached(
                         "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
                          outcome_reason=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9,background=?10
-                     WHERE session_pk=?1 AND pk=?2",
+                     WHERE session_pk=?1 AND pk=?2 AND NOT (
+                         result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
+                         AND outcome_reason IS ?6 AND exit_code IS ?7 AND result_at IS ?8
+                         AND reported_duration_ms IS ?9 AND background IS ?10)",
                     )?
                     .execute(params![
                         session_pk,

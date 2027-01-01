@@ -358,25 +358,6 @@ impl ChangeSummary {
         self.changed.borrow_mut().linked_sessions_changed = true;
     }
 
-    /// A result can change the count of a call in a different message: the
-    /// messages holding the calls named `id` in `session` are recorded.
-    pub(crate) fn call_result(&self, conn: &Connection, session: i64, id: &str) -> Result<()> {
-        if self.unread {
-            return Ok(());
-        }
-        let messages = conn
-            .prepare_cached(
-                "SELECT b.message_pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
-                 WHERE t.session_pk=?1 AND t.call_id=?2",
-            )?
-            .query_map(params![session, id], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for message in messages {
-            self.message(conn, message)?;
-        }
-        Ok(())
-    }
-
     /// Ends the transaction's part in the sessions' summaries: each session
     /// it touched takes `counter` as the change of its own rows and is
     /// marked pending from the earliest row key its changes reached, before or
