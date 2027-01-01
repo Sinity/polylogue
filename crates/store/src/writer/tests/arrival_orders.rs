@@ -2020,7 +2020,16 @@ fn a_link_decides_the_origin_until_its_last_statement_is_withdrawn() {
         (w, chains)
     };
 
+    let owner = |w: &TestArchive| {
+        query(
+            w,
+            "SELECT i.id FROM session_link l JOIN input_key i ON i.pk=l.input_pk",
+        )
+    };
     let (w, chains) = built([true, true]);
+    // Tied statements choose the first input by name. Retracting that
+    // input moves the source even while the shown messages remain linked.
+    assert_eq!(owner(&w), [json!({"id":"one"})]);
     let linked = shown(&w);
     let unlinked = shown(&built([false, false]).0);
     assert_ne!(linked, unlinked, "the link decides something");
@@ -2033,6 +2042,11 @@ fn a_link_decides_the_origin_until_its_last_statement_is_withdrawn() {
             .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
         assert_eq!(&shown(&w), expected, "after {name} no longer states it");
+        if name == "one" {
+            assert_eq!(owner(&w), [json!({"id":"two"})]);
+        } else {
+            assert!(owner(&w).is_empty());
+        }
     }
 }
 
