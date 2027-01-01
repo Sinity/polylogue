@@ -201,12 +201,44 @@ impl Compiler<'_> {
                 crate::session_sql::current(s, "inputs")
             )
         });
-        let (totals, individual) = if counting.window.is_empty() {
-            ("SELECT * FROM matching UNION ALL", "NOT s.ready")
-        } else {
+        let (coverage, totals, individual) = if counting.window.is_empty() {
             (
-                "",
-                "NOT s.ready OR s._session IN (SELECT _session FROM matching)",
+                String::new(),
+                "SELECT * FROM matching UNION ALL",
+                "NOT s.ready",
+            )
+        } else {
+            // Call starts are message times. An answered call, however, tests
+            // the result message for `since`, even if it is off the active
+            // path. In that case own_span alone cannot cover all the clocks.
+            // Probe once per matching session, not per tool or per call.
+            let mut proof = vec![crate::session_sql::current("k", "values")];
+            if let Some(start) = since {
+                proof.push(format!("json_extract(b.value,'$[0]') >= {start}"));
+                proof.push(crate::session_sql::unmarked("k"));
+            }
+            for filter in &counting.window {
+                if let Filter::Field(FieldTest {
+                    field: FieldId::ToolCallsUntil,
+                    test: Test::Time(TimeTest::Within(at)),
+                    ..
+                }) = filter
+                {
+                    let end = crate::query::time::ceil_ms(self.resolved(at).until_bound());
+                    proof.push(format!("json_extract(b.value,'$[1]') < {end}"));
+                }
+            }
+            (
+                format!(
+                    "covered AS MATERIALIZED (
+                    SELECT k.pk FROM (SELECT DISTINCT _session AS pk FROM matching) k
+                    CROSS JOIN session_field_count b ON b.session_pk=k.pk AND b.field='own_span'
+                    WHERE {}
+                ),",
+                    and_all(&proof)
+                ),
+                "SELECT * FROM matching WHERE _session IN (SELECT pk FROM covered) UNION ALL",
+                "NOT s.ready OR s._session IN (SELECT _session FROM matching EXCEPT SELECT pk FROM covered)",
             )
         };
         let restrict = if counting.failures {
@@ -242,7 +274,7 @@ impl Compiler<'_> {
                        json_extract(entry.value,'$[2]') AS _count
                 FROM shown s CROSS JOIN jsonb_each(s.counts) entry WHERE s.ready AND NOT s.ended
                 ) t WHERE {tool}
-             ), calls AS (
+             ), {coverage} calls AS (
                 {totals}
                 SELECT s._session, t.tool, {outcome} AS outcome, 1 AS _count
                 FROM shown s CROSS JOIN tool_call t ON t.session_pk=s._session

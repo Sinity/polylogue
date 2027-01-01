@@ -850,6 +850,79 @@ fn a_tool_window_uses_the_result_time_even_when_the_call_began_earlier() {
 }
 
 #[test]
+fn a_tool_window_reuses_whole_sessions_only_when_every_call_clock_is_covered() {
+    use crate::fixture::query_archives::call_block;
+    let id = "test:many";
+    let name = "mcp__demo__list";
+    let messages = (0..256)
+        .flat_map(|i| {
+            let key = format!("call-{i}");
+            [
+                message_in(
+                    id,
+                    &format!("test:{key}"),
+                    Role::Assistant,
+                    5000 + i * 2,
+                    vec![call_block(&key, name, None, None)],
+                ),
+                message_in(
+                    id,
+                    &format!("test:result-{i}"),
+                    Role::User,
+                    5001 + i * 2,
+                    vec![result_block(&key, ToolOutcome::Ok, "ok")],
+                ),
+            ]
+        })
+        .collect();
+    // Only the second open call in this session starts inside the lower bound.
+    let other = "test:edge";
+    let edge = [4999, 5000]
+        .into_iter()
+        .map(|at| {
+            let key = format!("edge-{at}");
+            message_in(
+                other,
+                &format!("test:{key}"),
+                Role::Assistant,
+                at,
+                vec![call_block(&key, name, None, None)],
+            )
+        })
+        .collect();
+    let mut f = archive_of(vec![(id, messages), (other, edge)]);
+    f.writer.summarize().unwrap();
+    f.writer.stop();
+    let pool = f.reads().unwrap();
+    let run = |window: &str| {
+        let r = pool.reader().unwrap();
+        let query = format!("tool_calls where mcp_server:demo {window} | group by tool | count");
+        crate::fixture::steps(r.conn().unwrap(), |_| group_rows(&r, &query))
+    };
+    let since = "since:1970-01-01T00:00:05Z";
+    let (all, fast) = run(since);
+    assert_eq!(all, [serde_json::json!({"tool":name,"count":257})]);
+    assert_eq!(run("until:1970-01-01T00:00:05.002Z").0[0]["count"], 3);
+    assert_eq!(run("since:1970-01-01T00:00:05.511Z").0[0]["count"], 1);
+    assert_eq!(run(&format!("{since} until:1970-01-01T00:00:06Z")).0, all);
+    // A result outside the active path is absent from own_span, but
+    // still determines whether its call overlaps the lower boundary.
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    db.execute_batch("UPDATE message SET on_active_path=0, at=4000 WHERE id='test:result-0'")
+        .unwrap();
+    assert_eq!(run(since).0[0]["count"], 256);
+    db.execute_batch(
+        "UPDATE message SET on_active_path=NULL, at=5001 WHERE id='test:result-0';
+                      UPDATE summary_state SET version='old' WHERE name='ordered'",
+    )
+    .unwrap();
+    let (direct, fallback) = run(since);
+    assert_eq!(direct, all);
+    eprintln!("tool window: current {fast} steps, stale {fallback}");
+    assert!(fast * 4 < fallback, "{fast} vs {fallback}");
+}
+
+#[test]
 fn a_tool_call_without_a_name_has_no_tool() {
     let calls = [None, Some("unknown")]
         .into_iter()
