@@ -94,7 +94,7 @@ fn a_missing_child_makes_the_tree_cost_partial() {
 /// A provider that cannot embed the query leaves the rows unranked and the
 /// answer incomplete; the query does not fail.
 pub(super) fn similar_with_the_provider_down_answers_unranked_and_incomplete(w: &WriterArchive) {
-    let near = |_: &str| {
+    let near = |_: &str, _| {
         Err(polylogue_store::StoreError::from(
             polylogue_model::Reason::EmbeddingProvider {
                 problem: "connection refused".into(),
@@ -125,7 +125,7 @@ pub(super) fn similar_with_the_provider_down_answers_unranked_and_incomplete(w: 
 fn distinct_near_counts_the_answer_rows_without_vectors() {
     let w = morrow();
     let similarity = vectors_for(&w, |_| false);
-    let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
     let fields = ["origin".into()];
     let mut request = ask("kind:* similar:dates | distinct");
     request.fields = &fields;
@@ -209,7 +209,7 @@ fn session_has_calls_and_errors_reads_only_its_own_messages() {
 fn combining_queries_counts_only_the_answers_own_semantic_similarities() {
     let w = morrow();
     let similarity = vectors_for(&w, |session| session.contains("0002-4000"));
-    let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
     let mut request = ask("messages where chrono similar:dates | union (messages where chrono)");
     request.embeddings = true;
     request.near = Some(&near);
@@ -219,7 +219,7 @@ fn combining_queries_counts_only_the_answers_own_semantic_similarities() {
 
     for complete in [false, true] {
         let similarity = vectors_for(&w, |session| complete || session.contains("0002-4000"));
-        let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
+        let near = |_: &str, _| Ok(std::sync::Arc::clone(&similarity));
         for text in [
             "messages where chrono | union (messages where chrono similar:dates)",
             "messages where chrono | union (messages where id:claude-code:c2000000-0000-4000-8000-000000000013 similar:dates)",

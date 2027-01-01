@@ -349,7 +349,7 @@ fn measures_over_near_ranked_sessions_keep_page_counts() {
     let archive = morrow();
     archive.writer.summarize().unwrap();
     let vectors = vectors_for(&archive, |_| true);
-    let near = |_: &str| Ok(std::sync::Arc::clone(&vectors));
+    let near = |_: &str, _| Ok(std::sync::Arc::clone(&vectors));
     for (name, field) in [
         ("time", "sessions"),
         ("contrast", "sessions"),

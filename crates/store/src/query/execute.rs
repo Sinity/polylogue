@@ -26,6 +26,22 @@ impl Program {
         self.statements.members(self.counts_near)
     }
 
+    fn broad_ranking(&self, reader: &Reader<'_>) -> Result<bool, StoreError> {
+        let Some(plan) = &self.statements.similar else {
+            return Ok(false);
+        };
+        Ok(!reader
+            .query(
+                &format!(
+                    "SELECT 1 FROM ({}) LIMIT 1 OFFSET {}",
+                    plan.selected,
+                    best_texts_from()
+                ),
+                &self.params,
+            )?
+            .is_empty())
+    }
+
     /// Resolve semantic ranking once, with the same notes for listings and
     /// parses. A `similar:` query without a provider is refused.
     pub fn ranking(
@@ -37,7 +53,16 @@ impl Program {
             return Ok(());
         };
         let near = near.ok_or(polylogue_model::Reason::EmbeddingsOff {})?;
-        let result = near(&request.text);
+        let narrow = if self.statements.similar.is_some()
+            && polylogue_query::selection::stored_seed(&request.text).is_some()
+        {
+            let broad = reader.with_clock(&self.clock, || self.broad_ranking(reader))?;
+            self.best_texts = Some(broad);
+            !broad
+        } else {
+            false
+        };
+        let result = near(&request.text, narrow);
         reader.check()?;
         self.similarity = Some(match result {
             Ok(similarity) => similarity,
@@ -89,22 +114,11 @@ impl Reader<'_> {
                 // A selection larger than its best texts are likely to
                 // reach is ranked from those texts; a smaller one has each
                 // of its texts scored.
-                let best_texts = match &program.statements.similar {
-                    Some(plan) => self
-                        .query(
-                            &format!(
-                                "SELECT 1 FROM ({}) LIMIT 1 OFFSET {}",
-                                plan.selected,
-                                best_texts_from()
-                            ),
-                            params,
-                        )
-                        .map_err(E::from)?
-                        .first()
-                        .map(|_| plan),
-                    None => None,
+                let broad = match program.best_texts {
+                    Some(broad) => broad,
+                    None => program.broad_ranking(self).map_err(E::from)?,
                 };
-                if let Some(plan) = best_texts {
+                if broad && let Some(plan) = &program.statements.similar {
                     self.prepare_best_texts(&similarity, &plan.selected_texts, params)
                         .map_err(E::from)?;
                 }

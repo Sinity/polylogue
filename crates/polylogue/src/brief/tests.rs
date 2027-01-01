@@ -419,7 +419,7 @@ fn recall_uses_similarity_only_after_a_word_miss() {
         )
         .unwrap();
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
-    let near = |q: &str| {
+    let near = |q: &str, _| {
         assert!(q == "shelter" || q.starts_with("shelter ") || q == "explain budget change 3.14");
         Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
     };

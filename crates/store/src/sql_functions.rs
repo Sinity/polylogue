@@ -336,35 +336,44 @@ pub(crate) fn register_with_prices(
             .map(|body| blake3::hash(body.as_bytes()).as_bytes().to_vec()))
     })?;
     conn.create_scalar_function("pl_has_vector", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
-        let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
-            return Ok(None);
-        };
-        Ok(SIMILARITY.with(|s| s.borrow().as_ref().map(|s| s.similarity.has_vector(&hash))))
+        vector_value(ctx.get(0)?, |ranking, store, hash| {
+            ranking.has_vector(store, hash).map(Some)
+        })
     })?;
     conn.create_scalar_function("pl_similarity", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
-        let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
-            return Ok(None);
-        };
-        SIMILARITY.with(|slot| {
-            let active = slot.borrow();
-            let Some(active) = active.as_ref() else {
-                return Ok(None);
-            };
-            let vectors = active
-                .vectors
-                .try_borrow()
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            let Some(store) = vectors.as_ref() else {
-                return Ok(None);
-            };
-            active
-                .similarity
-                .of(store, &hash)
-                .map(|score| score.map(f64::from))
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+        vector_value(ctx.get(0)?, |ranking, store, hash| {
+            ranking.of(store, hash).map(|score| score.map(f64::from))
         })
     })?;
     Ok(())
+}
+
+fn vector_value<T>(
+    hash: Option<Vec<u8>>,
+    read: impl FnOnce(
+        &crate::vectors::Similarity,
+        &crate::vectors::Vectors,
+        &[u8],
+    ) -> crate::Result<Option<T>>,
+) -> rusqlite::Result<Option<T>> {
+    let Some(hash) = hash else {
+        return Ok(None);
+    };
+    SIMILARITY.with(|slot| {
+        let active = slot.borrow();
+        let Some(active) = active.as_ref() else {
+            return Ok(None);
+        };
+        let vectors = active
+            .vectors
+            .try_borrow()
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let Some(store) = vectors.as_ref() else {
+            return Ok(None);
+        };
+        read(&active.similarity, store, &hash)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+    })
 }
 
 thread_local! {
