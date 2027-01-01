@@ -35,6 +35,9 @@ pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
     kind: Kind::AfterOrdered(|conn, pk, out, messages| {
+        if out.triage.is_some() {
+            return Ok(());
+        }
         out.triage = match messages {
             MessageChange::Unchanged => None,
             MessageChange::Appended { triage, .. } if !triage.failure => {
@@ -63,6 +66,122 @@ pub(super) const SUMMARY: Summary = Summary {
         Ok(())
     }),
 };
+
+/// A pairing often dirties the last few messages. Retain the longest
+/// streak and only those command failures still open before that tail.
+/// Like other end states, this is local to one published session version.
+#[derive(Clone, Default)]
+pub(super) struct Prefix {
+    through: Vec<u8>,
+    unfinished: bool,
+    longest: i64,
+    open: std::collections::BTreeMap<String, i64>,
+}
+
+impl Prefix {
+    pub(super) fn size(&self) -> usize {
+        self.through.capacity() + self.open.keys().map(|s| s.capacity() + 96).sum::<usize>()
+    }
+
+    pub(super) fn precedes(&self, dirty: &[u8]) -> bool {
+        self.through.as_slice() < dirty
+    }
+
+    fn extend(&mut self, conn: &Connection, pk: i64, tail: bool) -> Result<bool> {
+        // A short tail is contiguous in message order. For the cold
+        // prefix, start at calls to skip messages with no tools at all.
+        let (cmp, source) = if tail {
+            (
+                ">",
+                "message m INDEXED BY message_session
+                CROSS JOIN block b ON b.message_pk=m.pk
+                CROSS JOIN tool_call t ON t.call_block_pk=b.pk",
+            )
+        } else {
+            (
+                "<=",
+                "tool_call t
+                CROSS JOIN block b ON b.pk=t.call_block_pk
+                CROSS JOIN message m ON m.pk=b.message_pk",
+            )
+        };
+        let sql = format!(
+            "SELECT {}, CASE WHEN {} THEN t.command_norm END, t.outcome='ok'
+            FROM {source}
+            WHERE m.session_pk=?1 AND m.session_order {cmp} ?2 AND t.session_pk=?1
+            ORDER BY m.session_order,m.id,b.position",
+            crate::session_sql::unfinished_call_on_path("?1"),
+            crate::session_sql::decided_command()
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![pk, self.through])?;
+        while let Some(row) = rows.next()? {
+            self.unfinished |= row.get::<_, bool>(0)?;
+            let Some(command) = row.get::<_, Option<String>>(1)? else {
+                continue;
+            };
+            if row.get::<_, bool>(2)? {
+                self.open.remove(&command);
+            } else {
+                if command.len() > 4096 || self.open.len() >= 1024 {
+                    return Ok(false);
+                }
+                let streak = self.open.entry(command).or_default();
+                *streak += 1;
+                self.longest = self.longest.max(*streak);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A strict cut excludes every message tied at the dirty order. The
+/// ordinary query still owns short sessions and unrestricted replays.
+pub(super) fn recent(
+    conn: &Connection,
+    pk: i64,
+    dirty: &[u8],
+    prior: Option<Prefix>,
+) -> Result<Option<(Prefix, Facts)>> {
+    let boundary = |offset: i64| {
+        conn.prepare_cached(
+        "SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2"
+    )?.query_row(params![pk,offset], |r| r.get::<_,Vec<u8>>(0)).optional()
+    };
+    let prefix = match prior {
+        Some(p) if p.precedes(dirty) && boundary(512)?.is_none_or(|old| old <= p.through) => p,
+        _ => {
+            let Some(through) = boundary(64)? else {
+                return Ok(None);
+            };
+            let mut p = Prefix {
+                through,
+                ..Default::default()
+            };
+            if !p.precedes(dirty) || !p.extend(conn, pk, false)? {
+                return Ok(None);
+            }
+            p
+        }
+    };
+    let mut current = prefix.clone();
+    if !current.extend(conn, pk, true)? {
+        return Ok(None);
+    }
+    let prompt = ROW_FACTS[0].1("?1");
+    let unanswered = conn
+        .prepare_cached(&format!("SELECT {prompt}"))?
+        .query_row([pk], |r| r.get(0))?;
+    Ok(Some((
+        prefix,
+        Facts([
+            unanswered,
+            i64::from(current.unfinished),
+            current.open.len() as i64,
+            current.longest,
+        ]),
+    )))
+}
 
 /// One row of `session_triage`: the values of [`ROW_FACTS`], in its order.
 pub(crate) struct Facts(pub(super) [i64; ROW_FACTS.len()]);

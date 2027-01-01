@@ -168,7 +168,7 @@ pub(crate) fn query(options: &str) -> Result<String> {
         ));
     }
     let root = crate::query::fields::logical_root("s");
-    // Resolve ancestry once across families. A lone sparse family (tags,
+    // Resolve ancestry and both populations once across families. A lone sparse family (tags,
     // for example) can instead drive the join from just its own matches.
     let materialize = if parts.len() > 1 {
         "MATERIALIZED"
@@ -179,13 +179,15 @@ pub(crate) fn query(options: &str) -> Result<String> {
         "WITH roots AS {materialize} (
            SELECT s.pk AS physical, CASE WHEN s.pk IN (SELECT pk FROM temp.measure_member)
                OR s.pk IN (SELECT pk FROM temp.measure_default) THEN s.pk ELSE {root} END AS owner
-           FROM session s)
-         SELECT f.family,f.value,count(DISTINCT m.pk) AS selected_count,
-                count(DISTINCT d.pk) AS global_count
-         FROM ({}) f JOIN roots r ON r.physical=f.pk
-         LEFT JOIN temp.measure_member m ON m.pk=r.owner
-         LEFT JOIN temp.measure_default d ON d.pk=r.owner
-         WHERE m.pk IS NOT NULL OR d.pk IS NOT NULL
+           FROM session s),
+         members AS {materialize} (
+           SELECT r.physical,m.pk AS selected,d.pk AS population FROM roots r
+           LEFT JOIN temp.measure_member m ON m.pk=r.owner
+           LEFT JOIN temp.measure_default d ON d.pk=r.owner
+           WHERE m.pk IS NOT NULL OR d.pk IS NOT NULL)
+         SELECT f.family,f.value,count(DISTINCT r.selected) AS selected_count,
+                count(DISTINCT r.population) AS global_count
+         FROM ({}) f JOIN members r ON r.physical=f.pk
          GROUP BY f.family,f.value",
         parts.join(" UNION ALL ")
     ))

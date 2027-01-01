@@ -74,7 +74,7 @@ fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
         rows: u64::from(n),
         state: vec![n],
     });
-    let candidate = cache.put(1, states.into(), ReplayData::default(), None);
+    let candidate = cache.put(1, states.into(), ReplayData::default(), None, None);
     cache.publish(1, candidate, 7);
     let ends = std::sync::Mutex::new(cache);
     let driver = OrderedSummaryDriver {
@@ -114,7 +114,7 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let size = timing.size();
     assert!(size > 0);
     let mut cache = EndStates::default();
-    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]));
+    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None);
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     cache.retry(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
@@ -123,7 +123,7 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     assert_eq!(cache.take_timing(pk, Some(7)).size(), size);
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     // A delayed completion cannot validate the next candidate.
-    let later = cache.put(pk, Vec::new(), ReplayData::default(), None);
+    let later = cache.put(pk, Vec::new(), ReplayData::default(), None, None);
     cache.publish(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
     cache.publish(pk, later, 8);
@@ -172,6 +172,7 @@ struct SessionEnd {
     last_message: Option<Vec<u8>>,
     states: Vec<ResumeState>,
     timing: ReplayData,
+    commands: Option<super::triage::Prefix>,
 }
 
 impl SessionEnd {
@@ -184,6 +185,10 @@ impl SessionEnd {
     fn size(&self) -> usize {
         self.states.iter().map(|s| s.state.len()).sum::<usize>()
             + self.timing.size()
+            + self
+                .commands
+                .as_ref()
+                .map_or(0, super::triage::Prefix::size)
             + self.last_message.as_ref().map_or(0, Vec::len)
     }
 }
@@ -232,12 +237,14 @@ impl EndStates {
         states: Vec<ResumeState>,
         timing: ReplayData,
         last_message: Option<Vec<u8>>,
+        commands: Option<super::triage::Prefix>,
     ) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;
         let saved = SessionEnd {
             version: EndStateVersion::Candidate(candidate),
             last_message,
+            commands,
             states,
             timing,
         };
@@ -1036,10 +1043,15 @@ impl OrderedSummaryDriver<'_> {
                 )?
                 .query_row([session_pk], |row| row.get::<_, Vec<u8>>(0))
                 .optional()?;
-            let mut cache = polylogue_model::LockExt::locked(cache);
-            let prior = cache
-                .published(session_pk, resume_at)
-                .and_then(|saved| saved.messages_before(from));
+            let locked = polylogue_model::LockExt::locked(cache);
+            let saved = locked.published(session_pk, resume_at);
+            let prior = saved.and_then(|saved| saved.messages_before(from));
+            // Even a full replay can have a previously published end.
+            // Never carry its old command prefix into the new publication.
+            let mut commands = saved
+                .and_then(|s| s.commands.as_ref())
+                .filter(|prefix| !from.is_start() && prefix.precedes(from.order()))
+                .cloned();
             let messages = match (prior, last_message.as_deref()) {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if old < new => MessageChange::Appended {
@@ -1048,11 +1060,21 @@ impl OrderedSummaryDriver<'_> {
                 },
                 _ => MessageChange::Replay,
             };
-            let id = cache.put(
+            drop(locked);
+            if matches!(messages, MessageChange::Replay) && !from.is_start() {
+                let recent =
+                    super::triage::recent(self.conn, session_pk, from.order(), commands.take())?;
+                if let Some((prefix, facts)) = recent {
+                    output.triage = Some(facts);
+                    commands = Some(prefix);
+                }
+            }
+            let id = polylogue_model::LockExt::locked(cache).put(
                 session_pk,
                 candidates,
                 cx.timing.take().unwrap_or_default(),
                 last_message,
+                commands,
             );
             (Some(id), messages)
         } else {
