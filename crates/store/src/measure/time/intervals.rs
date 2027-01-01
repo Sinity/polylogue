@@ -112,6 +112,13 @@ impl ReplayData {
             + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
     }
 
+    /// Only a complete membership list can rule out a withdrawn clock.
+    pub(crate) fn clocks_before(&self, from: &Key) -> bool {
+        self.members
+            .as_ref()
+            .is_some_and(|clocks| clocks.last().is_none_or(|last| last.key < *from))
+    }
+
     /// Keep exactly the clocks through the chosen state. The ordered
     /// fold has seen every current row after it, including replacements.
     pub(crate) fn resume(&mut self, after: &Key, tail: Vec<Clock>) {
