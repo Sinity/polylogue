@@ -291,6 +291,12 @@ pub(crate) struct EventRow {
     pub hash: polylogue_model::BlobHash,
 }
 
+impl EventRow {
+    pub(super) fn times_messages(&self) -> bool {
+        matches!(self.kind.as_str(), "item_time" | "task_complete")
+    }
+}
+
 impl Suffix<EventRow> {
     pub(super) fn fill_events(&mut self, conn: &Connection) -> Result<()> {
         self.fill(
@@ -329,6 +335,7 @@ pub(crate) struct Context<'c> {
     pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
     pub(super) timing: RefCell<Option<EventData>>,
+    pub(super) timing_unchanged: bool,
 }
 
 impl<'c> Context<'c> {
@@ -338,6 +345,7 @@ impl<'c> Context<'c> {
             session_pk,
             reader: RefCell::default(),
             timing: RefCell::default(),
+            timing_unchanged: false,
         }
     }
 
@@ -712,7 +720,8 @@ impl OrderedSummaryDriver<'_> {
             began,
             sparse,
         } = initial;
-        let cx = Context::new(self.conn, session_pk);
+        let mut cx = Context::new(self.conn, session_pk);
+        let mut events_only = true;
         let mut output = super::Output::default();
         let mut kept = Vec::new();
         let mut dense_from = None;
@@ -734,6 +743,7 @@ impl OrderedSummaryDriver<'_> {
         // following the old leaf, instead of replaying a checkpoint span.
         let mut inactive = None;
         while let Some(row) = reader.next(self.conn)? {
+            events_only &= matches!(&row, SessionRow::Event(e) if !e.times_messages());
             // A run can resume immediately before the same tail on every
             // publication. Its first row still has a predecessor: the
             // already settled state we resumed from.
@@ -865,9 +875,16 @@ impl OrderedSummaryDriver<'_> {
                 // those of the states before the row that asked for it.
                 let whole_from = states.span.whole_from();
                 if whole_from.is_some() {
-                    let timing =
-                        polylogue_model::LockExt::locked(end_states).take_timing(session_pk);
-                    *cx.timing.borrow_mut() = Some(timing);
+                    let mut cache = polylogue_model::LockExt::locked(end_states);
+                    // Only the exact end of the prior publication excludes a
+                    // removed clock or message. A durable checkpoint alone
+                    // cannot prove there used to be nothing after it.
+                    cx.timing_unchanged = events_only
+                        && cache
+                            .published(session_pk, resume_at)
+                            .and_then(|saved| saved.states.last())
+                            .is_some_and(|end| end.after == after);
+                    *cx.timing.borrow_mut() = Some(cache.take_timing(session_pk));
                 }
                 let candidates = open
                     .into_iter()

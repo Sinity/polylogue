@@ -2481,3 +2481,70 @@ fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
     cache.lock().unwrap().publish(pk, run.end.unwrap(), 4);
     assert_eq!(driver.resume(pk, &from, Some(3), None).unwrap().read, 65);
 }
+
+#[test]
+fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
+    use super::ordered::{Key, OrderedSummaryDriver};
+    for messages in [0, 512] {
+        let mut w = WriterArchive::new();
+        w.events
+            .push(event("claude-code:s", "item_time", 20_000, None));
+        w.write(
+            "s",
+            (1..=messages)
+                .flat_map(|i| prose("s", i, i64::from(i) * 10, "prompt"))
+                .collect(),
+        );
+        let pk = w.session_pk("claude-code:s");
+        let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let cache = std::sync::Mutex::default();
+        let driver = OrderedSummaryDriver {
+            conn: &db,
+            end_states: Some(&cache),
+        };
+        let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let prior = serde_json::to_value(&seed.output.span).unwrap();
+        assert!(seed.output.whole_intervals.is_some());
+        let key = |kind: &str| {
+            db.query_row(
+                "SELECT session_order,id FROM event WHERE session_pk=?1 AND kind=?2",
+                rusqlite::params![pk, kind],
+                |r| {
+                    Ok(Key::event(
+                        &r.get::<_, Vec<u8>>(0)?,
+                        &r.get::<_, String>(1)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
+        w.events.push(event("claude-code:s", "queue", 30_000, None));
+        w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let from = key("queue");
+        let (append, short) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+        assert_eq!(append.read, 1);
+        if messages == 0 {
+            assert!(append.output.whole_intervals.is_some());
+            assert_ne!(serde_json::to_value(&append.output.span).unwrap(), prior);
+            continue;
+        }
+        assert!(append.output.span.is_none() && append.output.whole_intervals.is_none());
+        cache.lock().unwrap().publish(pk, append.end.unwrap(), 2);
+        let (stale, full) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+        assert_eq!(serde_json::to_value(&stale.output.span).unwrap(), prior);
+        assert!(stale.output.whole_intervals.is_some());
+        eprintln!("event append versus replay: {short}/{full} steps");
+        assert!(short < full / 2);
+        cache.lock().unwrap().publish(pk, stale.end.unwrap(), 3);
+        w.events
+            .push(event("claude-code:s", "task_complete", 40_000, None));
+        w.write_from("clock", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let next = driver
+            .resume(pk, &key("task_complete"), Some(3), None)
+            .unwrap();
+        assert!(next.output.whole_intervals.is_some());
+    }
+}
