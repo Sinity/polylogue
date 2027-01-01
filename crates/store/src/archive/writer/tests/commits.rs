@@ -944,6 +944,19 @@ fn discovery_includes_new_files_and_excludes_new_imports_before_following() {
         let watched = reader.known_watched_inputs("test-machine").unwrap();
         assert_eq!(watched.len(), 1);
         assert_eq!(watched[0].input_id, "watched");
+        assert_eq!(
+            reader
+                .known_watched_input_at("test-machine", b"/home/op/watched")
+                .unwrap()
+                .as_ref(),
+            Some(&watched[0])
+        );
+        assert!(
+            reader
+                .known_watched_input_at("test-machine", b"/home/op/export.json")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(watched[0].stored, 4);
         watched
     };

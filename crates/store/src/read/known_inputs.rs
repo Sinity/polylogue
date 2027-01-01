@@ -53,24 +53,23 @@ fn sources(
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
-    // With imports accounted for, walk input keys in order and seek only
-    // the latest revision. Point reads already restrict history to the
-    // inputs observed at the requested path.
-    let latest = path.is_none()
-        && (include_imported
-            || crate::stored_chains::visit_imports(conn, |id| {
-                inputs.remove(&id);
-            })?);
+    // With imports accounted for, seek only the last revision of each
+    // selected input, including in the early look at active files.
+    let latest = include_imported
+        || crate::stored_chains::visit_imports(conn, path.map(|p| (machine, p)), |id| {
+            inputs.remove(&id);
+        })?;
     let mut revisions = if latest {
-        conn.prepare_cached(
+        conn.prepare_cached(&format!(
             "SELECT i.id, 0, r.chain, r.length, r.file_mtime_ns, r.file_ctime_ns,
                     r.commit_number, r.number,
                     coalesce(r.compared_length < r.length AND r.agreed IS NULL, 0)
              FROM inputs.input i CROSS JOIN inputs.revision r ON r.input=i.id
                  AND r.number=(SELECT number FROM inputs.revision
                                WHERE input=i.id ORDER BY number DESC LIMIT 1)
-             ORDER BY i.id",
-        )?
+             {} ORDER BY i.id",
+            selection("i.id")
+        ))?
     } else {
         // SQLite takes bare columns from the unique max(number) row.
         conn.prepare_cached(&format!(
