@@ -89,9 +89,15 @@ pub(super) fn calls_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> 
 /// If the row counts alone already need over half the allowance, two
 /// such folds cannot run together. Reserve the worker's entire share
 /// instead of opening the old payloads just to see if a smaller job fits.
+/// Also bound the work spent deciding whether to share a batch. Lending
+/// more memory to a background worker must not make it inspect every old
+/// payload in a long session on each append.
 pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
     let mut kib = 0;
-    let shared = budget / 2;
+    // Half the normal foreground share. Larger folds already run on
+    // the background worker and can take its batch to themselves.
+    const SHARE_ROWS: u64 = (crate::memory::SUMMARY_WORK >> 10) / 8 / 2;
+    let shared = (budget / 2).min(SHARE_ROWS);
     for sql in [
         "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
         CALLS,

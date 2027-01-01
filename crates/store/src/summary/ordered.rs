@@ -74,7 +74,14 @@ fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
         rows: u64::from(n),
         state: vec![n],
     });
-    let candidate = cache.put(1, states.into(), ReplayData::default(), None, None);
+    let candidate = cache.put(
+        1,
+        states.into(),
+        ReplayData::default(),
+        None,
+        None,
+        Key(vec![5]),
+    );
     cache.publish(1, candidate, 7);
     let ends = std::sync::Mutex::new(cache);
     let driver = OrderedSummaryDriver {
@@ -114,7 +121,7 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let size = timing.size();
     assert!(size > 0);
     let mut cache = EndStates::default();
-    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None);
+    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None, Key::start());
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     cache.retry(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
@@ -123,7 +130,14 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     assert_eq!(cache.take_timing(pk, Some(7)).size(), size);
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     // A delayed completion cannot validate the next candidate.
-    let later = cache.put(pk, Vec::new(), ReplayData::default(), None, None);
+    let later = cache.put(
+        pk,
+        Vec::new(),
+        ReplayData::default(),
+        None,
+        None,
+        Key::start(),
+    );
     cache.publish(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
     cache.publish(pk, later, 8);
@@ -170,6 +184,7 @@ pub(crate) struct EndStates {
 struct SessionEnd {
     version: EndStateVersion,
     last_message: Option<Vec<u8>>,
+    process_bound: Key,
     states: Vec<ResumeState>,
     timing: ReplayData,
     commands: Option<super::triage::Prefix>,
@@ -184,6 +199,7 @@ impl SessionEnd {
 
     fn size(&self) -> usize {
         self.states.iter().map(|s| s.state.len()).sum::<usize>()
+            + self.process_bound.0.capacity()
             + self.timing.size()
             + self
                 .commands
@@ -238,12 +254,14 @@ impl EndStates {
         timing: ReplayData,
         last_message: Option<Vec<u8>>,
         commands: Option<super::triage::Prefix>,
+        process_bound: Key,
     ) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;
         let saved = SessionEnd {
             version: EndStateVersion::Candidate(candidate),
             last_message,
+            process_bound,
             commands,
             states,
             timing,
@@ -676,6 +694,7 @@ pub(super) enum MessageChange {
 pub(crate) struct OrderedSummaryRun {
     pub(super) transcript: Option<lines::Lines>,
     pub(super) messages: MessageChange,
+    pub(super) processes_intact: bool,
     /// The state the run started from stands after this row; the run read
     /// every row after it.
     pub after: Key,
@@ -1030,7 +1049,7 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
-        let (end, messages) = if let Some((cache, candidates)) = end {
+        let (end, messages, processes_intact) = if let Some((cache, candidates)) = end {
             // Changes to a message, including withdrawal or a duplicate
             // mark, reach its old key. Only a strictly later change can
             // leave the entire published prefix alone. The bound belongs
@@ -1046,6 +1065,12 @@ impl OrderedSummaryDriver<'_> {
             let locked = polylogue_model::LockExt::locked(cache);
             let saved = locked.published(session_pk, resume_at);
             let prior = saved.and_then(|saved| saved.messages_before(from));
+            let processes_intact = saved.is_some_and(|s| s.process_bound <= after);
+            // Keep a tighter upper bound across successive rewinds that
+            // emit no process lines. A new line is necessarily after it.
+            let process_bound = output
+                .live
+                .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
             // Even a full replay can have a previously published end.
             // Never carry its old command prefix into the new publication.
             let mut commands = saved
@@ -1075,10 +1100,11 @@ impl OrderedSummaryDriver<'_> {
                 cx.timing.take().unwrap_or_default(),
                 last_message,
                 commands,
+                process_bound,
             );
-            (Some(id), messages)
+            (Some(id), messages, processes_intact)
         } else {
-            (None, MessageChange::Replay)
+            (None, MessageChange::Replay, false)
         };
         let transcript = reader
             .transcript
@@ -1087,6 +1113,7 @@ impl OrderedSummaryDriver<'_> {
             .flatten();
         Ok(Ok(OrderedSummaryRun {
             messages,
+            processes_intact,
             transcript,
             after,
             output,
