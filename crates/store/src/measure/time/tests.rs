@@ -1100,6 +1100,23 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
     );
 }
 
+fn published_clock(conn: &rusqlite::Connection, id: i64) -> intervals::Clock {
+    conn.query_row(
+        "SELECT e.session_order,e.id,e.kind,p.content_group,p.content_start+p.content_length,p.data_length,e.pk
+         FROM event e JOIN event_parse p ON p.pk=e.statement_pk WHERE e.pk=?",
+        [id], intervals::Clock::from_row,
+    ).unwrap()
+}
+
+fn ordered_clocks(conn: &rusqlite::Connection) -> Vec<intervals::Clock> {
+    conn.prepare(
+        "SELECT e.session_order,e.id,e.kind,p.content_group,p.content_start+p.content_length,p.data_length,e.pk
+         FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+         WHERE e.kind IN ('item_time','task_complete') ORDER BY e.session_order,e.id",
+    ).unwrap().query_map([], intervals::Clock::from_row).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap()
+}
+
 #[test]
 fn timing_membership_tracks_an_append_then_a_replacement_after_skipping_replay() {
     use crate::fixture::writer::{event, sid};
@@ -1130,11 +1147,16 @@ fn timing_membership_tracks_an_append_then_a_replacement_after_skipping_replay()
             r.get(0)
         })
         .unwrap();
-    saved.resume(Some(&[id]));
+    saved.resume(
+        &crate::summary::Key::past_every_row(),
+        vec![published_clock(&conn, id)],
+    );
     assert_eq!(read(&mut saved)["claude-code:s-p1"], 2000);
-    saved.resume(Some(&[]));
+    saved.resume(&crate::summary::Key::past_every_row(), Vec::new());
     publish(3000);
-    saved.resume(None);
+    // The writer can retain both statements at different positions.
+    // Replace the entire suffix, including every current completion.
+    saved.resume(&crate::summary::Key::start(), ordered_clocks(&conn));
     let replaced = read(&mut saved);
     assert_eq!(replaced["claude-code:s-p1"], 3000);
     assert_eq!(
@@ -1176,7 +1198,7 @@ fn timing_replay_reuses_only_unchanged_event_ranges() {
     });
     let initial = start.elapsed();
     assert!(first.1.iter().any(|f| f.evidence == "item_time"));
-    assert!(saved.size() < 128 << 10);
+    assert!(saved.size() < 128 << 10, "retained {}", saved.size());
     // A repeat should need no compressed group, even after the reader that
     // decoded it was dropped.
     conn.remove_function("pl_group_body", 3).unwrap();
@@ -1191,13 +1213,13 @@ fn timing_replay_reuses_only_unchanged_event_ranges() {
     );
     assert_eq!(again, first);
 
-    saved.resume(Some(&[]));
+    saved.resume(&crate::summary::Key::past_every_row(), Vec::new());
     let (indexed, steps) = crate::fixture::steps(&conn, |_| {
         derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
     });
     eprintln!("published timing membership {steps} steps vs {warm}");
     assert_eq!(indexed, first);
-    assert!(steps < warm);
+    assert!(steps < warm / 5);
     // Keep the event and its ordinal, but replace its timing statement.
     let change = index(&archive);
     change
@@ -1233,8 +1255,8 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
     let mut saved = intervals::ReplayData::default();
 
     let initial = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
-    // A replay from before the final clock loses the event membership
-    // proof, but retains all message inputs from this publication.
+    // The ordered reader can replace the full clock suffix while the
+    // messages before the first clock remain intact.
     let mut messages_only = intervals::ReplayData::default();
     derive(&db, pk, CLUSTER_GAP_MS, Some(&mut messages_only)).unwrap();
     let mut late = event("claude-code:s", "item_time", 30000, None);
@@ -1248,7 +1270,10 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
     let id = db
         .query_row("SELECT pk FROM event WHERE at=30000", [], |r| r.get(0))
         .unwrap();
-    saved.resume(Some(&[id]));
+    saved.resume(
+        &crate::summary::Key::past_every_row(),
+        vec![published_clock(&db, id)],
+    );
     let start = std::time::Instant::now();
     let (actual, fast) = crate::fixture::steps(&db, |_| {
         derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
@@ -1258,7 +1283,7 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
     let (expected, full) =
         crate::fixture::steps(&db, |_| derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
     let replayed = start.elapsed();
-    messages_only.resume_messages();
+    messages_only.resume(&crate::summary::Key::start(), ordered_clocks(&db));
     let (rediscovered, steps) = crate::fixture::steps(&db, |_| {
         derive(&db, pk, CLUSTER_GAP_MS, Some(&mut messages_only)).unwrap()
     });
@@ -1286,7 +1311,6 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
             .unwrap(),
         1
     );
-    saved.resume(None);
     let changed = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
     assert_ne!(changed, actual);
     assert_eq!(changed, derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
@@ -1314,7 +1338,10 @@ fn the_first_item_clock_needs_the_calls_original_turn() {
             r.get(0)
         })
         .unwrap();
-    saved.resume(Some(&[id]));
+    saved.resume(
+        &crate::summary::Key::past_every_row(),
+        vec![published_clock(&db, id)],
+    );
     let actual = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
     assert_eq!(actual, derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
     assert!(actual.1.iter().any(|f| f.end == Some(2917)));

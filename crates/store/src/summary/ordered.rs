@@ -13,7 +13,7 @@
 use super::lines;
 use super::suffix::Suffix;
 use crate::Result;
-use crate::measure::time::intervals::ReplayData;
+use crate::measure::time::intervals::{Clock, ReplayData};
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -102,6 +102,35 @@ fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
 }
 
 #[test]
+fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use crate::summary::span::replay_rows;
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 1, 1000, "first"));
+    let pk = w.session_pk("claude-code:s");
+    let db = w.archive.open_index_read().unwrap();
+    let mut timing = ReplayData::default();
+    let _ = replay_rows(&db, pk, Some(&mut timing)).unwrap();
+    let size = timing.size();
+    assert!(size > 0);
+    let mut cache = EndStates::default();
+    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]));
+    assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
+    cache.retry(pk, candidate, 7);
+    assert!(cache.published(pk, Some(7)).is_none());
+    assert_eq!(cache.take_timing(pk, Some(8)).size(), 0);
+    assert_eq!(cache.take_timing(pk, None).size(), 0);
+    assert_eq!(cache.take_timing(pk, Some(7)).size(), size);
+    assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
+    // A delayed completion cannot validate the next candidate.
+    let later = cache.put(pk, Vec::new(), ReplayData::default(), None);
+    cache.publish(pk, candidate, 7);
+    assert!(cache.published(pk, Some(7)).is_none());
+    cache.publish(pk, later, 8);
+    assert!(cache.published(pk, Some(8)).is_some());
+}
+
+#[test]
 fn short_transcripts_can_keep_a_compressible_end_without_relaxing_the_byte_limit() {
     let repeated = vec![b'0'; END_STATE_LIMIT * 2];
     let packed = pack_end(EVERY - 1, &repeated).unwrap().unwrap();
@@ -163,6 +192,9 @@ impl SessionEnd {
 enum EndStateVersion {
     Candidate(u64),
     Published(i64),
+    // A committed rejection leaves the session pending. Only immutable
+    // inputs before that pending change can survive, never its outputs.
+    Retry(i64),
 }
 
 impl EndStates {
@@ -176,10 +208,14 @@ impl EndStates {
 
     // Move the previous bytes into the replay. A competing fold or a
     // cancelled replay can only lose reuse, never change the answer.
-    fn take_timing(&mut self, session_pk: i64) -> ReplayData {
+    fn take_timing(&mut self, session_pk: i64, commit: Option<i64>) -> ReplayData {
         let Some(saved) = self.states.get_mut(&session_pk) else {
             return ReplayData::default();
         };
+        if !matches!(saved.version, EndStateVersion::Published(n) | EndStateVersion::Retry(n) if Some(n) == commit)
+        {
+            return ReplayData::default();
+        }
         self.bytes -= saved.timing.size();
         std::mem::take(&mut saved.timing)
     }
@@ -218,11 +254,19 @@ impl EndStates {
         candidate
     }
 
-    pub(super) fn publish(&mut self, session_pk: i64, candidate: u64, commit: i64) {
+    pub(super) fn publish(&mut self, pk: i64, candidate: u64, commit: i64) {
+        self.settle(pk, candidate, EndStateVersion::Published(commit));
+    }
+
+    pub(super) fn retry(&mut self, pk: i64, candidate: u64, commit: i64) {
+        self.settle(pk, candidate, EndStateVersion::Retry(commit));
+    }
+
+    fn settle(&mut self, session_pk: i64, candidate: u64, version: EndStateVersion) {
         if let Some(saved) = self.states.get_mut(&session_pk)
             && saved.version == EndStateVersion::Candidate(candidate)
         {
-            saved.version = EndStateVersion::Published(commit);
+            saved.version = version;
         }
     }
 }
@@ -797,7 +841,7 @@ impl OrderedSummaryDriver<'_> {
                 SessionRow::Event(e) => {
                     events_only = false;
                     if self.end_states.is_some() && clocks.len() <= ReplayData::MAX_MEMBERS {
-                        clocks.push(e.pk);
+                        clocks.push(Clock::new(e.key.clone(), &e.kind, e.data, e.pk));
                     }
                 }
                 SessionRow::Message(m) => {
@@ -941,25 +985,20 @@ impl OrderedSummaryDriver<'_> {
                 let whole_from = states.span.whole_from();
                 if whole_from.is_some() {
                     let mut cache = polylogue_model::LockExt::locked(end_states);
-                    // Only the exact end of the prior publication excludes a
-                    // removed clock or message. A durable checkpoint alone
-                    // cannot prove there used to be nothing after it.
+                    // A stored checkpoint cannot prove membership. A
+                    // matching publication proves it only through the
+                    // chosen state. Replace everything that followed it.
                     let published = cache.published(session_pk, resume_at);
                     let messages_intact = published.and_then(|s| s.messages_before(from)).is_some();
                     let appended = published
                         .and_then(|saved| saved.states.last())
                         .is_some_and(|end| end.after == after);
-                    let can_reuse_prefix = published.is_some();
-                    let mut timing = cache.take_timing(session_pk);
+                    let mut timing = cache.take_timing(session_pk, resume_at);
                     cx.timing_unchanged = appended && events_only;
-                    if !appended && can_reuse_prefix {
-                        if !messages_intact {
-                            timing.messages.before(from);
-                        }
-                        timing.resume_messages();
-                    } else {
-                        timing.resume(appended.then_some(&clocks));
+                    if !appended && !messages_intact {
+                        timing.messages.before(from);
                     }
+                    timing.resume(&after, clocks);
                     *cx.timing.borrow_mut() = Some(timing);
                 }
                 let candidates = open

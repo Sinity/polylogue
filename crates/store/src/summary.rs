@@ -1354,19 +1354,32 @@ impl Applied {
             .into_iter()
             .zip(&self.accepted)
             .filter_map(|(session, &accepted)| {
-                if !accepted {
-                    return None;
-                }
-                Some((session.pk, session.folded?.end?))
+                let candidate = session.folded?.end?;
+                let commit = if accepted {
+                    self.commit?
+                } else {
+                    // The claim covers the commit. Rejection leaves the
+                    // pending key no later than every intervening change
+                    // (including when keep_before_recent advances it).
+                    // A new summary commit ends this proof.
+                    if session.restart.is_some() {
+                        return None;
+                    }
+                    session.token.summary?
+                };
+                Some((session.pk, candidate, commit, accepted))
             })
             .collect();
-        let commit = self.commit?;
         if states.is_empty() {
             return None;
         }
         Some(move |cache: &mut ordered::EndStates| {
-            for (pk, candidate) in states {
-                cache.publish(pk, candidate, commit);
+            for (pk, candidate, commit, accepted) in states {
+                if accepted {
+                    cache.publish(pk, candidate, commit);
+                } else {
+                    cache.retry(pk, candidate, commit);
+                }
             }
         })
     }

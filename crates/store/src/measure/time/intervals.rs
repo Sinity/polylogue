@@ -5,16 +5,52 @@ use serde_json::Value;
 
 use crate::summary::span::{ClockCall, ClockMessages};
 
-/// Only a published append can retain the timing inputs of prior messages.
-/// Recompute intervals with the snapshot's current clocks on every replay.
-/// Content ranges have a separate proof: group IDs never repeat in an index.
+use crate::summary::Key;
+
+/// The ordered reader already resolved each item to an immutable piece.
+/// Task completions need a fresh join: a later message may now supply
+/// a turn, even though the completion itself precedes the change.
+pub(crate) struct Clock {
+    key: Key,
+    source: Source,
+}
+enum Source {
+    Item(ContentRange),
+    Completion(i64),
+}
+
+impl Clock {
+    pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self::new(
+            Key::event(&row.get::<_, Vec<u8>>(0)?, &row.get::<_, String>(1)?),
+            &row.get::<_, String>(2)?,
+            ContentRange {
+                group: row.get(3)?,
+                start: row.get(4)?,
+                length: row.get(5)?,
+            },
+            row.get(6)?,
+        ))
+    }
+
+    pub(crate) fn new(key: Key, kind: &str, range: ContentRange, pk: i64) -> Self {
+        let source = if kind == "item_time" {
+            Source::Item(range)
+        } else {
+            Source::Completion(pk)
+        };
+        Self { key, source }
+    }
+}
+
+/// A published prefix proves clock membership. Even without that proof,
+/// a content range identifies immutable bytes in this index.
 #[derive(Default)]
 pub(crate) struct ReplayData {
     pieces: Vec<(ContentRange, Box<[u8]>)>,
     bytes: usize,
-    // Membership is reusable only across the ordered fold's published cut.
-    // The byte ranges above have their own, independent identity check.
-    members: Option<Vec<i64>>,
+    members: Option<Vec<Clock>>,
+    key_bytes: usize,
     reuse: Reuse,
     pub(crate) messages: ClockMessages,
 }
@@ -34,34 +70,36 @@ impl ReplayData {
 
     fn events_size(&self) -> usize {
         self.bytes
+            + self.key_bytes
             + self
                 .members
                 .as_ref()
-                .map_or(0, |ids| ids.capacity() * size_of::<i64>())
+                .map_or(0, |ids| ids.capacity() * size_of::<Clock>())
             + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
     }
 
-    /// The caller folded precisely the rows following this publication.
-    /// No earlier timing input disappeared, moved, or changed kind.
-    pub(crate) fn resume(&mut self, tail: Option<&[i64]>) {
-        self.reuse = Reuse::Neither;
-        if let (Some(ids), Some(tail)) = (&mut self.members, tail) {
-            if ids.len() + tail.len() <= Self::MAX_MEMBERS {
-                ids.extend_from_slice(tail);
+    /// Keep exactly the clocks through the chosen state. The ordered
+    /// fold has seen every current row after it, including replacements.
+    pub(crate) fn resume(&mut self, after: &Key, tail: Vec<Clock>) {
+        self.reuse = Reuse::Messages;
+        if let Some(clocks) = &mut self.members {
+            let at = clocks.partition_point(|c| c.key <= *after);
+            self.key_bytes -= clocks
+                .drain(at..)
+                .map(|c| c.key.0.capacity())
+                .sum::<usize>();
+            self.key_bytes += tail.iter().map(|c| c.key.0.capacity()).sum::<usize>();
+            if at + tail.len() <= Self::MAX_MEMBERS && self.key_bytes <= Self::MAX_KEYS {
+                clocks.extend(tail);
                 self.reuse = Reuse::MessagesAndClocks;
             } else {
                 self.members = None;
+                self.key_bytes = 0;
             }
         }
     }
 
-    /// A change after the last published message can still precede a
-    /// published clock. Rediscover events, including removals and new links.
-    pub(crate) fn resume_messages(&mut self) {
-        self.members = None;
-        self.reuse = Reuse::Messages;
-    }
-
+    const MAX_KEYS: usize = 8 << 20;
     pub(crate) const MAX_MEMBERS: usize = 1 << 17;
 
     pub(crate) fn take_messages(&mut self) -> Option<ClockMessages> {
@@ -113,94 +151,107 @@ impl Events {
     ) -> Result<Self> {
         let mut events = Self::default();
         let mut content = crate::content::Reader::with_group_cache();
-        // A task can name a message which arrived later. Even on an append,
-        // resolve that link, its turn and every statement in this snapshot.
-        let members =
-            saved
-                .as_deref_mut()
-                .and_then(|cache| match std::mem::take(&mut cache.reuse) {
-                    Reuse::MessagesAndClocks => cache.members.as_deref(),
-                    Reuse::Messages => None,
-                    Reuse::Neither => {
-                        cache.messages = ClockMessages::default();
-                        None
-                    }
-                });
-        let (source, order) = if members.is_some() {
-            (
-                "json_each(?2) ids CROSS JOIN event e ON e.pk=ids.value",
-                "ids.key",
-            )
-        } else {
-            ("event e", "e.session_order,e.id")
-        };
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT e.kind,e.after_message_id,e.at,p.content_group,
-                    p.content_start+p.content_length,p.data_length,
-                    CASE WHEN e.kind='task_complete' THEN (
-                        SELECT json_extract(m.attrs_json,'$.attrs.turn_id')
-                        FROM message m WHERE m.id=e.after_message_id AND m.session_pk=e.session_pk
-                    ) END,e.pk
-             FROM {source} JOIN event_parse p ON p.pk=e.statement_pk
-             WHERE e.session_pk=?1 AND e.kind IN ('item_time','task_complete')
-             ORDER BY {order}"
-        ))?;
-        let mut rows = match members {
-            Some(ids) => statement.query(rusqlite::params![pk, serde_json::to_string(ids)?])?,
-            None => statement.query([pk])?,
-        };
-        let discover = members.is_none();
-        let mut found = (discover && saved.is_some()).then(Vec::new);
+        let prior = saved
+            .as_deref_mut()
+            .and_then(|cache| match std::mem::take(&mut cache.reuse) {
+                Reuse::MessagesAndClocks => cache.members.take(),
+                Reuse::Messages => None,
+                Reuse::Neither => {
+                    cache.messages = ClockMessages::default();
+                    None
+                }
+            });
+        let mut completion = conn.prepare_cached(
+            "SELECT e.after_message_id,e.at,p.content_group,p.content_start+p.content_length,p.data_length,
+                    (SELECT json_extract(m.attrs_json,'$.attrs.turn_id') FROM message m
+                     WHERE m.id=e.after_message_id AND m.session_pk=e.session_pk)
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk WHERE e.pk=? AND e.session_pk=?",
+        )?;
+        let keep = saved.is_some();
         let mut count = 0;
-        while let Some(row) = rows.next()? {
-            if let Some(ids) = &mut found {
-                if ids.len() < ReplayData::MAX_MEMBERS {
-                    ids.push(row.get(7)?);
-                } else {
-                    found = None;
+        let mut apply = |clock: &Clock| -> Result<()> {
+            let mut read = |range| match &mut saved {
+                Some(cache) => cache.read(count, range, &mut content, conn),
+                None => content.json(conn, range),
+            };
+            match clock.source {
+                Source::Completion(id) => {
+                    let (message, at, range, turn): (
+                        Option<String>,
+                        Option<i64>,
+                        _,
+                        Option<String>,
+                    ) = completion.query_row([id, pk], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            ContentRange {
+                                group: r.get(2)?,
+                                start: r.get(3)?,
+                                length: r.get(4)?,
+                            },
+                            r.get(5)?,
+                        ))
+                    })?;
+                    let data = read(range)?;
+                    let matches = !matches!((data["turn_id"].as_str(),turn.as_deref()), (Some(a),Some(b)) if a!=b);
+                    let completed = match data.get("completed_at") {
+                        Some(raw) if !raw.is_null() => query_language::time::epoch_seconds(raw)
+                            .map(|time| time.at.as_millisecond()),
+                        _ => at,
+                    };
+                    if matches && let (Some(message), Some(at)) = (message, completed) {
+                        events.completed.insert(message, at);
+                    }
+                }
+                Source::Item(range) => {
+                    let data = read(range)?;
+                    if let Some(id) = data["item_id"].as_str() {
+                        let turn = data["turn_id"].as_str().map(str::to_owned);
+                        events
+                            .items
+                            .entry((turn, id.into()))
+                            .or_default()
+                            .push(data);
+                    }
                 }
             }
-            let range = ContentRange {
-                group: row.get(3)?,
-                start: row.get(4)?,
-                length: row.get(5)?,
-            };
-            let data: Value = match &mut saved {
-                Some(cache) => cache.read(count, range, &mut content, conn)?,
-                None => content.json(conn, range)?,
-            };
             count += 1;
-            if row.get::<_, String>(0)? == "task_complete" {
-                if let (Some(stated), Some(after)) =
-                    (data["turn_id"].as_str(), row.get::<_, Option<String>>(6)?)
-                    && stated != after
+            Ok(())
+        };
+        let mut key_bytes = 0;
+        let members = if let Some(clocks) = prior {
+            for clock in &clocks {
+                apply(clock)?;
+                key_bytes += clock.key.0.capacity();
+            }
+            Some(clocks)
+        } else {
+            let mut statement = conn.prepare_cached(
+                "SELECT e.session_order,e.id,e.kind,p.content_group,p.content_start+p.content_length,p.data_length,e.pk
+                 FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+                 WHERE e.session_pk=? AND e.kind IN ('item_time','task_complete')
+                 ORDER BY e.session_order,e.id"
+            )?;
+            let mut rows = statement.query([pk])?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let clock = Clock::from_row(row)?;
+                apply(&clock)?;
+                key_bytes += clock.key.0.capacity();
+                if keep
+                    && found.len() < ReplayData::MAX_MEMBERS
+                    && key_bytes <= ReplayData::MAX_KEYS
                 {
-                    continue;
+                    found.push(clock);
                 }
-                let completed = match data.get("completed_at") {
-                    Some(raw) if !raw.is_null() => query_language::time::epoch_seconds(raw)
-                        .map(|time| time.at.as_millisecond()),
-                    _ => row.get(2)?,
-                };
-                if let (Some(message), Some(at)) = (row.get(1)?, completed) {
-                    events.completed.insert(message, at);
-                }
-                continue;
             }
-            if let Some(id) = data["item_id"].as_str() {
-                let turn = data["turn_id"].as_str().map(str::to_owned);
-                events
-                    .items
-                    .entry((turn, id.into()))
-                    .or_default()
-                    .push(data);
-            }
-        }
+            (found.len() == count).then_some(found)
+        };
         if let Some(cache) = saved {
             cache.truncate(count);
-            if discover {
-                cache.members = found;
-            }
+            cache.key_bytes = if members.is_some() { key_bytes } else { 0 };
+            cache.members = members;
         }
         Ok(events)
     }
