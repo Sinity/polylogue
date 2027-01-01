@@ -10,6 +10,16 @@ polylogue --archive ./archive 'tool_calls where outcome:error | limit 1' read --
 
 The [trace](#trace) follows the selected block to the invocation and stored input bytes. A new search can select a different row as the archive changes. To revisit the same call, use its block reference in place of the quoted selection.
 
+To save a specific target in a script, take the reference from the same
+[JSON page](query.md#replies) as the row. Here `jq -e` fails if the page
+has no first reference, so the read runs only when it has a target.
+
+```sh
+block=$(polylogue --archive ./archive --json 'tool_calls where outcome:error' |
+  jq -er '.value.reply.references[0]') &&
+  polylogue --archive ./archive "$block" read --view trace
+```
+
 - Choose a [view](#views) and a [range](#ranges) to control what appears. [Transcripts](transcripts.md) explains how branches and compactions affect the result.
 - See [paging and budgets](#paging-and-budgets) for continuing a long read and [formats and destinations](#formats-and-destinations) for writing one to a file.
 - To watch an active session, use [follow](session-control.md#following). For a handover, request a [brief](agent-context.md#brief). See [reading a page](pages.md#reading) for authored material.

@@ -1,8 +1,25 @@
 # Interfaces
 
-Polylogue has one table of operations, and every surface is generated from it: the command line, the daemon's socket, HTTP and MCP. This page owns that table, the line grammar (selections, verbs, steps and commands), each verb's words, the rule that keeps the set of words small, option names, and failure kinds and exit codes. Latency classes, deadlines, the daemon's states as the command line sees them and the daemon's cache are [operations.md](operations.md#latency-classes-and-deadlines).
+A Polylogue command usually starts with a selection. Add a verb to act on
+the selected rows. Without a verb, you get a listing.
 
-The [terminal interface](terminal.md) owns what a person sees: the picker, row numbers, footers, refusals, output, `help` and `--explain`. [Completion](completion.md) owns completion and where its values come from. Selections and the query language are [query.md](query.md), references [references.md](references.md), reading [reading.md](reading.md), annotations and the write path [annotations.md](annotations.md), live sessions [session-control.md](session-control.md), `brief` [agent-context.md](agent-context.md), the three MCP tools [agents.md](agents.md#mcp-server) and the web [web.md](web.md). The generic mechanics (the `Operation` trait, the failure-to-exit-and-HTTP table, request and reply envelopes, deadline classes, SSE framing) are the common [`command-surface`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md) crate's.
+```sh
+polylogue 'tool_calls where outcome:error'
+polylogue 'tool_calls where outcome:error | limit 1' read --view trace
+```
+
+The first line lists failed calls. The second selects one call and opens
+its trace. To reopen a particular failure later, keep its [block reference](reading.md).
+
+- **At a terminal**, start with [row numbers](terminal.md#row-numbers), [help](terminal.md#help) or [completion](completion.md).
+- **In a script**, use [JSON replies](query.md#replies), check [exit codes](#exit-codes) and follow [page cursors](query.md#paging).
+- **In an agent**, choose an [MCP tool](agents.md#mcp-server) and use the runnable request in the reply.
+- **For a multi-step command**, check [how steps share a selection](#steps), [authorship](annotations.md#authorship) and [deadlines](operations.md#latency-classes-and-deadlines).
+
+The [operation table](#operation-table) defines the commands available over
+the CLI, daemon socket, HTTP and MCP. The shared
+[`command-surface` crate](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md)
+defines request and reply envelopes, failure codes and streaming.
 
 Options and rules designed and not built are in [unbuilt.md](unbuilt.md#interfaces).
 
