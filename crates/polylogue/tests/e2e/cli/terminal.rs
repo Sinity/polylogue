@@ -221,14 +221,20 @@ fn piped_status_keeps_the_whole_archive_path() {
         &dir.path().join("config"),
     );
     let _daemon: crate::cli::Daemon = start_daemon(&env);
-    let output = cli(&env, &["status"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        text.lines()
-            .any(|line| line.ends_with(archive.to_str().unwrap()) && line.chars().count() > 100),
-        "{text}"
-    );
+    for args in [vec!["status"], vec!["status", "--details"]] {
+        let output = cli(&env, &args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.ends_with(archive.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("{text}"));
+        if args.len() == 1 {
+            assert!(line.chars().count() <= 120, "{line}");
+        } else {
+            assert!(line.chars().count() > 100, "{line}");
+        }
+    }
 }
 
 #[test]

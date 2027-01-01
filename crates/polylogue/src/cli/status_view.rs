@@ -57,13 +57,9 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             " ".repeat(LABEL)
         };
         out.push_str(&label);
-        if n == 0 {
-            out.push_str(
-                &polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", "")),
-            );
-        } else {
-            out.push_str(&polylogue_render::cut(line, room, true));
-        }
+        out.push_str(
+            &polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", "")),
+        );
         out.push('\n');
     }
     let sections = [
