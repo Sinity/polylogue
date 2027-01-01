@@ -26,6 +26,15 @@ fn every_directory_a_session_worked_in_is_named_once() {
         );
         fixture.write_session(session, vec![prompt]);
     }
+    let db = crate::archive::open_write(&fixture.archive.paths.index_db(), 1).unwrap();
+    db.execute_batch(
+        "INSERT INTO session_place(session_pk, directory, calls, mentions)
+         SELECT pk, '/home/op/three', 1, 0 FROM session
+         UNION ALL SELECT pk, '/home/op/two', 1, 0 FROM session
+         UNION ALL SELECT pk, '/mentioned', 0, 1 FROM session;",
+    )
+    .unwrap();
+    drop(db);
     let reads = fixture.reads().unwrap();
     let named = reads
         .reader()
@@ -34,6 +43,10 @@ fn every_directory_a_session_worked_in_is_named_once() {
         .unwrap();
     assert_eq!(
         named,
-        BTreeSet::from([PathBuf::from("/home/op/one"), PathBuf::from("/home/op/two")])
+        BTreeSet::from([
+            PathBuf::from("/home/op/one"),
+            PathBuf::from("/home/op/two"),
+            PathBuf::from("/home/op/three")
+        ])
     );
 }
