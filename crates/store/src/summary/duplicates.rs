@@ -165,7 +165,7 @@ pub(super) fn compute(
 ) -> Result<(Vec<Change>, Option<Assembly>)> {
     let marked: HashMap<i64, (String, Option<String>)> = conn
         .prepare_cached(
-            "SELECT pk, duplicate_of, duplicate_reason FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
+            "SELECT pk, duplicate_of, duplicate_reason FROM message INDEXED BY message_duplicate WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
         )?
         .query_map([session_pk], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;

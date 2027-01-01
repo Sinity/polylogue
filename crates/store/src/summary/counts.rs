@@ -141,10 +141,12 @@ pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
         CountPopulation::Events,
         CountPopulation::Calls,
     ] {
+        // Bind outside the indexed predicate. With STAT4, binding directly
+        // there makes SQLite recompile a cached statement for each session.
         let mut statement = conn.prepare_cached(&format!(
             "SELECT {} {}",
             population.aggregates(),
-            population.source("=?1")
+            population.source("=(SELECT ?1)")
         ))?;
         let width = statement.column_count();
         statement.query_row([pk], |r| {
