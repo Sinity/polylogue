@@ -62,6 +62,15 @@ fn count(d: &TestDaemon, query: &str) -> u64 {
 #[test]
 fn rows_listing_preserves_fields_and_pages() {
     let d = two_sessions();
+    let explained = crate::test_answers::ok(line(
+        &d,
+        "explain-listing",
+        json!({"selection":"sessions | sort by id", "fields":["id"], "page_size":1, "explain":true}),
+    ));
+    let program = &explained["reply"]["plan"]["explanation"]["program"];
+    assert_eq!(program["page_size"], 1);
+    assert_eq!(program["columns"].as_array().unwrap().len(), 1);
+    assert_eq!(program["columns"][0]["name"], "id");
     let listed = crate::test_answers::ok(line(
         &d,
         "listing",
