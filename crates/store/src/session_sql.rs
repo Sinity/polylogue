@@ -571,25 +571,31 @@ pub fn ends_open(s: &str) -> String {
     )
 }
 
-/// Decided shell runs in the transcript order used by turns. The caller
-/// supplies a session or selection predicate on the message/session aliases.
-pub(crate) fn command_runs(condition: &str) -> String {
+/// Applies to command runs both in full queries and in a range of messages.
+pub(crate) fn decided_command() -> String {
     let no_match = polylogue_model::command::NO_MATCH_PROGRAMS
         .iter()
         .map(|program| format!("'{program}'"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
+        "t.command_norm IS NOT NULL AND t.outcome IN ('ok','error')
+           AND NOT (t.exit_code IS 1 AND (
+             substr(t.command_norm,1,instr(t.command_norm || ' ', ' ') - 1)
+               IN ({no_match}) OR t.command_norm='git grep'))"
+    )
+}
+
+/// Decided shell runs in the transcript order used by turns. The caller
+/// supplies a session or selection predicate on the message/session aliases.
+pub(crate) fn command_runs(condition: &str) -> String {
+    format!(
         "SELECT t.session_pk, sess.cwd, sess.id AS session, t.command_norm AS command,
               t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
               m.session_order, m.id AS message, b.position, t.call_id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
          FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
          JOIN message m ON m.pk=b.message_pk JOIN session sess ON sess.pk=t.session_pk
-         WHERE t.command_norm IS NOT NULL AND t.outcome IN ('ok','error')
-           AND NOT (t.exit_code IS 1 AND (
-             substr(t.command_norm,1,instr(t.command_norm || ' ', ' ') - 1)
-               IN ({no_match}) OR t.command_norm='git grep'))
-           AND ({condition})"
+         WHERE {} AND ({condition})", decided_command()
     )
 }
 

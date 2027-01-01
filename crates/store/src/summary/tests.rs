@@ -2362,7 +2362,8 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
     }
     w.write("s", messages);
     let pk = w.session_pk("claude-code:s");
-    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    w.writer.stop();
+    let conn = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
     let scalar = format!("SELECT {}", ROW_FACTS.map(|(_, sql)| sql("?1")).join(", "));
     let (before, separate) = crate::fixture::steps(&conn, |_| {
         conn.query_row(&scalar, [pk], |row| {
@@ -2376,6 +2377,42 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
     assert_eq!(before, [0, 0, 1, 3]);
     assert_eq!(after, before);
     assert!(combined < separate);
+
+    // Keep an outstanding failure across the cut. A late result can
+    // extend its streak, resolve it, or leave the call open.
+    let order = |at: i64| {
+        conn.query_row("SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2",rusqlite::params![pk,at],|r|r.get::<_,Vec<u8>>(0)).unwrap()
+    };
+    let dirty = order(8);
+    let (mut prefix, initial) = super::triage::recent(&conn, pk, &dirty, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.0, before);
+    for outcome in ["error", "ok"] {
+        let n = conn
+            .execute(
+                "UPDATE tool_call SET outcome=?1, result_message_id=NULL WHERE call_id='t510'",
+                [outcome],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let ((next, actual), steps) = crate::fixture::steps(&conn, |_| {
+            super::triage::recent(&conn, pk, &dirty, Some(prefix))
+                .unwrap()
+                .unwrap()
+        });
+        let oracle = super::triage::facts(&conn, pk).unwrap();
+        assert_eq!(actual.0, oracle.0);
+        assert_eq!(actual.0[1], 1);
+        eprintln!("late result: {steps} steps vs {combined}");
+        assert!(steps * 2 < combined);
+        prefix = next;
+    }
+    assert!(
+        super::triage::recent(&conn, pk, &order(64), Some(prefix))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
