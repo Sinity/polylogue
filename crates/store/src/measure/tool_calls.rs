@@ -23,33 +23,40 @@ pub struct Outcomes {
     pub unknown: u64,
 }
 
+impl Outcomes {
+    fn observe(
+        &mut self,
+        outcome: rusqlite::types::ValueRef<'_>,
+        reason: rusqlite::types::ValueRef<'_>,
+    ) {
+        use rusqlite::types::ValueRef::Text;
+        match (outcome, reason) {
+            (Text(b"ok"), _) => self.ok += 1,
+            (Text(b"error"), _) => self.error += 1,
+            (Text(b"unknown"), Text(b"no_result")) => self.no_result += 1,
+            (Text(b"unknown"), Text(b"passed_without_result")) => self.passed_without_result += 1,
+            _ => self.unknown += 1,
+        }
+    }
+}
+
 pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> {
+    // tool_call carries its message's session and time, including retimings.
+    // Only an unresolved call can need the rest of the transcript.
     let (cond, params) = selection.condition();
-    Ok(reader.conn()?.query_row(
-        &format!(
-            "SELECT sum(outcome = 'ok'), sum(outcome = 'error'),
-                    sum(outcome = 'unknown' AND reason = 'no_result'),
-                    sum(outcome = 'unknown' AND reason = 'passed_without_result'),
-                    sum(outcome = 'unknown'
-                        AND coalesce(reason, '') NOT IN ('no_result', 'passed_without_result'))
-             FROM (SELECT t.outcome, {} AS reason
-                   FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
-                   JOIN message m ON m.pk = b.message_pk
-                   WHERE {cond})",
-            crate::session_sql::call_reason("t", "m")
-        ),
-        rusqlite::params_from_iter(params.iter()),
-        |r| {
-            let n = |i| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0) as u64);
-            Ok(Outcomes {
-                ok: n(0)?,
-                error: n(1)?,
-                no_result: n(2)?,
-                passed_without_result: n(3)?,
-                unknown: n(4)?,
-            })
-        },
-    )?)
+    let mut stmt = reader.conn()?.prepare(&format!(
+        "SELECT m.outcome, CASE WHEN m.outcome='unknown' THEN
+            (SELECT {} FROM block b JOIN message parent ON parent.pk=b.message_pk
+             WHERE b.pk=m.call_block_pk) END
+         FROM tool_call m WHERE {cond}",
+        crate::session_sql::call_reason("m", "parent")
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut counts = Outcomes::default();
+    while let Some(row) = rows.next()? {
+        counts.observe(row.get_ref(0)?, row.get_ref(1)?);
+    }
+    Ok(counts)
 }
 
 /// Normalized stages extracted from the submitted text of recorded shell calls.
@@ -153,23 +160,25 @@ pub struct Transitions {
 pub fn transitions(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result<Transitions> {
     let (cond, params) = selection.condition();
     let mut stmt = reader.conn()?.prepare(&format!(
-        "SELECT s.id, t.action, coalesce(t.command_norm, t.tool), t.outcome, t.at
+        "SELECT s.id, t.action, coalesce(t.command_norm, t.tool), t.outcome, t.at, {}
          FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
          JOIN message m ON m.pk = b.message_pk JOIN session s ON s.pk = m.session_pk
          WHERE {cond}
-         ORDER BY m.session_pk, m.session_order, m.id, b.position"
+         ORDER BY m.session_pk, m.session_order, m.id, b.position",
+        crate::session_sql::call_reason("t", "m")
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(String, String, Option<String>, String, Option<i64>)>::try_from(r)
-    })?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut outcomes = Outcomes::default();
     let mut pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
     let mut triples: HashMap<String, u64> = HashMap::new();
     let mut examples = vec![];
     let (mut calls, mut untimed, mut sessions) = (0u64, 0u64, 0u64);
     let mut prev: Option<(String, String, String)> = None;
     let mut prev2: Option<String> = None;
-    for row in rows {
-        let (session, action, what, outcome, at) = row?;
+    while let Some(row) = rows.next()? {
+        let (session, action, what, outcome, at) =
+            <(String, String, Option<String>, String, Option<i64>)>::try_from(row)?;
+        outcomes.observe(row.get_ref(3)?, row.get_ref(5)?);
         calls += 1;
         untimed += u64::from(at.is_none());
         // A call whose source names neither its command nor its tool is
@@ -222,7 +231,7 @@ pub fn transitions(reader: &Reader<'_>, selection: &Selection, top: usize) -> Re
         sessions,
         calls,
         calls_without_time: untimed,
-        outcomes: outcomes(reader, selection)?,
+        outcomes,
         transitions,
         common_sequences,
         failure_examples: examples,
