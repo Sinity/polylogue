@@ -491,102 +491,148 @@ impl UnpricedTally {
     }
 }
 
-/// The unpriced responses of the messages `condition` selects (over
-/// `message m`), by model and reason. A response without token counts is
-/// unmeasured, and is counted only under a model the catalog does not know;
-/// check that case before pricing. A second query for those responses
-/// would read the same time range and check shared-page ownership again.
 fn unpriced_responses(
     reader: &Reader<'_>,
     condition: &str,
     params: &[SqlValue],
 ) -> Result<Vec<UnpricedModel>> {
     let conn = reader.conn()?;
-    let catalog = reader.archive().price_catalog();
     let mut tally = UnpricedTally::default();
     let mut responses = conn.prepare(&format!(
         "SELECT m.model, m.at, {} FROM message m
          WHERE m.model IS NOT NULL AND {condition}",
         crate::cost::USAGE_COLUMNS
     ))?;
-    let mut rows = responses.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(row) = rows.next()? {
-        let model: String = row.get(0)?;
-        let at: Option<i64> = row.get(1)?;
-        let usage = crate::cost::usage_at(row, 2)?;
-        if usage.input.is_none() || usage.output.is_none() {
-            if !catalog.knows(&model) {
-                tally.add(Some(&model), at, Unpriced::UnknownModel, 1);
-            }
-        } else if let Err(reason) = catalog.price_response(Some(&model), at, &usage) {
-            tally.add(Some(&model), at, reason, 1);
-        }
-    }
+    tally.responses(
+        reader.archive().price_catalog(),
+        responses.query(rusqlite::params_from_iter(params.iter()))?,
+    )?;
     Ok(tally.models())
 }
 
-/// A current token group covers a superset of the responses that status
-/// counts (it also includes other copies of a shared page). If all groups
-/// touching the window are priced, no member can add a catalog gap.
-/// Otherwise read that session's messages for exact ownership, counts,
-/// timestamps and reasons, including on the partially selected first day.
-fn price_candidates(reader: &Reader<'_>, since: i64) -> Result<Vec<i64>> {
-    const DAY: i64 = 86_400_000;
-    let catalog = reader.archive().price_catalog();
-    let conn = reader.conn()?;
-    let mut statement = conn.prepare(
-        "SELECT t.session_pk,t.model,t.day,t.state,t.prompt_band,
-                t.input,t.output,t.cache_read,t.cache_write,t.reasoning,t.cache_write_long,t.service_tier,t.speed
-         FROM session_tokens t INDEXED BY session_pricing
-         WHERE t.day >= ?1 AND t.model IS NOT NULL ORDER BY t.session_pk",
-    )?;
-    let mut rows = statement.query([since.div_euclid(DAY)])?;
-    let mut candidates = Vec::new();
-    while let Some(row) = rows.next()? {
-        let session = row.get::<_, i64>(0)?;
-        if candidates.last() == Some(&session) {
-            continue;
+impl UnpricedTally {
+    /// A response without token counts is unmeasured, and is counted only
+    /// under a model the catalog does not know.
+    fn responses(
+        &mut self,
+        catalog: &polylogue_model::Catalog,
+        mut rows: rusqlite::Rows<'_>,
+    ) -> Result<()> {
+        while let Some(row) = rows.next()? {
+            let model: String = row.get(0)?;
+            let at: Option<i64> = row.get(1)?;
+            let usage = crate::cost::usage_at(row, 2)?;
+            if usage.input.is_none() || usage.output.is_none() {
+                if !catalog.knows(&model) {
+                    self.add(Some(&model), at, Unpriced::UnknownModel, 1);
+                }
+            } else if let Err(reason) = catalog.price_response(Some(&model), at, &usage) {
+                self.add(Some(&model), at, reason, 1);
+            }
         }
-        let model: String = row.get(1)?;
-        let usage = crate::cost::usage_at(row, 5)?;
-        let possible_gap = if usage.input.is_none() || usage.output.is_none() {
-            !catalog.knows(&model)
-        } else {
-            let at = row.get::<_, i64>(2)?.checked_mul(DAY);
-            let band: u64 = row.get(4)?;
-            row.get::<_, i64>(3)? != 0
-                || at.is_none()
-                || catalog
-                    .price_tokens(Some(&model), at, &usage, band + 1)
-                    .is_err()
-        };
-        if possible_gap {
-            candidates.push(session);
-        }
+        Ok(())
     }
-    Ok(candidates)
+
+    /// A group has a count but no exact timestamp. It can add unknown
+    /// responses once a real response already bounds every time here.
+    /// Commit only after all groups agree, as fallback reads the whole session.
+    fn count_groups(
+        &mut self,
+        catalog: &polylogue_model::Catalog,
+        mut groups: rusqlite::Rows<'_>,
+        since: i64,
+        upper: Option<i64>,
+    ) -> Result<bool> {
+        let mut counts = Vec::new();
+        while let Some(row) = groups.next()? {
+            let model: String = row.get(0)?;
+            let at = row.get::<_, i64>(1)?.checked_mul(DAY_MS);
+            if !catalog.knows(&model) {
+                let key = (model, Unpriced::UnknownModel);
+                let latest = self.0.get(&key).and_then(|(_, at)| *at);
+                if at.is_none_or(|start| start < since)
+                    || upper.is_none_or(|end| latest < Some(end))
+                {
+                    return Ok(false);
+                }
+                counts.push((key, row.get::<_, u64>(12)?));
+                continue;
+            }
+            let usage = crate::cost::usage_at(row, 4)?;
+            if usage.input.is_some() && usage.output.is_some() {
+                let band: u64 = row.get(3)?;
+                if row.get::<_, i64>(2)? != 0
+                    || at.is_none()
+                    || catalog
+                        .price_tokens(Some(&model), at, &usage, band + 1)
+                        .is_err()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        for (key, count) in counts {
+            self.0.entry(key).or_default().0 += count;
+        }
+        Ok(true)
+    }
 }
 
+const DAY_MS: i64 = 86_400_000;
+
 /// The responses at or after `since` (Unix ms) whose cost the price catalog
-/// leaves unknown, by model and reason, most first. Read with the status
-/// snapshot, so a stale price list shows the day a new model or a new kind
-/// of token appears.
+/// leaves unknown, by model and reason, most first. The current inputs fold
+/// takes the greatest message start across all branches, including copies.
+/// Visit recent sessions first to establish exact timestamps early. Even
+/// an old or undated session needs checking if that fold is stale.
 pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
-    let mut params = vec![SqlValue::Int(since)];
-    let mut condition = format!(
+    let condition = format!(
         "m.at >= ?1 AND m.role = 'assistant' AND m.written_by = 'model' AND {}",
         crate::session_sql::counted_once("m")
     );
-    if reader.archive().price_catalog().fits_prompt_bands() {
-        let candidates = price_candidates(reader, since)?;
-        params.push(SqlValue::Text(serde_json::to_string(&candidates)?));
-        condition.push_str(&format!(
-            " AND m.session_pk IN (SELECT value FROM json_each(?2)
-                 UNION SELECT s.pk FROM session s WHERE NOT {})",
-            crate::session_sql::current("s", "tokens")
-        ));
+    let catalog = reader.archive().price_catalog();
+    if !catalog.fits_prompt_bands() {
+        return unpriced_responses(reader, &condition, &[SqlValue::Int(since)]);
     }
-    unpriced_responses(reader, &condition, &params)
+    let conn = reader.conn()?;
+    let mut sessions = conn.prepare(&format!(
+        "SELECT s.pk, {tokens},
+                CASE WHEN {inputs} AND NOT EXISTS (SELECT 1 FROM session_url u WHERE u.session_pk=s.pk)
+                     THEN s.last_active_at END
+         FROM session s INDEXED BY session_last_active
+         WHERE s.last_active_at>=?1 OR NOT {inputs}
+         ORDER BY s.last_active_at DESC",
+        inputs = crate::session_sql::current("s","inputs"),
+        tokens = crate::session_sql::current("s","tokens")
+    ))?;
+    let mut groups = conn.prepare(
+        "SELECT model,day,state,prompt_band,input,output,cache_read,cache_write,reasoning,
+                cache_write_long,service_tier,speed,responses
+         FROM session_tokens INDEXED BY session_pricing
+         WHERE session_pk=?1 AND day>=?2 AND model IS NOT NULL",
+    )?;
+    let mut messages = conn.prepare(&format!(
+        "SELECT m.model, m.at, {} FROM message m INDEXED BY message_session
+         WHERE m.session_pk=?2 AND m.model IS NOT NULL AND {condition}",
+        crate::cost::USAGE_COLUMNS
+    ))?;
+    let mut tally = UnpricedTally::default();
+    let mut rows = sessions.query([since])?;
+    while let Some(row) = rows.next()? {
+        let session: i64 = row.get(0)?;
+        if row.get::<_, bool>(1)?
+            && tally.count_groups(
+                catalog,
+                groups.query([session, since.div_euclid(DAY_MS)])?,
+                since,
+                row.get(2)?,
+            )?
+        {
+            continue;
+        }
+        tally.responses(catalog, messages.query([since, session])?)?;
+    }
+    Ok(tally.models())
 }
 
 /// One session's usage at both grains: `own` counts the responses
