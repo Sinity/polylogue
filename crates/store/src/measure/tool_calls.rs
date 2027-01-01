@@ -44,14 +44,57 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
     // tool_call carries its message's session and time, including retimings.
     // Only an unresolved call can need the rest of the transcript.
     let (cond, params) = selection.condition();
-    let mut stmt = reader.conn()?.prepare(&format!(
-        "SELECT m.outcome, CASE WHEN m.outcome='unknown' THEN {} END FROM tool_call m WHERE {cond}",
+    let conn = reader.conn()?;
+    // Count the selected calls from an index before reading wide rows.
+    // Reuse the same population and snapshot for the exception lookup.
+    let mut source = format!("tool_call m WHERE {cond}");
+    let mut successes_by_difference = None;
+    if !conn.is_autocommit() && !matches!(selection.members, super::Members::One(_)) {
+        let n: u64 = conn.query_row(
+            &format!("SELECT count(*) FROM {source}"),
+            rusqlite::params_from_iter(params.iter()),
+            |row| row.get(0),
+        )?;
+        if n == 0 {
+            return Ok(Outcomes::default());
+        }
+        if n >= 1024 {
+            // The index orders missing and present results separately,
+            // with unknown outcomes under NULL. Take both sides of 'ok'
+            // so an unrecognised value still counts as unknown.
+            let exceptions = ["IS NULL", "<'ok'", ">'ok'"]
+                .map(|test| {
+                    format!(
+                        "SELECT pk FROM tool_call INDEXED BY tool_call_outcome_time
+                 WHERE (result_message_id IS NULL) IN (0,1) AND NULLIF(outcome,'unknown') {test}"
+                    )
+                })
+                .join(" UNION ALL ");
+            // Probe at most one index entry per eight selected calls. If
+            // exceptions are common, scan the selection directly instead.
+            let many: bool = conn.query_row(
+                &format!("SELECT EXISTS({exceptions} LIMIT 1 OFFSET ?1)"),
+                [n / 8],
+                |row| row.get(0),
+            )?;
+            if !many {
+                source = format!("tool_call m NOT INDEXED WHERE m.pk IN ({exceptions}) AND {cond}");
+                successes_by_difference = Some(n);
+            }
+        }
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.outcome, CASE WHEN m.outcome='unknown' THEN {} END FROM {source}",
         crate::session_sql::unknown_call_reason("m", None)
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut counts = Outcomes::default();
     while let Some(row) = rows.next()? {
         counts.observe(row.get_ref(0)?, row.get_ref(1)?);
+    }
+    if let Some(total) = successes_by_difference {
+        counts.ok =
+            total - counts.error - counts.no_result - counts.passed_without_result - counts.unknown;
     }
     Ok(counts)
 }

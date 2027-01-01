@@ -232,7 +232,7 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(&Typed(|r, x, _| Ok(tool_calls::outcomes(r, x.selection)?))),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| Ok(tool_calls::outcomes(r, x.selection)?))),
         text: Text::Json,
     },
     Measure {
