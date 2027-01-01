@@ -136,7 +136,12 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     let mut window = Selection::one(w.session_pk("claude-code:dense"));
     window.since = Some(start + 1);
     window.until = Some(boundary);
-    assert_eq!(run(&window).0.days, [("2026-10-24".into(), 1)]);
+    let (inner, inner_steps) = run(&window);
+    assert_eq!(inner.days, [("2026-10-24".into(), 1)]);
+    // No endpoint proves this single day. An earlier message on the
+    // same day, or one at the exclusive end, must not be its witness.
+    window.since = Some(start + 10_000);
+    assert!(run(&window).0.days.is_empty());
     window.since = Some(boundary);
     assert!(run(&window).0.days.is_empty());
     window.until = None;
@@ -193,6 +198,12 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     let (raw, raw_steps) = run(&window);
     assert_eq!(raw, clipped);
     assert!(clipped_steps.max(bounded_steps) * 4 < raw_steps);
+    let mut both = window.clone();
+    both.since = Some(start + 1);
+    let (inner_raw, inner_raw_steps) = run(&both);
+    assert_eq!(inner_raw, inner);
+    assert!(inner_steps * 4 < inner_raw_steps);
+    eprintln!("clipped on both sides {inner_steps} vs raw {inner_raw_steps}");
     let (direct, fallback) = run(&all);
     assert_eq!(direct, summarized);
     eprintln!("daily sessions: current {fast} steps, pending {fallback}");
