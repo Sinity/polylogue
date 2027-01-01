@@ -517,9 +517,12 @@ rules for what is pending and how sources are read.
 
 - **Pending is computed, never recorded.** A chain is pending when its
   state in the index differs from what the archive says of it
-  ([Parses](#parses)). Catch-up finds pending chains in the archive's new
-  commits and in a walk of every input. A new parser version needs no
-  signal: each chain's state names the version it was parsed under.
+  ([Parses](#parses)). At startup the index uses counts by parser version
+  and chain state to identify which chains still need work. As new commits
+  arrive it checks the inputs they touched. When the counts cover the full
+  input history, they also let a [parser upgrade](archive.md#parser-versions)
+  skip versions absent from the archive. During a refill or while commits
+  remain unaccounted for, the upgrade checks the individual parses.
 - **Capture and catch-up share only the archive.** Catch-up never reads a
   source, so a lost wake-up loses nothing. What capture stores never depends
   on what an index holds; its one read of the index is the repository lookup

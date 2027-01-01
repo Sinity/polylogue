@@ -181,17 +181,42 @@ pub(crate) fn take_in(tx: &Connection, after: i64, through: i64) -> Result<()> {
 /// taken them in yet; with more waiting it says it is still counting.
 const UNFOLLOWED_COMMITS: u64 = 1_000;
 
-/// The commits whose chains a count over `conn` adds to the totals: those
-/// after the index's position. `None` while the totals leave more out than
-/// that: the index is taking in the archive's commits from the newest, or
-/// refilling the group these tables belong to.
-fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
+/// During a refill or newest-first catch-up the totals can omit entire
+/// chains, including ones which already have a parse.
+fn followed(conn: &Connection) -> Result<Option<u64>> {
     if crate::schema::groups::recompute_queued(conn, "capture_facts")?
         || crate::writer::taking_in(conn)?.is_some()
     {
         return Ok(None);
     }
-    let after = crate::index::file::index_position(conn)?.inputs;
+    Ok(Some(crate::index::file::index_position(conn)?.inputs))
+}
+
+/// A parser upgrade may skip a predecessor only if the totals include
+/// every input. An earlier parse can have committed before its chain.
+pub(crate) fn parser_versions_at(
+    conn: &Connection,
+    inputs: u64,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    if followed(conn)? != Some(inputs) {
+        return Ok(None);
+    }
+    Ok(Some(
+        conn.all(&ChainTotal::ALL, [])?
+            .into_iter()
+            .map(|total| total.parser_version)
+            .collect(),
+    ))
+}
+
+/// The commits whose chains a count over `conn` adds to the totals: those
+/// after the index's position. `None` while the totals leave more out than
+/// that: the index is taking in the archive's commits from the newest, or
+/// refilling the group these tables belong to.
+fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    let Some(after) = followed(conn)? else {
+        return Ok(None);
+    };
     let last = conn.scalar::<u64>(
         "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key = 'capture_commit'), 0)",
         [],

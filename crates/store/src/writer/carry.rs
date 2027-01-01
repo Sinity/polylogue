@@ -16,9 +16,16 @@ use std::collections::HashSet;
 /// An input's key and one of its chains.
 type Chain = (i64, i64);
 
-pub(super) fn carry_unchanged_parses(index: &mut Connection) -> Result<()> {
+pub(super) fn carry_unchanged_parses(index: &mut Connection, inputs: u64) -> Result<()> {
+    let versions = crate::stored_chains::parser_versions_at(index, inputs)?;
     for origin in ORIGINS {
         for (before, changes) in origin.narrow_predecessors() {
+            if versions
+                .as_ref()
+                .is_some_and(|seen| !seen.contains(&before))
+            {
+                continue;
+            }
             carry(
                 index,
                 origin.name,
