@@ -184,7 +184,11 @@ impl UntimedRows {
     }
 }
 
+pub(crate) type ToolSpan = (i64, i64, String);
+
 pub(crate) enum TimeRow<'a> {
+    /// Remaining coverage of calls already counted, in original call order.
+    Running(&'a [ToolSpan]),
     Message(&'a Message, &'a [Tool]),
     Untimed(&'a UntimedRows),
 }
@@ -275,14 +279,12 @@ fn calculate_with(
         tools = rest;
         TimeRow::Message(message, calls)
     });
-    prefix.extend_with(rows, gap_ms, facts);
+    prefix.extend(rows, gap_ms, facts, None);
     prefix.finish()
 }
 
 /// The calculation's state after a run of a session's messages in order.
-/// Every part of it adds across a settled message (one no interval crosses),
-/// so the session span fold keeps it at the last settled message and adds
-/// only the messages after it.
+/// The next run includes only unfinished tool coverage and later rows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Prefix {
     /// The settled message the prefix ends at, and its time.
@@ -317,17 +319,15 @@ pub(crate) struct Prefix {
 }
 
 impl Prefix {
-    /// Adds the messages and calls after the prefix in session order.
-    pub(crate) fn extend<'a>(&mut self, rows: impl IntoIterator<Item = TimeRow<'a>>, gap_ms: i64) {
-        self.extend_with(rows, gap_ms, None);
-    }
-
-    fn extend_with<'a>(
+    /// Add each call once. At an existing sweep boundary, return only the
+    /// part whose coverage and attribution belong to a later run.
+    pub(crate) fn extend<'a>(
         &mut self,
         rows: impl IntoIterator<Item = TimeRow<'a>>,
         gap_ms: i64,
         facts: Option<&[Interval]>,
-    ) {
+        through: Option<i64>,
+    ) -> Vec<ToolSpan> {
         let last_before = self.last;
         let mut clustered = Vec::new();
         let mut waiting = Vec::new();
@@ -335,6 +335,10 @@ impl Prefix {
         let mut last_message = None;
         for row in rows {
             let (m, tools) = match row {
+                TimeRow::Running(rest) => {
+                    intervals.extend_from_slice(rest);
+                    continue;
+                }
                 TimeRow::Message(message, tools) => (message, tools),
                 TimeRow::Untimed(rows) => {
                     self.untimed += rows.messages;
@@ -390,7 +394,11 @@ impl Prefix {
                     self.failure = Some((start, self.prompts));
                 }
                 match tool.time() {
-                    CallTime::Ran(a, b) => intervals.push((a, b, tool.key.clone())),
+                    CallTime::Ran(a, b) => {
+                        self.intervals += 1;
+                        self.tool_sum_ms += b - a;
+                        intervals.push((a, b, tool.key.clone()));
+                    }
                     untimed => {
                         self.tool_untimed += 1;
                         match untimed {
@@ -416,9 +424,17 @@ impl Prefix {
         if let Some(m) = last_message {
             self.ends = m.at.map(|_| (m.ends_with().to_owned(), m.id.clone()));
         }
-        let spans: Vec<(i64, i64)> = intervals.iter().map(|(a, b, _)| (*a, *b)).collect();
-        self.intervals += intervals.len() as i64;
-        self.tool_sum_ms += spans.iter().map(|(a, b)| b - a).sum::<i64>();
+        let mut running = Vec::new();
+        if let Some(at) = through {
+            intervals.retain_mut(|(start, end, tool)| {
+                if *end > at {
+                    running.push((at.max(*start), *end, tool.clone()));
+                    *end = at;
+                }
+                *start < *end
+            });
+        }
+        let spans: Vec<_> = intervals.iter().map(|(a, b, _)| (*a, *b)).collect();
         clustered.extend(spans.iter().copied());
         self.tool_union_ms += union_ms(spans);
         // A replay starts empty. Use the same disjoint runs for its
@@ -436,6 +452,7 @@ impl Prefix {
         if let Some((a, b)) = last_before.or(self.first).zip(self.last) {
             self.add_parties(split(a, b, &intervals, &waiting));
         }
+        running
     }
 
     /// No message was added.
