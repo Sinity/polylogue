@@ -119,78 +119,107 @@ fn models(own: &str) -> String {
 // including sessions without transcripts.
 const ORIGINS: &str = "SELECT pk,substr(id,1,instr(id,':')-1) AS value FROM session";
 
-/// Group the selection and the unit's defaults in one read transaction. A
-/// session outside both sets is a physical part of a logical session and
-/// counts for the logical session's root; a session the selection or the
-/// defaults hold (a root, or any session of a `physical:true` listing)
-/// counts for itself (docs/measures.md).
-pub(crate) fn query(options: &str) -> Result<String> {
-    let own = session_sql::own_messages("m", None);
-    let mut parts = vec![];
-    for family in families(options)? {
-        let sql = match family {
-            "origins" => ORIGINS.into(),
-            "models" => models(&own),
-            "repositories" => repositories(),
-            "tags" => tags_sql(),
-            "months" => "SELECT pk,pl_month(started_at) AS value FROM session".into(),
-            "ends_with" => format!(
-                "SELECT s.pk,{} AS value FROM session s",
-                session_sql::span("s", "ends_with")
-            ),
-            "roles" => format!(
-                "WITH source AS MATERIALIZED (SELECT s.pk, {} AS ready FROM session s)
+fn values(family: &str, own: &str) -> String {
+    match family {
+        "origins" => ORIGINS.into(),
+        "models" => models(own),
+        "repositories" => repositories(),
+        "tags" => tags_sql(),
+        "months" => "SELECT pk,pl_month(started_at) AS value FROM session".into(),
+        "ends_with" => format!(
+            "SELECT s.pk,{} AS value FROM session s",
+            session_sql::span("s", "ends_with")
+        ),
+        "roles" => format!(
+            "WITH source AS MATERIALIZED (SELECT s.pk, {} AS ready FROM session s)
                  SELECT s.pk,json_extract(v.value,'$[0]') AS value FROM source s
                    CROSS JOIN session_field_count v ON v.session_pk=s.pk
                    WHERE s.ready AND v.field IN ('own','own_undated')
                  UNION SELECT s.pk,m.role FROM source s
                    CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
                    WHERE NOT s.ready AND {own}",
-                session_sql::current("s", "values")
-            ),
-            "written_by" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,m.written_by AS value FROM message m WHERE {own}"
-            ),
-            "block_kinds" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,b.kind AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own}"
-            ),
-            "actions" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,t.action AS value FROM message m JOIN block b ON b.message_pk=m.pk JOIN tool_call t ON t.call_block_pk=b.pk WHERE {own} AND {}",
-                session_sql::counts_as_action("t")
-            ),
-            "flags" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,CASE WHEN b.kind='thinking' THEN 'thinking' WHEN b.kind='tool_call' THEN 'tool_call' ELSE 'attachment' END AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own} AND b.kind IN ('thinking','tool_call','image','file')"
-            ),
-            _ => unreachable!("checked family"),
-        };
-        parts.push(format!(
-            "SELECT '{family}' AS family,f.pk,CAST(f.value AS TEXT) AS value FROM ({sql}) f"
-        ));
+            session_sql::current("s", "values")
+        ),
+        "written_by" => format!(
+            "SELECT DISTINCT m.session_pk AS pk,m.written_by AS value FROM message m WHERE {own}"
+        ),
+        "block_kinds" => format!(
+            "SELECT DISTINCT m.session_pk AS pk,b.kind AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own}"
+        ),
+        "actions" => format!(
+            "SELECT DISTINCT m.session_pk AS pk,t.action AS value FROM message m JOIN block b ON b.message_pk=m.pk JOIN tool_call t ON t.call_block_pk=b.pk WHERE {own} AND {}",
+            session_sql::counts_as_action("t")
+        ),
+        "flags" => format!(
+            "SELECT DISTINCT m.session_pk AS pk,CASE WHEN b.kind='thinking' THEN 'thinking' WHEN b.kind='tool_call' THEN 'tool_call' ELSE 'attachment' END AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own} AND b.kind IN ('thinking','tool_call','image','file')"
+        ),
+        _ => unreachable!("checked family"),
     }
+}
+
+/// Group the selection and the unit's defaults in one read transaction. A
+/// session outside both sets is a physical part of a logical session and
+/// counts for the logical session's root; a session the selection or the
+/// defaults hold (a root, or any session of a `physical:true` listing)
+/// counts for itself (docs/measures.md).
+fn members(shared: bool) -> String {
     let root = crate::query::fields::logical_root("s");
-    // Resolve ancestry and both populations once across families. A lone sparse family (tags,
-    // for example) can instead drive the join from just its own matches.
-    let materialize = if parts.len() > 1 {
+    let materialize = if shared {
         "MATERIALIZED"
     } else {
         "NOT MATERIALIZED"
     };
-    Ok(format!(
+    format!(
         "WITH roots AS {materialize} (
            SELECT s.pk AS physical, CASE WHEN s.pk IN (SELECT pk FROM temp.measure_member)
                OR s.pk IN (SELECT pk FROM temp.measure_default) THEN s.pk ELSE {root} END AS owner
-           FROM session s),
-         members AS {materialize} (
+           FROM session s)
            SELECT r.physical,m.pk AS selected,d.pk AS population FROM roots r
            LEFT JOIN temp.measure_member m ON m.pk=r.owner
            LEFT JOIN temp.measure_default d ON d.pk=r.owner
-           WHERE m.pk IS NOT NULL OR d.pk IS NOT NULL)
-         SELECT f.family,f.value,count(DISTINCT r.selected) AS selected_count,
-                count(DISTINCT r.population) AS global_count
-         FROM ({}) f JOIN members r ON r.physical=f.pk
-         GROUP BY f.family,f.value",
-        parts.join(" UNION ALL ")
-    ))
+           WHERE m.pk IS NOT NULL OR d.pk IS NOT NULL"
+    )
+}
+
+/// The measurement savepoint owns the temporary table, including on a
+/// failed projection. A single sparse family can join from its own hits.
+pub(super) fn query(conn: &rusqlite::Connection, options: &str) -> Result<String> {
+    let families = families(options)?;
+    let (mut query, join) = if families.len() > 1 {
+        if !conn.table_exists(Some("temp"), "facet_member")? {
+            conn.execute_batch(
+                "CREATE TEMP TABLE facet_member(
+                physical INTEGER PRIMARY KEY, selected INTEGER, population INTEGER) STRICT",
+            )?;
+            conn.execute(
+                &format!("INSERT INTO temp.facet_member {}", members(true)),
+                [],
+            )?;
+        }
+        // Keep the family's covering scan outside the physical-key lookup.
+        (String::new(), "CROSS JOIN temp.facet_member")
+    } else {
+        (
+            format!("WITH members AS NOT MATERIALIZED ({}) ", members(false)),
+            "JOIN members",
+        )
+    };
+    // Finish each family before combining them. This avoids sorting a
+    // family label and a pair of session keys for the entire union.
+    let own = session_sql::own_messages("m", None);
+    let mut parts = Vec::new();
+    for family in families {
+        let sql = values(family, &own);
+        parts.push(format!(
+            "SELECT '{family}' AS family, CAST(f.value AS TEXT) AS value,
+               count(DISTINCT r.selected) AS selected_count,
+               count(DISTINCT r.population) AS global_count
+             FROM ({sql}) f {join} r ON r.physical=f.pk
+             GROUP BY CAST(f.value AS TEXT)"
+        ));
+    }
+    query.push_str(&parts.join(" UNION ALL "));
+    Ok(query)
 }
 
 #[derive(schemars::JsonSchema, Debug, Serialize)]

@@ -151,7 +151,7 @@ fn empty_selection_keeps_global_counts_and_unknowns() {
     assert_eq!(find(&rows, "origins", Some("codex"))["selected_count"], 0);
     assert_eq!(find(&rows, "repositories", None)["global_count"], 1);
     assert!(rows.iter().all(|r| r["lift"].is_null()));
-    assert!(query("unsupported").is_err());
+    assert!(query(reader.conn().unwrap(), "unsupported").is_err());
 }
 
 #[test]
@@ -340,6 +340,30 @@ fn model_and_role_facets_keep_authorship_branch_and_unknowns() {
     assert!(marked.iter().all(|row| !row["value"].is_null()));
 }
 
+// Reference the previous relational shape on the same facts. It combines
+// all ungrouped values before joining the two populations once.
+fn combined(families: &[&str]) -> String {
+    let own = session_sql::own_messages("m", None);
+    let parts: Vec<_> = families
+        .iter()
+        .map(|family| {
+            format!(
+                "SELECT '{family}' AS family,f.pk,CAST(f.value AS TEXT) AS value FROM ({}) f",
+                values(family, &own)
+            )
+        })
+        .collect();
+    format!(
+        "WITH members AS MATERIALIZED ({})
+         SELECT f.family,f.value,count(DISTINCT r.selected) AS selected_count,
+                count(DISTINCT r.population) AS global_count
+         FROM ({}) f JOIN members r ON r.physical=f.pk
+         GROUP BY f.family,f.value ORDER BY family,value",
+        members(true),
+        parts.join(" UNION ALL ")
+    )
+}
+
 #[test]
 fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
     use crate::fixture::writer::{link, prose};
@@ -371,20 +395,18 @@ fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
             all(&reader, &selection, "basic").0
         });
         in_population(&reader, &selection, |_| {
-            let sql = format!("{} ORDER BY family,value", query("basic")?);
-            // Keep ancestry shared in both plans. Only change how often
-            // the two membership tables are consulted.
-            let inline = sql.replace("members AS MATERIALIZED", "members AS NOT MATERIALIZED");
-            let run = |sql: &str| {
-                crate::fixture::steps(reader.conn().unwrap(), |_| reader.query(sql, &[]).unwrap())
-            };
-            let (before, per_value) = run(&inline);
-            let (after, per_session) = run(&sql);
+            let conn = reader.conn()?;
+            let old = combined(BASIC);
+            let (before, prior) = crate::fixture::steps(conn, |_| reader.query(&old, &[]).unwrap());
+            let (after, keyed) = crate::fixture::steps(conn, |_| {
+                let sql = format!("{} ORDER BY family,value", query(conn, "basic").unwrap());
+                reader.query(&sql, &[]).unwrap()
+            });
             eprintln!(
-                "{kind} basic facets {steps} VM steps, membership per value {per_value}, per session {per_session}"
+                "{kind} basic facets {steps} VM steps, combined {prior}, keyed incl preparation {keyed}"
             );
             assert_eq!(before, after);
-            assert!(per_session < per_value, "{per_session} vs {per_value}");
+            assert!(keyed < prior, "{keyed} vs {prior}");
             Ok(())
         });
         let mut separate = 0;
@@ -410,6 +432,60 @@ fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
         assert_eq!(origin["selected_count"], expected);
         assert_eq!(origin["global_count"], 1);
     }
+}
+
+#[test]
+fn facet_membership_ends_with_the_measurement_even_on_interruption() {
+    use crate::measure::{Page, Paging};
+    let mut f = WriterArchive::new();
+    f.write("a", crate::fixture::writer::prose("a", 0, 0, "root"));
+    f.note("tag", Some("one"), None, "session:claude-code:a");
+    let pool = f.reads().unwrap();
+    let mut reader = pool.reader().unwrap();
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&interrupt);
+    reader
+        .conn_mut()
+        .unwrap()
+        .progress_handler(1, Some(move || armed.swap(false, Ordering::Relaxed)))
+        .unwrap();
+    let conn = reader.conn().unwrap();
+    let has_members = || conn.table_exists(Some("temp"), "facet_member").unwrap();
+    let selection = "SELECT pk AS _pk FROM session";
+    in_population(&reader, selection, |scope| {
+        let tags = Paging::Facets.project(&reader, scope, Page::default(), "tags")?;
+        assert_eq!(find(&tags.rows, "tags", Some("one"))["selected_count"], 1);
+        assert!(!has_members());
+
+        let sql = query(conn, "basic")?;
+        assert!(has_members());
+        interrupt.store(true, Ordering::Relaxed);
+        let interrupted = reader.query(&sql, &[]);
+        assert!(!interrupt.load(Ordering::Relaxed));
+        assert!(interrupted.is_err());
+        Ok(())
+    });
+    assert!(!has_members());
+    let empty = "SELECT pk AS _pk FROM session WHERE 0";
+    in_population(&reader, empty, |scope| {
+        for options in ["basic", "deep"] {
+            let result = Paging::Facets.project(&reader, scope, Page::default(), options)?;
+            let expected = reader.query(&combined(&families(options)?), &[])?;
+            assert_eq!(result.rows, expected);
+            assert!(result.rows.iter().all(|row| row["selected_count"] == 0));
+        }
+        Ok(())
+    });
+    assert!(!has_members());
+    reader
+        .conn_mut()
+        .unwrap()
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
 }
 
 #[test]
