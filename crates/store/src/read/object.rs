@@ -80,11 +80,6 @@ impl Reader<'_> {
             }
             Reference::Run(id) => {
                 let (run, outcome) = self.recorded_run(id)?;
-                if outcome.as_ref().is_some_and(|outcome| &outcome.run != id) {
-                    return Err(StoreError::stored_data(
-                        "stored run completion names another run",
-                    ));
-                }
                 let Some(run) = run else {
                     return Err(if outcome.is_some() {
                         StoreError::ReferenceUnavailable {
@@ -102,11 +97,6 @@ impl Reader<'_> {
                     polylogue_model::query_objects::RunBinding::FixedRead { .. }
                 ) {
                     return Err(StoreError::NotFound(reference.to_string()));
-                }
-                if &run.id != id {
-                    return Err(StoreError::stored_data(
-                        "stored run beginning names another run",
-                    ));
                 }
                 crate::query_objects::validate_run(&run)?;
                 ObjectRecord::Run(Box::new(polylogue_model::query_objects::RecordedRun {

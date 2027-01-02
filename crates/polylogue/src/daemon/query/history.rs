@@ -150,11 +150,9 @@ pub(super) fn rerun(
         .get("run")
         .ok_or_else(|| Failure::stale_cursor("the cursor has no recorded execution"))?;
     let id = RunId::parse(id).map_err(Failure::internal)?;
-    let run = reader
-        .query_run(&id)?
-        .ok_or_else(|| Failure::stale_cursor("the original query run is unavailable"))?;
-    let outcome = reader
-        .query_run_outcome(&run.id)?
+    let (run, outcome) = reader.recorded_run(&id)?;
+    let run = run.ok_or_else(|| Failure::stale_cursor("the original query run is unavailable"))?;
+    let outcome = outcome
         .ok_or_else(|| Failure::stale_cursor("the original query run has no recorded outcome"))?;
     let (plan, options) = rerun_inputs(reader, &run, ask, current_options)?;
     Ok(ResumedQuery {
