@@ -657,7 +657,7 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "last_event_at",
                     Time,
-                    "when the latest live events happened",
+                    "time of the last recorded live event, including hooks",
                 )
                 => Rule::NONE.sql("{s}.live_last_at"),
             SessionsTodo = f(
@@ -782,7 +782,7 @@ macro_rules! polylogue_field_declarations {
                     "what Polylogue had seen by the time (asked of messages, blocks, tool calls, events and notes)",
                 )
                 => Rule::NONE.custom(custom::seen_by),
-            SessionsLastActive = f(Sessions, "last_active", Time, "last own message or event")
+            SessionsLastActive = f(Sessions, "last_active", Time, "latest recorded message time across the listed session")
                 => Rule::NONE.sql("{s}.last_active_at"),
             SessionsLogicalLastActive = f(Sessions, "logical_last_active", Time, "latest activity across the logical session, recorded on its root")
                 => Rule::NONE.sql("{s}.logical_active_at"),

@@ -149,6 +149,91 @@ fn st(s: &str, state: &str, until: Option<i64>) -> (String, String, Option<i64>)
 }
 
 #[test]
+fn recent_orders_untitled_conversations_by_message_time_even_with_later_hooks() {
+    use crate::test_daemon::archives::ids;
+    let mut w = WriterArchive::new();
+    for (name, minute) in [
+        ("a", 3),
+        ("z", 3),
+        ("backfill", 1),
+        ("working", 0),
+        ("waiting", 0),
+    ] {
+        w.write(name, vec![prompt(name, T0 + minute * MIN)]);
+    }
+    for name in ["undated-a", "undated-z"] {
+        let mut undated = prompt(name, T0);
+        undated.at = None;
+        undated.at_quality = polylogue_model::TimeQuality::Unknown;
+        undated.at_precision = None;
+        w.write(name, vec![undated]);
+    }
+    hooks(
+        &mut w,
+        &[
+            ("hooks-only", "user_prompt_submit", 9, json!({})),
+            ("backfill", "user_prompt_submit", 10, json!({})),
+            ("backfill", "stop", 11, json!({})),
+            ("working", "user_prompt_submit", 12, json!({})),
+            ("waiting", "user_prompt_submit", 13, json!({})),
+            (
+                "waiting",
+                "permission_request",
+                14,
+                json!({"tool_name":"Bash"}),
+            ),
+        ],
+    );
+    w.writer.summarize().unwrap();
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let request = |text| ask(text, T0 + 15 * MIN);
+    let list = |text| run(&reader, request(text)).unwrap();
+    let ordinary = list("sessions");
+    let recent = list("query:recent");
+    assert_eq!(recent["rows"], ordinary["rows"]);
+    let order = ids(&recent);
+    assert_eq!(
+        &order[..5],
+        [
+            "claude-code:z",
+            "claude-code:a",
+            "claude-code:backfill",
+            "claude-code:working",
+            "claude-code:waiting"
+        ]
+    );
+    assert_eq!(
+        &order[5..7],
+        ["claude-code:undated-z", "claude-code:undated-a"]
+    );
+    assert!(
+        recent["rows"].as_array().unwrap()[5..]
+            .iter()
+            .all(|row| row["last_active"].is_null())
+    );
+    assert!(
+        states(&w, 15)
+            .iter()
+            .any(|(id, state, _)| id == "hooks-only" && state == "working")
+    );
+    let mut paged = request("query:recent");
+    paged.page_size = Some(1);
+    let (pages, _) = super::every_page(&reader, paged);
+    assert_eq!(pages, ordinary["rows"].as_array().unwrap().as_slice());
+    assert!(
+        ids(&list("query:running"))
+            .iter()
+            .any(|id| id == "claude-code:working")
+    );
+    assert_eq!(ids(&list("query:waiting")), ["claude-code:waiting"]);
+    assert_eq!(
+        ids(&list("sessions | sort by last_event_at desc"))[0],
+        "claude-code:waiting"
+    );
+}
+
+#[test]
 fn live_state_follows_stored_lines_and_the_time() {
     // Live state on hook events alone (no process lines). Without
     // process lines, hook events hold for the live window and the

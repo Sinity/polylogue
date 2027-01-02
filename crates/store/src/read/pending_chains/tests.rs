@@ -385,6 +385,37 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     for per_page in [1, 2, 10] {
         assert_eq!(listed(&reader, &versions, per_page), all, "{per_page}");
     }
+    // Reconstruct each possible cut, including one before the return to
+    // b1 with its earlier clock, parser changes, and imports on either side.
+    drop(reader);
+    let index = Connection::open(fixture.archive.paths().index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    crate::source::attach(
+        &index,
+        fixture.archive.paths(),
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let last = crate::index::file::index_position(&index).unwrap().inputs;
+    for through in 0..=last {
+        index.execute_batch("DELETE FROM stored_chain").unwrap();
+        crate::stored_chains::take_in(&index, 0, through as i64).unwrap();
+        crate::meta_set(
+            &index,
+            crate::index::file::INPUTS_COMMIT,
+            through.to_string(),
+        )
+        .unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader
+                .pending_chains_for(&["b", &c, "a", &z, "missing", "b"], &versions)
+                .unwrap(),
+            all,
+            "followed through {through}/{last}"
+        );
+    }
+    let reader = pool.reader().unwrap();
     // Waiting at its stored length, and parsed to its end: nothing pending.
     let selected = reader.pending_chains_for(&["a", "a"], &versions).unwrap();
     assert_eq!(
@@ -393,6 +424,92 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
             .filter(|chain| chain.input == "a")
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn one_unfollowed_append_does_not_sort_the_chain_history() {
+    // Capture a long file, then append one byte without publishing that
+    // commit to the index. Split the prefix into one-byte revisions in
+    // place so only revision history grows, not paths or the parse state.
+    let mut fixture = WriterArchive::new();
+    const LENGTH: u64 = 100_000;
+    store(
+        &fixture,
+        "deep",
+        "native",
+        Change::First,
+        at(b"/deep", 1, None),
+        &vec![b'x'; LENGTH as usize],
+        LENGTH,
+    );
+    let index = Connection::open(fixture.archive.paths().index_db()).unwrap();
+    let prefix = crate::index::file::index_position(&index).unwrap().inputs;
+    let mut batch = step("deep", "native", "/deep", Default::default(), LENGTH, 0);
+    batch.observation = at(b"/deep", 1000, None);
+    fixture.commit_source(batch, b"x").unwrap();
+    // The writer can follow the append at any moment. Freeze it and
+    // restore the precise prefix, independent of which thread ran first.
+    fixture.writer.stop();
+    crate::meta_set(
+        &index,
+        crate::index::file::INPUTS_COMMIT,
+        prefix.to_string(),
+    )
+    .unwrap();
+    index
+        .execute(
+            "UPDATE stored_chain SET stored=?1 WHERE input='deep'",
+            [LENGTH],
+        )
+        .unwrap();
+    let db = Connection::open(fixture.archive.paths().inputs_db()).unwrap();
+    db.execute(
+        "UPDATE revision SET length=1 WHERE input='deep' AND kind='first'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO revision(input,number,kind,chain,length,seen_at,recorder,sequence,commit_number)
+         SELECT input, number+i-1, 'appended', chain, i, seen_at, recorder, 100+i, commit_number
+         FROM revision CROSS JOIN n WHERE input='deep' AND kind='first'",
+        [LENGTH],
+    ).unwrap();
+    drop(db);
+    let pool = fixture.reads().unwrap();
+    let measure = |lagging| {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let cut = crate::stored_chains::unfollowed(conn).unwrap();
+        if lagging {
+            let (after, last) = cut.unwrap();
+            assert_eq!(last, after + 1);
+        } else {
+            assert!(cut.is_none());
+        }
+        conn.pragma_update(None, "cache_size", -1024).unwrap();
+        crate::memory::take_temp_writes(conn);
+        let (rows, steps) = crate::fixture::steps(conn, |_| {
+            reader
+                .pending_chains_for(&["deep"], &versions(&["native"]))
+                .unwrap()
+        });
+        (rows, steps, crate::memory::take_temp_writes(conn))
+    };
+    let (tail, steps, spill) = measure(true);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].stored, LENGTH + 1);
+    // Taking in newest first invalidates the cut. Even with an empty
+    // chain table, the raw revision grouping must give the same answer.
+    crate::meta_set(&index, "inputs_taking_in", "2 1").unwrap();
+    index.execute_batch("DELETE FROM stored_chain").unwrap();
+    let (full, full_steps, full_spill) = measure(false);
+    eprintln!(
+        "one pending append over {LENGTH} revisions: tail {steps} VM / {spill} B temp, full {full_steps} VM / {full_spill} B temp"
+    );
+    assert_eq!(tail, full);
+    assert_eq!(spill, 0);
+    assert!(steps * 100 < full_steps, "tail {steps}, full {full_steps}");
 }
 
 fn history_work(revisions: usize) -> u64 {

@@ -200,7 +200,7 @@ fn an_empty_transfer_page_still_offers_the_accepted_calls() {
     ];
     let data =
         json!({"unit":"messages","columns":[],"rows":[],"offset":4,"count":9,"next":"different"});
-    let page = search("messages", &data, &links, &[], "", "").render(&maud::html! {});
+    let page = search("messages", &data, None, &links, &[], "", "").render(&maud::html! {});
     assert!(!page.contains("5–4"), "{page}");
     assert!(!page.contains("different"), "{page}");
     for (label, expected) in [

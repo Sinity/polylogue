@@ -15,13 +15,24 @@ pub fn listing(
     width: Option<usize>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    ordered_listing(data, color, width, &[], out)
+}
+
+/// A promoted hit retains the ordinal from the unmodified query page.
+pub fn ordered_listing(
+    data: &Value,
+    color: bool,
+    width: Option<usize>,
+    order: &[usize],
+    out: &mut dyn Write,
+) -> io::Result<()> {
     render_table(
         data,
         Format::Terminal,
         out,
         false,
         color,
-        RowLabels::Cli(width),
+        RowLabels::Cli(width, order),
         &[],
     )
 }
@@ -43,9 +54,9 @@ pub fn referenced(data: &Value, out: &mut dyn Write) -> io::Result<()> {
 
 /// What starts each row of a terminal table.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RowLabels {
+enum RowLabels<'a> {
     /// A width means this terminal remembers `@N`. Pipes use full references.
-    Cli(Option<usize>),
+    Cli(Option<usize>, &'a [usize]),
     /// The row's reference, where its cells do not already show it.
     References,
 }
@@ -139,7 +150,7 @@ fn render_table(
     out: &mut dyn Write,
     counted: bool,
     color: bool,
-    labels: RowLabels,
+    labels: RowLabels<'_>,
     shown_notes: &[String],
 ) -> io::Result<()> {
     let described: Vec<(String, &str)> = data["columns"]
@@ -195,7 +206,7 @@ fn render_table(
                 }
             })
             .collect();
-        if labels != RowLabels::Cli(None)
+        if !matches!(labels, RowLabels::Cli(None, _))
             && let Some(label) = data["short_references"][n].as_str()
             && let Some(session) = references.and_then(|refs| session_id(&refs[n]))
         {
@@ -216,11 +227,15 @@ fn render_table(
         if !rows.is_empty() {
             html(data, &columns, &cell_rows().collect::<Vec<_>>(), &rows, out)?;
         }
-    } else if let RowLabels::Cli(width) = labels {
+    } else if let RowLabels::Cli(width, order) = labels {
         let starts: Option<Vec<String>> = match width {
             Some(_) => references
                 .is_some_and(|refs| refs.iter().all(Value::is_string))
-                .then(|| (1..=rows.len()).map(|n| format!("@{n}")).collect()),
+                .then(|| {
+                    (0..rows.len())
+                        .map(|n| format!("@{}", order.get(n).copied().unwrap_or(n) + 1))
+                        .collect()
+                }),
             None => references
                 .and_then(|refs| refs.iter().map(|r| r.as_str().map(str::to_owned)).collect()),
         };
@@ -941,7 +956,7 @@ fn footer(
     out: &mut dyn Write,
     counted: bool,
     shown_notes: &[String],
-    labels: RowLabels,
+    labels: RowLabels<'_>,
 ) -> io::Result<()> {
     let mut lines = vec![];
     // How much was shown and the calls that page on are the answer's own

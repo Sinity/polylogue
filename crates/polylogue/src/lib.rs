@@ -3,6 +3,7 @@
 //! schema diff compares explicit local artifacts. A command that needs
 //! the daemon exits with code 6 when it is not running.
 
+mod actions;
 mod advisory;
 mod auth;
 mod brief;

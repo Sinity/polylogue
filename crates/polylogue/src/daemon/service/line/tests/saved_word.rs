@@ -14,14 +14,12 @@ fn listed(d: &TestDaemon, words: &[&str]) -> Value {
 }
 
 fn ids(listing: &Value) -> Vec<&str> {
-    let mut ids: Vec<&str> = listing["rows"]
+    listing["rows"]
         .as_array()
         .unwrap()
         .iter()
         .map(|row| row["id"].as_str().unwrap())
-        .collect();
-    ids.sort_unstable();
-    ids
+        .collect()
 }
 
 fn save(d: &TestDaemon, id: &str, selection: &str, name: &str) {
@@ -38,7 +36,8 @@ fn a_shipped_saved_name_is_its_saved_query() {
     // As a search, the word matches neither prompt; as the saved query it
     // lists every session, unranked.
     let recent = listed(&d, &["recent"]);
-    assert_eq!(ids(&recent), ["claude-code:s1", "claude-code:s2"]);
+    assert_eq!(ids(&recent), ["claude-code:s2", "claude-code:s1"]);
+    assert_eq!(recent["rows"], listed(&d, &["sessions"])["rows"]);
     assert_eq!(recent["ranked"], false);
     assert_eq!(recent["rows"], listed(&d, &["query:recent"])["rows"]);
     // `--` keeps a word from the command line's own rules, not the daemon's.

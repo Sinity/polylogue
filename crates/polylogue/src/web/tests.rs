@@ -158,7 +158,10 @@ fn assert_copy_command(html: &str, command: &str) {
         .expect("expected command has a selection");
     assert_eq!(
         actual,
-        format!("{options} --request-id {id} -- {selection}")
+        format!(
+            "polylogue --corpus CHOOSE{} --request-id {id} -- {selection}",
+            options.strip_prefix("polylogue").unwrap()
+        )
     );
     if html.contains("<code id=\"page-tool-call\">") {
         let call = code_contents(html, "page-tool-call");
@@ -203,8 +206,8 @@ fn command_request(command: &str) -> RunnableRequest {
         .split(|byte| *byte == 0)
         .map(|word| String::from_utf8(word.to_vec()).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(words[0], "polylogue");
-    let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
+    assert_eq!(&words[..3], ["polylogue", "--corpus", "CHOOSE"]);
+    let parsed = crate::cli::line::parse(&words[3..], false).unwrap();
     parsed.sent().unwrap()
 }
 

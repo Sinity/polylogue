@@ -29,7 +29,12 @@ fn wrote(d: &TestDaemon, request: Call) -> (AssertQueryOutcome, String) {
             .clone(),
     )
     .unwrap();
-    let printed = crate::print::line(&line, command_surface::TextStyle::Plain);
+    let printed = crate::print::line_at(
+        &line,
+        command_surface::TextStyle::Plain,
+        command_surface::Via::Cli,
+        crate::actions::Target::Archive("/sandbox"),
+    );
     let LineAnswer::Steps(mut steps) = line else {
         panic!("expected steps")
     };

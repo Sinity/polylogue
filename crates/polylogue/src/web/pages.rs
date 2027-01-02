@@ -89,7 +89,7 @@ pub fn error_page(kind: &str, message: &str) -> Page {
     layout(
         kind,
         "",
-        "polylogue status",
+        "polylogue --corpus CHOOSE status",
         &format!(
             "<div class=\"error\" role=\"alert\"><h1>{}</h1><p>{}</p></div>",
             esc(kind),
@@ -104,8 +104,8 @@ pub fn auth() -> Page {
     layout(
         "Sign in",
         "",
-        "polylogue web",
-        "<div class=\"auth\" id=\"auth\"><p>Sign-in is needed. The daemon may have restarted. Run <code>polylogue web</code> again to sign in and return to your page.</p></div><script type=\"module\" src=\"/assets/auth.js\"></script>",
+        "polylogue --corpus CHOOSE web",
+        "<div class=\"auth\" id=\"auth\"><p>Sign-in is needed. The daemon may have restarted. Run <code>polylogue --corpus CHOOSE web</code> again to sign in and return to your page.</p></div><script type=\"module\" src=\"/assets/auth.js\"></script>",
     )
 }
 
@@ -163,7 +163,7 @@ fn follow(
     request: &command_surface::RunnableRequest,
     label: &str,
 ) -> maud::Markup {
-    let cli = crate::protocol::person_line(request);
+    let cli = super::browser_command(request);
     maud::html! {
         @match polylogue_render::ready::reader_url(table, request) {
             Ok(url) => { a class="follow" href=(url) { (label) } " " code { (cli) } },

@@ -45,7 +45,7 @@ pub(super) async fn page(
         whole(&web, &lifetime, &request)
     );
     let root = &web.daemon.archive.root;
-    let cli = crate::protocol::person_line(&request);
+    let cli = super::browser_command(&request);
     let query = request.arguments["selection"].as_str().unwrap_or_default();
     let (usual, chosen) = match usual {
         Ok(usual) => usual,

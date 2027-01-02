@@ -116,7 +116,7 @@ pub(crate) struct StepDone {
     pub answer: Answer<StepAnswer>,
     /// A standalone step may resolve named references on its own pinned read.
     pub named: Option<crate::protocol::line::ResolvedRows>,
-    pub undo: Vec<String>,
+    pub undo: Vec<command_surface::RunnableRequest>,
     pub position: Option<polylogue_store::archive::writer::Position>,
 }
 
@@ -281,23 +281,16 @@ pub(crate) fn committed_step(
     });
     let mut done = StepDone::from(answer).checked()?;
     done.position = position;
-    let via = if call.caller.channel() == polylogue_model::authorship::Channel::Mcp {
-        command_surface::Via::Mcp
-    } else {
-        command_surface::Via::Cli
-    };
-    done.undo.extend(undo_line(call.request_id, &written, via)?);
+    done.undo.extend(undo_request(call.request_id, &written)?);
     Ok(done)
 }
 
-/// The call that withdraws exactly the revisions this write created, as
-/// the surface of `via` writes it: a tool call for a model over MCP, a
-/// command line elsewhere.
-pub(crate) fn undo_line(
+/// The writer knows which revisions committed. Only the invoking client
+/// knows the archive selector and the syntax in which to offer the action.
+fn undo_request(
     request_id: &str,
     committed: &[Reference],
-    via: command_surface::Via,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<command_surface::RunnableRequest>, Failure> {
     let rows = match committed {
         [] => return Ok(None),
         [one] => crate::protocol::line::Rows {
@@ -317,23 +310,7 @@ pub(crate) fn undo_line(
         serde_json::to_value(rows).map_err(Failure::internal)?,
         format!("{request_id}-undo"),
     );
-    polylogue_render::commands::follow_up(crate::commands::declarations(), via, &request)
-        .map(Some)
-        .map_err(|mut error| {
-            error.message = format!(
-                "the write committed, but its undo call could not be written: {}",
-                error.message
-            );
-            error.hint = Some(format!(
-                "written revisions: {}",
-                committed
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            Failure::from(error)
-        })
+    Ok(Some(request))
 }
 
 /// The sessions among the rows, refusing any other row.

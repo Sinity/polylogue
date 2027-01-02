@@ -149,7 +149,7 @@ Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`
 |---|---|
 | `running` | `sessions where running:true \| sort by live_rank, last_event_at desc` |
 | `waiting` | `sessions where waiting:true \| sort by live_since` (a permission request, a question, or a held web-chat turn) |
-| `recent` | `sessions \| sort by last_event_at desc` |
+| `recent` | `sessions \| sort by last_active desc` |
 | `unfinished` | `sessions where repo:here ends_open:true \| sort by last_event_at desc` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome) |
 | `notices` | `deliveries where sender:notice \| sort by at desc` |
 | `review` | `annotations where NOT author:operator judged:unknown \| sort by at desc` |
@@ -157,6 +157,10 @@ Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`
 | `triage` | `sessions where triage_score > 0 \| sort by triage_score desc` |
 | `saved` | `queries where name:* \| sort by saved_at desc` |
 | `open` | `annotations where kind:(question|goal|problem) open:true` (open questions, goals and problems) |
+
+The built-in `recent` follows the ordinary `sessions` listing. Home, `recent pick` and the CLI and MCP listings use the same named query. The latest known message time across a logical conversation determines `last_active`, including work in its forks and continuations. Equal times use descending session ID. Undated rows come last. Importing old history, receiving a hook or lacking a title does not make a conversation newer.
+
+Use `running` and `waiting` for current state, `unfinished` for open work here and `sessions | sort by last_event_at desc` for live event order. Use `sessions where source:missing` to include only sessions without a stored transcript. A saved definition of `recent` still takes precedence. Saved dependencies and kept results retain the definitions they used.
 
 `recent` and `unfinished` are the default selection of `read` and `resume` with no selection ([interfaces.md](interfaces.md#a-verb-with-no-selection)).
 

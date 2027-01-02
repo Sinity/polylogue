@@ -209,11 +209,11 @@ pub(crate) fn parser_versions_at(
     ))
 }
 
-/// The commits whose chains a count over `conn` adds to the totals: those
+/// The commits whose chains a reader adds to the indexed facts: those
 /// after the index's position. `None` while the totals leave more out than
 /// that: the index is taking in the archive's commits from the newest, or
 /// refilling the group these tables belong to.
-fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
+pub(crate) fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
     let Some(after) = followed(conn)? else {
         return Ok(None);
     };
@@ -257,11 +257,6 @@ pub(crate) fn visit_imports(
     Ok(true)
 }
 
-/// Whether stored_chain covers all capture commits visible in this read.
-pub(crate) fn current(conn: &Connection) -> Result<bool> {
-    Ok(unfollowed(conn)?.is_some_and(|(after, last)| after >= last))
-}
-
 /// A stored input always has a revision. With no unfinished chains,
 /// every input belongs to an import. Only use the totals when they
 /// include the entire capture history visible to the reader.
@@ -269,7 +264,7 @@ pub(crate) fn imports_only(conn: &Connection) -> Result<bool> {
     Ok(conn.scalar::<bool>(
         "SELECT NOT EXISTS(SELECT 1 FROM chain_total WHERE finished=0 AND chains>0)",
         [],
-    )? && current(conn)?)
+    )? && unfollowed(conn)?.is_some_and(|(after, last)| after >= last))
 }
 
 /// Every stored file's state by origin, judged against `contracts`, in

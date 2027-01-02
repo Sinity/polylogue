@@ -316,9 +316,18 @@ fn mcp_step_failure_keeps_undo_and_skipped_steps() {
         answer.value().unwrap()["reply"]["steps"][2]["outcome"]["status"],
         "not_run"
     );
-    let undo = r"polylogue --request-id step-failure-1-undo -- 'annotation:step-failure-1@step-failure-1' withdraw";
     let reports = &answer.value().unwrap()["reply"]["steps"];
-    assert_eq!(reports[0]["outcome"]["undo"], json!([undo]));
+    let actions = reports[0]["outcome"]["undo"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    let undo = actions[0].as_str().unwrap();
+    let request: Value =
+        serde_json::from_str(undo.strip_prefix("polylogue_write ").unwrap()).unwrap();
+    assert_eq!(
+        request,
+        json!({"operation":"rows","request_id":"step-failure-1-undo","arguments":{
+            "selection":"annotation:step-failure-1@step-failure-1","steps":[{"verb":"withdraw"}]
+        }})
+    );
     assert_eq!(reports[1]["outcome"]["error"]["kind"], "bad_request");
     assert_eq!(reports[1]["request_id"], "step-failure-2");
     assert!(text.contains(&format!("undo: {undo}")), "{text}");
@@ -593,6 +602,14 @@ fn mcp_selection_of_a_saved_name_is_its_saved_query() {
     assert_eq!(listing["rows"][0]["id"], "claude-code:s1");
     assert_eq!(listing["count"], 1);
     assert_eq!(listing["ranked"], false);
+    let (text, ordinary, failed) = invoke(
+        archive,
+        ToolAccess::Read,
+        json!({"arguments":{"selection":"sessions"}}),
+    );
+    assert!(!failed, "{text}");
+    assert_eq!(listing["rows"], ordinary.value().unwrap()["reply"]["rows"]);
+    assert!(listing["rows"][0].get("last_active").is_some());
     // `waiting` is also a field, which the query language refuses bare.
     let (text, answer, failed) = invoke(
         archive,
@@ -674,4 +691,49 @@ fn portable_mcp_image_attachment_returns_image_content() {
                 && block["data"] == png),
         "{reply}"
     );
+}
+
+#[test]
+fn discovery_opens_an_exact_decision_while_machine_rows_stay_exact() {
+    let d = test_daemon::start("a neutral prompt");
+    let paths = d.daemon.archive.paths();
+    let (text, _, failed) = invoke(
+        paths,
+        ToolAccess::Write,
+        json!({"arguments":{
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"note","as":"decision","text":"Use mangoarrival on Friday"}]
+        }}),
+    );
+    assert!(!failed, "{text}");
+    let (text, answer, failed) = invoke(
+        paths,
+        ToolAccess::Read,
+        json!({"arguments":{"selection":"mangoarrival"}}),
+    );
+    assert!(!failed, "{text}");
+    let hit = &answer.value().unwrap()["reply"]["authored"][0];
+    let exact = hit["reference"].as_str().unwrap();
+    assert!(
+        text.contains("Friday") && text.contains(exact) && exact.contains('@'),
+        "{text}"
+    );
+    let (opened, _, failed) = invoke(
+        paths,
+        ToolAccess::Read,
+        json!({"arguments":{
+            "selection":exact,"steps":[{"verb":"read"}]
+        }}),
+    );
+    assert!(!failed && opened.contains("Friday"), "{opened}");
+    for request in [
+        json!({"format":"json","arguments":{"selection":"mangoarrival"}}),
+        json!({"arguments":{"selection":"mangoarrival","page_size":1}}),
+        json!({"arguments":{"selection":"mangoarrival","fields":["id"]}}),
+    ] {
+        let (_, exact, _) = invoke(paths, ToolAccess::Read, request);
+        let value = exact.value().unwrap();
+        assert_eq!(value["kind"], "listing");
+        assert_eq!(value["reply"]["rows"], json!([]));
+    }
 }

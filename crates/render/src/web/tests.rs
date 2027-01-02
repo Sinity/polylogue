@@ -109,7 +109,7 @@ fn typed_page_shares_the_frame_and_says_what_is_missing() {
     assert!(output.contains("role=\"status\">strip words<"), "{output}");
     assert!(output.contains("data-state=\"behind\""));
     assert!(output.contains("3 texts are not in the search index yet"));
-    assert!(output.contains("polylogue read --request"));
+    assert!(output.contains("polylogue --corpus CHOOSE read --request"));
     assert!(output.contains("Read view"));
 }
 #[test]
@@ -309,8 +309,8 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
         .split(|byte| *byte == 0)
         .map(|word| String::from_utf8(word.to_vec()).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(words[0], "polylogue");
-    let parsed = table.parse_cli(&words[1..], "unused").unwrap();
+    assert_eq!(&words[..3], ["polylogue", "--corpus", "CHOOSE"]);
+    let parsed = table.parse_cli(&words[3..], "unused").unwrap();
     assert_eq!(parsed.request, request);
     // The MCP call beside it is the tool's name and arguments that parse
     // back to the same request.

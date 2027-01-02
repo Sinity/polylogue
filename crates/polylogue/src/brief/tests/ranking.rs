@@ -45,7 +45,7 @@ pub(super) fn fused(brief: &BriefContext<'_, '_>, lists: &[List]) -> Vec<String>
             }
         }
     }
-    let answer = crate::daemon::query::recall_page(
+    let answer = crate::daemon::query::candidate_page(
         brief.reader,
         crate::daemon::query::QueryRequest {
             page_size: Some(20),
@@ -189,7 +189,7 @@ fn complete_lists_keep_the_direct_order_and_spend_less_work() {
             let brief = context_of(&reader, &context);
             if separate {
                 for list in &lists {
-                    crate::daemon::query::recall_page(
+                    crate::daemon::query::candidate_page(
                         &reader,
                         crate::daemon::query::QueryRequest {
                             page_size: Some(super::super::search::lists::BEST_OF_EACH as u64),

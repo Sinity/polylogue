@@ -42,7 +42,11 @@ fn tour_commands_run_again_as_new_requests() {
 fn tour_printer_preserves_literal_selection_and_note_words() {
     // A command name can be a literal selection. A dash can be literal note
     // text even though the CLI normally treats it as a request to read stdin.
-    for text in ["-", "Use 'chrono' for date parsing."] {
+    for text in [
+        "-",
+        "Use 'chrono' for date parsing.",
+        "it's | polylogue data",
+    ] {
         assert_shell_round_trip(&RunnableRequest::new(
             "rows",
             json!({"selection": "status", "steps": [{"verb": "note", "as": "decision", "text": text}]}),

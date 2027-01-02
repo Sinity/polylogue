@@ -376,16 +376,16 @@ fn prepare<'read, 'pool>(
 enum Purpose {
     Listing(Option<usize>),
     Preview(u64),
-    Recall,
+    Candidates,
 }
 
-/// Recall reads the messages themselves and cuts its own passages. Only
-/// tool-output hits need excerpts, which recall requests by message.
-pub(crate) fn recall_page(
+/// Recall and discovery supply their own passages. They need neither
+/// listing snippets nor counts of which condition emptied a candidate set.
+pub(crate) fn candidate_page(
     reader: &Reader<'_>,
     ask: QueryRequest<'_>,
 ) -> Result<QueryAnswer, Failure> {
-    Ok(prepare_internal(reader, ask, Purpose::Recall)?.answer)
+    Ok(prepare_internal(reader, ask, Purpose::Candidates)?.answer)
 }
 
 fn prepare_internal<'read, 'pool>(
@@ -525,7 +525,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     opts.random_seed = Some(seed);
     let (plan, mut program, mut prepared_context) =
         reader.prepare_plan_selection(plan, &opts)?.into_execution();
-    if matches!(purpose, Purpose::Recall) {
+    if matches!(purpose, Purpose::Candidates) {
         program.snippet_terms.clear();
     }
     if fixed.is_some() {
@@ -648,7 +648,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             fixed.is_none() && matches!(answer.value, crate::protocol::query::Answer::Rows(_));
         let why = listed && ask.why;
         let empty = listed
-            && !matches!(purpose, Purpose::Recall)
+            && !matches!(purpose, Purpose::Candidates)
             && ask.cursor.is_none()
             && answer.value.is_empty();
         let explanations = (why || empty)

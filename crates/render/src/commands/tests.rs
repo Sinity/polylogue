@@ -1,24 +1,16 @@
-use super::naming;
+use super::{Target, line};
 
 #[test]
-fn a_command_names_its_corpus_and_quoted_text_stays() {
-    for (line, expected) in [
-        ("polylogue sessions", "polylogue --corpus lab sessions"),
-        ("polylogue", "polylogue --corpus lab"),
-        (
-            "printf '%s\\n' 'a | polylogue b' | polylogue --request-id r - read",
-            "printf '%s\\n' 'a | polylogue b' | polylogue --corpus lab --request-id r - read",
-        ),
-        (
-            "polylogue 'it'\\''s | polylogue x' polylogue",
-            "polylogue --corpus lab 'it'\\''s | polylogue x' polylogue",
-        ),
-        ("polylogue-other x", "polylogue-other x"),
-    ] {
-        assert_eq!(naming(line, "--corpus", "lab"), expected);
-    }
+fn shell_line_keeps_selectors_and_literal_arguments_separate() {
+    let archive = Target::Archive("/a reader's | polylogue archive".into());
+    let corpus = Target::Corpus("lab".into());
+    assert_eq!(line(None, ["sessions"]), "polylogue sessions");
     assert_eq!(
-        naming("polylogue sessions", "--corpus", "/data/my lab"),
-        "polylogue --corpus '/data/my lab' sessions"
+        line(Some(&corpus), ["--", "polylogue", "|", ""]),
+        "polylogue --corpus lab -- polylogue '|' ''"
+    );
+    assert_eq!(
+        line(Some(&archive), ["--", "it's | polylogue data"]),
+        r"polylogue --archive '/a reader'\''s | polylogue archive' -- 'it'\''s | polylogue data'"
     );
 }

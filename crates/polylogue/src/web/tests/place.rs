@@ -114,6 +114,18 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
     rt().block_on(async {
         let home = page(&r, "/").await;
         assert_eq!(rows(&home).len(), 30, "{home}");
+        let sessions = page(&r, "/search?q=sessions&page_size=30").await;
+        let conversation_links = |html: &str| {
+            rows(html)
+                .into_iter()
+                .flat_map(session_hrefs)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let shown = conversation_links(&home);
+        assert_eq!(shown.len(), 30);
+        assert_eq!(shown, conversation_links(&sessions));
+        assert!(home.contains("last_active"), "{home}");
         let next = link(&home, "Next").expect("Home continues");
         let request = linked_request(&next);
         assert_eq!(
@@ -352,7 +364,7 @@ fn a_read_stopped_by_its_deadline_offers_the_rerun_as_a_link() {
         uuid::Uuid::parse_str(request_id).expect("generated request ID is a UUID");
         assert!(
             body.contains(&format!(
-                "<code>polylogue --request-id {request_id} --deadline none -- messages</code>"
+                "<code>polylogue --corpus CHOOSE --request-id {request_id} --deadline none -- messages</code>"
             )),
             "{body}"
         );

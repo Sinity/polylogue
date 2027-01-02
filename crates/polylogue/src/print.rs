@@ -168,6 +168,9 @@ pub(crate) fn read(page: &polylogue_model::read::ReadPage, via: command_surface:
     text
 }
 
+mod discovery;
+pub(crate) use discovery::{DiscoveryView, discovery};
+
 /// A line: its listing, or each step's reply in order with the failed and
 /// skipped steps named, then the lines that take its writes back.
 pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
@@ -179,9 +182,37 @@ pub(crate) fn line_for(
     style: TextStyle,
     via: command_surface::Via,
 ) -> String {
+    let target = if via == command_surface::Via::Mcp {
+        crate::actions::Target::Mcp
+    } else {
+        crate::actions::Target::Unbound
+    };
+    line_at(answer, style, via, target)
+}
+
+pub(crate) fn local_line(
+    client: &crate::config::Client,
+    answer: &protocol::line::LineAnswer,
+    style: TextStyle,
+) -> String {
+    line_at(
+        answer,
+        style,
+        command_surface::Via::Cli,
+        crate::actions::Target::local(client),
+    )
+}
+
+pub(crate) fn line_at(
+    answer: &protocol::line::LineAnswer,
+    style: TextStyle,
+    via: command_surface::Via,
+    target: crate::actions::Target<'_>,
+) -> String {
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
         LineAnswer::Listing(found) => return query_for(found, style, via),
+        LineAnswer::Discovery(found) => return discovery(found, DiscoveryView::References),
         LineAnswer::Explained(explanation) => return explained(explanation, style),
         LineAnswer::Steps(steps) => &steps.steps,
     };
@@ -213,9 +244,13 @@ pub(crate) fn line_for(
             }
         }
     }
-    for line in undo {
-        writeln!(out, "undo: {}", polylogue_render::terminal::escape(line))
-            .expect("writing to a String");
+    for request in undo {
+        writeln!(
+            out,
+            "undo: {}",
+            polylogue_render::terminal::escape(&target.render(request))
+        )
+        .expect("writing to a String");
     }
     out
 }
@@ -725,20 +760,17 @@ fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> 
     out
 }
 
-/// A `polylogue` command line holding `words`, as a shell would run it.
-pub(crate) fn shell_line(words: &[String]) -> String {
-    let line = std::iter::once("polylogue".to_owned())
-        .chain(words.iter().map(|word| polylogue_render::shell_quote(word)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    polylogue_render::commands::in_this_archive(line)
-}
-
 /// A command line as a shell would run it, in its directory.
 pub(crate) fn command_line(command: &crate::resume::Command) -> String {
-    let mut words = vec![shell_quote(&command.program)];
-    words.extend(command.args.iter().map(|arg| shell_quote(arg)));
-    let line = polylogue_render::commands::in_this_archive(words.join(" "));
+    let line = if command.program == "polylogue" {
+        polylogue_render::commands::shell_line(&command.args)
+    } else {
+        std::iter::once(&command.program)
+            .chain(&command.args)
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     match &command.cwd {
         Some(dir) => format!("cd {} && {line}", shell_quote(dir)),
         None => line,

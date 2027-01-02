@@ -213,10 +213,9 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
     }
     if step.watch && step.name.is_none() {
         let query = selection.question().unwrap_or_else(|| "QUERY".into());
-        let line =
-            crate::print::shell_line(&[query, "save".into(), "NAME".into(), "--watch".into()]);
         return Err(Failure::bad_request(format!(
-            "a watch needs a name: {line}"
+            "a watch needs a name. In the same archive, use {} save NAME --watch",
+            polylogue_render::shell_quote(&query)
         )));
     }
     if step.denominator.is_some() && step.name.is_none() {

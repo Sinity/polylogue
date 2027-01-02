@@ -188,7 +188,11 @@ fn edit(
         ..
     } = outcome(&line)?
     else {
-        return Err(crate::print::line(&line, command_surface::TextStyle::Plain));
+        return Err(crate::print::local_line(
+            client,
+            &line,
+            command_surface::TextStyle::Plain,
+        ));
     };
     if page.document.footer.next.is_some() {
         return Err("incomplete working copy; select a narrower set of notes".into());
@@ -248,7 +252,7 @@ fn edit(
             let reply = exchange(&daemon, &req)?;
             print!(
                 "{}",
-                crate::print::line(&reply, command_surface::TextStyle::Plain)
+                crate::print::local_line(client, &reply, command_surface::TextStyle::Plain)
             );
             match outcome(&reply)? {
                 StepOutcome::Done {

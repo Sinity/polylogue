@@ -384,9 +384,20 @@ impl Pages {
         let (_, value) = self.call(ToolAccess::Write, request, selection, step);
         let undo = value["reply"]["steps"][0]["outcome"]["undo"][0]
             .as_str()
-            .unwrap_or_else(|| panic!("{request} wrote nothing: {value}"))
-            .to_owned();
-        undo.split('\'')
+            .unwrap_or_else(|| panic!("{request} wrote nothing: {value}"));
+        let undo: Value =
+            serde_json::from_str(undo.strip_prefix("polylogue_write ").unwrap()).unwrap();
+        let args = &undo["arguments"];
+        args["selection"]
+            .as_str()
+            .into_iter()
+            .chain(
+                args["references"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|reference| reference.as_str().unwrap()),
+            )
             .filter_map(|word| word.strip_prefix("annotation:"))
             .map(|reference| reference.split('@').next().unwrap().to_owned())
             .collect()

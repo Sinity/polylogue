@@ -528,7 +528,10 @@ rules for what is pending and how sources are read.
   state in the index differs from what the archive says of it
   ([Parses](#parses)). At startup the index uses counts by parser version
   and chain state to identify which chains still need work. As new commits
-  arrive it checks the inputs they touched. When the counts cover the full
+  arrive it checks the inputs they touched. If capture is a few commits
+  ahead, the reader combines the indexed chain lengths with revisions in
+  that gap. During a refill or a large backlog it groups the selected
+  inputs’ revisions directly. When the counts cover the full
   input history, they also let a [parser upgrade](archive.md#parser-versions)
   skip versions absent from the archive. During a refill or while commits
   remain unaccounted for, the upgrade checks the individual parses.
