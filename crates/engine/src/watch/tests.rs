@@ -18,7 +18,9 @@ fn missing_roots_advance_without_watching_unrelated_subtrees_or_reads() {
     fs::create_dir_all(&spool).unwrap();
     rx.recv_timeout(Duration::from_secs(10)).expect("a wake-up");
     roots.take();
-    roots.refresh(&config, &Default::default()).unwrap();
+    roots
+        .refresh(&config, &Default::default(), &mut BTreeSet::new())
+        .unwrap();
     let provider = spool.join("synthetic");
     fs::create_dir_all(&provider).unwrap();
     fs::write(provider.join("capture.json"), "{}").unwrap();
@@ -65,7 +67,9 @@ fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not()
     let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     let root = roots.active.keys().next().cloned().expect("a watched root");
     roots.take();
-    roots.refresh(&config, &Default::default()).unwrap();
+    roots
+        .refresh(&config, &Default::default(), &mut BTreeSet::new())
+        .unwrap();
     assert!(!roots.retry);
     let unrelated = notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::File))
         .add_path(root.join("child"));
@@ -138,13 +142,13 @@ fn refresh_ends_while_a_source_directory_keeps_coming_and_going() {
             }
         })
     });
-    let settled = roots.refresh(&config, &stop).unwrap();
+    let settled = roots.refresh(&config, &stop, &mut BTreeSet::new()).unwrap();
     assert!(!settled, "the directories never settled");
     assert_eq!(looks.load(Ordering::Relaxed), LOOKS);
     // The next refresh watches afresh, and settles once the directory
     // stays.
     roots.watched = None;
-    assert!(roots.refresh(&config, &stop).unwrap());
+    assert!(roots.refresh(&config, &stop, &mut BTreeSet::new()).unwrap());
     // After a stop it does not look.
     fs::remove_dir_all(spool.parent().unwrap()).unwrap();
     stop.cancel();
@@ -155,7 +159,7 @@ fn refresh_ends_while_a_source_directory_keeps_coming_and_going() {
             looks.fetch_add(1, Ordering::Relaxed);
         })
     });
-    assert!(!roots.refresh(&config, &stop).unwrap());
+    assert!(!roots.refresh(&config, &stop, &mut BTreeSet::new()).unwrap());
     assert_eq!(looks_made.load(Ordering::Relaxed), 0);
 }
 
@@ -279,6 +283,12 @@ fn browser_file_shares_capture_watch_but_is_only_a_side_file() {
 
 #[test]
 fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() {
+    for notified in [false, true] {
+        recover_watch(notified);
+    }
+}
+
+fn recover_watch(notified: bool) {
     let home = polylogue_testkit::ClaudeHome::new();
     let failed = home.home.join(".claude");
     let working = home.home.join(".codex");
@@ -295,7 +305,9 @@ fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() 
     fs::rename(&failed, &away).unwrap();
     let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     let wanted = BTreeMap::from([(failed.clone(), true), (working.clone(), true)]);
-    roots.install(wanted, &config).unwrap();
+    roots
+        .install(wanted, &config, &mut BTreeSet::new())
+        .unwrap();
     assert!(roots.missing.next().is_some());
     engine.capture.watcher = Some(roots);
     let mut report = crate::Report::default();
@@ -335,10 +347,27 @@ fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() 
         &polylogue_testkit::claude_user("u", "gap", "during outage"),
     );
     // Refreshing after an unrelated write cannot short-circuit backoff.
-    assert!(roots.refresh(&config, &Default::default()).unwrap());
+    assert!(
+        roots
+            .refresh(&config, &Default::default(), &mut BTreeSet::new())
+            .unwrap()
+    );
     assert_eq!(roots.missing.times(&failed), 1);
     assert!(!roots.take().paths.contains(&failed));
-    roots.missing.due_now();
+    if notified {
+        // A parent can report the failed root itself before the timer.
+        // The failed install stays visible until refresh actually succeeds.
+        roots
+            .changes
+            .locked()
+            .record(Ok(notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
+            ))
+            .add_path(failed.clone())));
+        assert!(roots.missing.waits(&failed, Instant::now()));
+    } else {
+        roots.missing.due_now();
+    }
     engine
         .drive(&mut report, None, crate::Engine::quiet)
         .unwrap();
@@ -349,7 +378,11 @@ fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() 
 
     let roots = engine.capture.watcher.as_mut().unwrap();
     assert!(roots.missing.is_empty());
-    assert!(roots.refresh(&config, &Default::default()).unwrap());
+    assert!(
+        roots
+            .refresh(&config, &Default::default(), &mut BTreeSet::new())
+            .unwrap()
+    );
     assert!(!roots.take().paths.contains(&failed));
     let live = failed.join("after");
     fs::write(&live, "watched again").unwrap();
