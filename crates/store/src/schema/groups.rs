@@ -90,6 +90,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/summary/0002-session_url.sql"),
             include_str!("index/summary/0003-split_publication.sql"),
             include_str!("index/summary/0004-independent-rules.sql"),
+            include_str!("index/summary/0005-message-impact.sql"),
         ],
         rule: SUMMARY_TABLES_VERSION,
         depends_on: &["parse"],

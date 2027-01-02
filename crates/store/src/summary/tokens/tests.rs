@@ -250,7 +250,16 @@ fn events_after_the_messages_do_not_regroup_responses() {
             },
         )
         .unwrap();
-    crate::summary::mark(&db, pk, &event, None).unwrap();
+    crate::summary::mark(
+        &db,
+        pk,
+        &crate::summary::Impact {
+            from: event,
+            message_from: None,
+        },
+        None,
+    )
+    .unwrap();
     let prepare = || {
         Prepared::at(&db, pk, Allowance::Whole(16), &VERSIONS)
             .unwrap()
@@ -264,7 +273,7 @@ fn events_after_the_messages_do_not_regroup_responses() {
             conn: &db,
             end_states: Some(&cache),
         };
-        let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let seeded = driver.session(pk, &Key::start()).unwrap();
         if let Some(version) = published {
             cache
                 .lock()
@@ -280,16 +289,17 @@ fn events_after_the_messages_do_not_regroup_responses() {
                 .tokens
         })
     };
-    let (fresh, full) = measure(fold.clone(), None);
+    let mut upgraded = fold.clone();
+    upgraded.stamps.push(super::SUMMARY.name);
+    let (fresh, full) = measure(upgraded.clone(), None);
     assert!(fresh.is_some());
     let (retained, fast) = measure(fold.clone(), Some(commit));
     assert!(retained.is_none());
     eprintln!("event-only token fold {full} -> {fast} VM steps");
     assert!(fast * 2 < full);
-    let mut upgraded = fold.clone();
-    upgraded.stamps.push(super::SUMMARY.name);
     assert_eq!(measure(upgraded, Some(commit)).0, fresh);
-    assert_eq!(measure(fold, Some(commit + 1)).0, fresh);
+    assert!(measure(fold.clone(), None).0.is_none());
+    assert!(measure(fold, Some(commit + 1)).0.is_none());
     let edit = db
         .query_row(
             "SELECT session_order,id FROM message WHERE session_pk=?1
@@ -303,7 +313,7 @@ fn events_after_the_messages_do_not_regroup_responses() {
             },
         )
         .unwrap();
-    crate::summary::mark(&db, pk, &edit, None).unwrap();
+    crate::summary::mark(&db, pk, &crate::summary::Impact::messages(edit), None).unwrap();
     assert_eq!(measure(prepare(), Some(commit)).0, fresh);
 }
 
@@ -327,7 +337,7 @@ fn an_append_groups_new_responses_with_their_exact_prior_totals() {
         conn: &db,
         end_states: Some(&cache),
     };
-    let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+    let seeded = driver.session(pk, &Key::start()).unwrap();
     let commit = db
         .query_row(
             "SELECT summary_commit_number FROM session WHERE pk=?1",
@@ -353,7 +363,13 @@ fn an_append_groups_new_responses_with_their_exact_prior_totals() {
     pause.wait().unwrap();
     let (token, pending) = Token::read(&db, pk).unwrap().unwrap();
     let next = driver
-        .resume(pk, &pending.from, token.summary, None)
+        .resume(
+            pk,
+            &pending.from,
+            pending.message_from.as_ref(),
+            token.summary,
+            None,
+        )
         .unwrap();
     let MessageChange::Appended { after, .. } = next.messages else {
         panic!("expected an append")

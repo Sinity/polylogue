@@ -17,7 +17,7 @@ fn summarize(w: &TestArchive, c: &Connection) {
         .unwrap();
     for pk in pks {
         assert_eq!(
-            crate::summary::counts::read(c, pk, true).unwrap(),
+            crate::summary::counts::stored(c, pk).unwrap(),
             crate::summary::counts::compute(c, pk).unwrap()
         );
     }
@@ -116,7 +116,13 @@ fn counts_follow_script_calls_and_late_results() {
         .unwrap();
     c.execute("UPDATE tool_call SET run_by_script=0", [])
         .unwrap();
-    crate::summary::mark(&c, pk, &crate::summary::Key::start(), None).unwrap();
+    crate::summary::mark(
+        &c,
+        pk,
+        &crate::summary::Impact::messages(crate::summary::Key::start()),
+        None,
+    )
+    .unwrap();
     summarize(&w, &c);
     assert_eq!(calls(&c), (2, 1));
 }

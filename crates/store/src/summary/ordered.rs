@@ -679,6 +679,7 @@ pub(crate) struct Context<'c> {
     reader: RefCell<crate::content::Reader>,
     pub(super) timing: RefCell<Option<ReplayData>>,
     pub(super) timing_unchanged: bool,
+    pub(super) group_calls: bool,
 }
 
 impl<'c> Context<'c> {
@@ -689,6 +690,7 @@ impl<'c> Context<'c> {
             reader: RefCell::default(),
             timing: RefCell::default(),
             timing_unchanged: false,
+            group_calls: true,
         }
     }
 
@@ -736,6 +738,7 @@ trait Visit {
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Both,
+    MessagesAndHeader,
     Messages,
     Events,
     FirstPrompt,
@@ -776,7 +779,7 @@ pub(super) fn moved(names: &[&str]) -> bool {
 
 ordered_summaries! {
     counts: super::counts::Counts => Both,
-    inputs: super::session::Inputs => Messages,
+    inputs: super::session::Inputs => MessagesAndHeader,
     span: super::span::SessionSpan => Both,
     values: super::values::Values => Messages,
     title: super::title::Title => FirstPrompt,
@@ -792,7 +795,8 @@ pub(super) fn refresh(
     names: &[&str],
     out: &mut super::Output,
 ) -> Result<()> {
-    let cx = Context::new(conn, pk);
+    let mut cx = Context::new(conn, pk);
+    cx.group_calls = names.contains(&super::counts::TOOL_COUNTS.name);
     let mut states = States::default();
     let mut reader = Rows::after(pk, &Key::start());
     let (mut messages, mut events, mut prompt) = (false, false, false);
@@ -802,7 +806,7 @@ pub(super) fn refresh(
                 messages = true;
                 events = true;
             }
-            super::Kind::Ordered(Source::Messages) => messages = true,
+            super::Kind::Ordered(Source::Messages | Source::MessagesAndHeader) => messages = true,
             super::Kind::Ordered(Source::Events) => events = true,
             super::Kind::Ordered(Source::FirstPrompt) => prompt = true,
             _ => unreachable!("ordered declarations"),
@@ -836,9 +840,6 @@ pub(super) fn refresh(
     }
     states.selected(names, &mut Rest)?;
     states.selected(names, &mut End { cx: &cx, out })?;
-    if let Some(counts) = &mut out.counts {
-        counts.replace_messages();
-    }
     Ok(())
 }
 
@@ -903,6 +904,7 @@ impl ResumeState {
 }
 
 struct RunInput<'a> {
+    message_from: Option<&'a Key>,
     from: &'a Key,
     resume_at: Option<i64>,
     states: States,
@@ -994,13 +996,14 @@ impl OrderedSummaryDriver<'_> {
     /// before `from` (from its first row when `from` is the start).
     #[cfg(test)]
     pub(crate) fn session(&self, session_pk: i64, from: &Key) -> Result<OrderedSummaryRun> {
-        self.resume(session_pk, from, None, None)
+        self.resume(session_pk, from, Some(from), None, None)
     }
 
     pub(super) fn resume(
         &self,
         session_pk: i64,
         from: &Key,
+        message_from: Option<&Key>,
         resume_at: Option<i64>,
         unpublished: Option<&str>,
     ) -> Result<OrderedSummaryRun> {
@@ -1038,6 +1041,7 @@ impl OrderedSummaryDriver<'_> {
             // clock. Another rejection therefore strictly lowers the clock
             // bound and rules out at least the state we just tried.
             let initial = RunInput {
+                message_from,
                 from,
                 resume_at,
                 states,
@@ -1118,6 +1122,7 @@ impl OrderedSummaryDriver<'_> {
         unpublished: Option<&str>,
     ) -> Result<std::result::Result<OrderedSummaryRun, (&'static str, i64)>> {
         let RunInput {
+            message_from,
             from,
             resume_at,
             mut states,
@@ -1127,6 +1132,7 @@ impl OrderedSummaryDriver<'_> {
             sparse,
         } = initial;
         let mut cx = Context::new(self.conn, session_pk);
+        cx.group_calls = message_from.is_some();
         let mut timing_changed = false;
         let mut triage = super::triage::Append::default();
         let mut clocks = Vec::new();
@@ -1163,7 +1169,7 @@ impl OrderedSummaryDriver<'_> {
                     timing_changed |= m.key >= *from;
                     // The run can start at a checkpoint before the dirty key.
                     // In a proven append only the suffix can change triage.
-                    if m.order.as_slice() >= from.order() {
+                    if message_from.is_some_and(|key| m.order.as_slice() >= key.order()) {
                         triage.observe(m);
                     }
                 }
@@ -1341,6 +1347,12 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
+        if message_from.is_none() {
+            output.compactions = output.counts.take().map(|c| c.compactions);
+            output.values = None;
+            output.title = None;
+            output.work = None;
+        }
         let (end, messages, processes_intact) = if let Some((cache, candidates, rows)) = end {
             let PriorRows {
                 last_message: prior,
@@ -1368,11 +1380,16 @@ impl OrderedSummaryDriver<'_> {
                 output.live.skip_published_processes(from);
             }
             let messages = match (prior, last_message.as_ref()) {
-                (Some(old), Some(new)) if &old == new => MessageChange::Unchanged,
-                (Some(old), Some(new)) if &old < new => MessageChange::Appended {
-                    after: old,
-                    triage: triage.extend_published(self.conn, session_pk)?,
-                },
+                _ if message_from.is_none() => MessageChange::Unchanged,
+                (Some(old), Some(new))
+                    if &old < new
+                        && message_from.is_some_and(|key| old.as_slice() < key.order()) =>
+                {
+                    MessageChange::Appended {
+                        after: old,
+                        triage: triage.extend_published(self.conn, session_pk)?,
+                    }
+                }
                 _ => MessageChange::Replay,
             };
             let replay = matches!(messages, MessageChange::Replay);
@@ -1401,7 +1418,15 @@ impl OrderedSummaryDriver<'_> {
             );
             (Some(id), messages, processes_intact)
         } else {
-            (None, MessageChange::Replay, false)
+            (
+                None,
+                if message_from.is_none() {
+                    MessageChange::Unchanged
+                } else {
+                    MessageChange::Replay
+                },
+                false,
+            )
         };
         let transcript = reader
             .transcript

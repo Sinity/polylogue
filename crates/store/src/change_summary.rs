@@ -5,7 +5,7 @@
 //! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
 //! transaction and is never stored.
 use crate::summary::lines::ProjectedEntries;
-use crate::summary::{Key, PathChange};
+use crate::summary::{Impact, Key, PathChange};
 use crate::{ConnExt as _, Result};
 use polylogue_model::read::IndexEntry;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -377,29 +377,23 @@ impl ChangeSummary {
         if self.unread || crate::summary::unread_fill::running(conn)? {
             return Ok(());
         }
-        let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
+        let mut reach: BTreeMap<i64, Impact> = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut active_path = BTreeMap::<i64, PathChange>::new();
         let mut walked_through = BTreeSet::<String>::new();
-        let lower_bound = |bounds: &mut BTreeMap<i64, Key>, session, key| {
-            let held = bounds.entry(session).or_insert_with(Key::past_every_row);
-            if key < *held {
-                *held = key;
-            }
-        };
-        let mut lower = |session, key| lower_bound(&mut reach, session, key);
         for &session in changed
             .sessions
             .iter()
             .chain(&changed.whole)
             .chain(changed.repeated.keys())
         {
-            lower(session, Key::past_every_row());
+            reach.entry(session).or_default();
         }
         for &session in &changed.remarked {
             duplicates.insert(session);
-            lower(session, Key::past_every_row());
+            reach.entry(session).or_default();
         }
+        let mut lower = |session, key| reach.entry(session).or_default().message(key);
         for &session in &changed.whole {
             lower(session, Key::start());
         }
@@ -487,19 +481,19 @@ impl ChangeSummary {
                 walked_through.insert(id.to_owned());
             }
         }
+        for (session, key) in &changed.reached {
+            lower(*session, key.clone());
+        }
         // Another session's path that read one of these messages outside
         // its own rows, or ended where one now arrives, is walked again.
         for id in &walked_through {
             for session in crate::summary::path_read_elsewhere(conn, id)? {
                 active_path.insert(session, PathChange::Walk);
-                lower(session, Key::past_every_row());
+                reach.entry(session).or_default();
             }
         }
-        for (session, key) in &changed.reached {
-            lower(*session, key.clone());
-        }
         for (session, key, path_marker) in &changed.inserted_events {
-            lower(*session, key.clone());
+            reach.entry(*session).or_default().row(key.clone());
             if *path_marker {
                 active_path
                     .entry(*session)
@@ -510,7 +504,10 @@ impl ChangeSummary {
         for (&pk, before) in &changed.events {
             let after = event_position(conn, pk)?;
             for position in before.iter().chain(&after) {
-                lower(position.session, position.key.clone());
+                reach
+                    .entry(position.session)
+                    .or_default()
+                    .row(position.key.clone());
                 if position.path_marker {
                     active_path.insert(position.session, PathChange::Walk);
                 }
@@ -519,29 +516,33 @@ impl ChangeSummary {
         // Visibility can reach a call in an already visited session, or
         // one whose transcript did not change. Accumulate all fold bounds
         // before marking each session once.
-        let mut folds = BTreeMap::new();
+        let mut folds = BTreeMap::<i64, Impact>::new();
         let mut stamp =
             conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
-        for (session, from) in reach {
+        for (session, mut impact) in reach {
             if stamp.execute(params![session, counter])? == 0 {
                 continue; // Composition withdrew the session.
             }
             crate::summary::publish_transcript(
                 conn,
                 session,
-                from,
+                &mut impact,
                 duplicates.contains(&session),
                 active_path.remove(&session),
                 &mut changed.projected,
-                |pk, key| lower_bound(&mut folds, pk, key),
+                |pk, key| folds.entry(pk).or_default().message(key),
             )?;
+            if let Some(repeated) = changed.repeated.remove(&session) {
+                impact.message(repeated);
+            }
+            let fold = folds.entry(session).or_default();
+            fold.row(impact.from);
+            if let Some(key) = impact.message_from {
+                fold.message(key);
+            }
         }
-        for (session, from) in folds {
-            let from = match changed.repeated.remove(&session) {
-                Some(repeated) => from.min(repeated),
-                None => from,
-            };
-            crate::summary::mark(conn, session, &from, self.observed_at.get())?;
+        for (session, impact) in folds {
+            crate::summary::mark(conn, session, &impact, self.observed_at.get())?;
         }
         Ok(())
     }

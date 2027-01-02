@@ -123,7 +123,7 @@ pub fn compare(
         stale_counts = stale_counts.or(behind(owner, needed)?);
     }
     let counts = stale_counts
-        .map(|pk| crate::summary::counts::read(conn, pk, false))
+        .map(|pk| crate::summary::counts::compute(conn, pk))
         .transpose()?
         .map(serde_json::to_value)
         .transpose()?;

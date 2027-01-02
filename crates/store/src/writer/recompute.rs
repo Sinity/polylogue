@@ -166,8 +166,8 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
 /// Only the live tables were lost. Their events do not invalidate messages.
 fn replay_live(tx: &Connection) -> Result<u64> {
     let marked = tx.execute(
-        "INSERT INTO summary_pending(session_pk,from_order,observed_at,rows_changed)
-         SELECT pk,X'FF',last_active_at,0 FROM session WHERE live_last_at IS NOT NULL OR live_facts IS NOT NULL
+        "INSERT INTO summary_pending(session_pk,from_order,observed_at,rows_changed,message_from)
+         SELECT pk,X'FF',last_active_at,0,NULL FROM session WHERE live_last_at IS NOT NULL OR live_facts IS NOT NULL
          ON CONFLICT(session_pk) DO UPDATE SET marked=marked+1", [],
     )? as u64;
     tx.execute(

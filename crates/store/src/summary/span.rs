@@ -788,15 +788,15 @@ impl OrderedSummary for SessionSpan {
             if cx.timing_unchanged {
                 return Ok(());
             }
-            let mut calls = super::counts::CallGroups::new();
+            let mut calls = cx.group_calls.then(super::counts::CallGroups::new);
             let rows = replay_with_calls(
                 cx.conn,
                 cx.session_pk,
                 cx.timing.borrow_mut().as_mut(),
-                Some(&mut calls),
+                calls.as_mut(),
             )?;
-            if let Some(counts) = &mut out.counts {
-                super::counts::replayed_calls(counts, calls)?;
+            if let Some(calls) = calls {
+                out.tools = Some(super::counts::replayed_calls(calls)?);
             }
             let (span, facts) = crate::measure::time::intervals::derive_rows(
                 cx.conn,
