@@ -333,3 +333,45 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
     assert_ne!(changed, small);
     assert_eq!(unchanged, large);
 }
+
+#[test]
+fn capture_status_requires_a_receipt_for_v2_but_reports_source_only_downloads() {
+    use crate::fixture::writer::{WriterArchive, event, prose, sid};
+    use serde_json::json;
+    let mut w = WriterArchive::new();
+    for (name, data) in [
+        (
+            "v2",
+            json!({"schema_version":2, "provenance":{"capture_content":"rendered_turns"}}),
+        ),
+        (
+            "pending",
+            json!({"attachments":[{"not_fetched":"downloading"}]}),
+        ),
+        ("clear", json!({"attachments":[]})),
+    ] {
+        let mut e = event(&format!("claude-code:{name}"), "browser_capture", 500, None);
+        e.data = data;
+        w.events.push(e);
+        w.write(name, prose(name, 1, 1000, "capture"));
+    }
+    let pool = w.reads().unwrap();
+    let states = pool
+        .reader()
+        .unwrap()
+        .captured_sessions(&[sid("v2"), sid("pending"), sid("clear")])
+        .unwrap();
+    let flags: Vec<_> = states
+        .into_iter()
+        .flatten()
+        .map(|s| (s.downloading, s.files_missing, s.rendered_turns))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false)
+        ]
+    );
+}

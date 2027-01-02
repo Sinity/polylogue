@@ -1,7 +1,6 @@
 //! Fetching the Drive files an AI Studio prompt attaches, as exact bodies
 //! of the prompt revision that names them.
 use super::*;
-use polylogue_model::BlobHash;
 use polylogue_sources::ai_studio::drive_attachments::{
     AssetBody, DIRECTORY, PromptBody, asset_prefix, named, refs,
 };
@@ -24,34 +23,52 @@ impl Drive {
             };
             if !is_prompt(file)
                 || is_removed(file)
-                || state.attachments.get(id).is_some_and(|known| known == head)
+                || state.complete(id, head)
                 || !named(id)
                 || head.is_empty()
                 || head.len() > 127
             {
                 continue;
             }
-            let bytes = match pending.get(id) {
-                Some(pending)
-                    if pending
-                        .revision
-                        .as_ref()
-                        .is_some_and(|r| r.revision == head) =>
-                {
-                    std::fs::read(&pending.body)?
+            let pending = pending.get(id);
+            let bytes = match pending {
+                Some(p) if p.revision.as_ref().is_some_and(|r| r.revision == head) => {
+                    std::fs::read(&p.body)?
                 }
-                None if state.revision(id) == Some(head) => {
-                    // Older cursors did not record the prompt digest. Read
-                    // the pinned revision and compare it to the watched file.
-                    let path = format!("/files/{id}/revisions/{head}");
-                    let bytes = api.bytes(&path, &[("alt", "media")])?;
-                    if std::fs::read(self.prompt_path(id)?)? != bytes {
-                        continue;
-                    }
-                    bytes
-                }
+                None if state.revision(id) == Some(head) => std::fs::read(self.prompt_path(id)?)?,
                 _ => continue,
             };
+            let hash = BlobHash::of(&bytes);
+            let size = bytes.len() as u64;
+            // Parse the bytes we checked. A watched name alone cannot prove
+            // that a local edit belongs to this provider revision.
+            if pending.is_none() {
+                match state.attachments.get(id) {
+                    Some(Attachments::Retry {
+                        revision,
+                        hash: expected,
+                        size: length,
+                    }) if revision == head => {
+                        if (hash, size) != (*expected, *length) {
+                            continue;
+                        }
+                    }
+                    _ => {
+                        let path = format!("/files/{id}/revisions/{head}");
+                        if api.bytes(&path, &[("alt", "media")])? != bytes {
+                            continue;
+                        }
+                        state.attachments.insert(
+                            id.clone(),
+                            Attachments::Retry {
+                                revision: head.to_owned(),
+                                hash,
+                                size,
+                            },
+                        );
+                    }
+                }
+            }
             let prompt = match serde_json::from_slice::<Json>(&bytes) {
                 Ok(prompt) => prompt,
                 Err(_) => continue, // The prompt parser reports its own data errors.
@@ -60,15 +77,17 @@ impl Drive {
             let prompt = PromptBody {
                 id: id.clone(),
                 revision: head.to_owned(),
-                hash: BlobHash::of(&bytes),
-                size: bytes.len() as u64,
+                hash,
+                size,
             };
             let result = ids
                 .into_iter()
                 .try_for_each(|asset| self.collect_asset(api, &prompt, asset));
             match result {
                 Ok(()) => {
-                    state.attachments.insert(id.clone(), head.to_owned());
+                    state
+                        .attachments
+                        .insert(id.clone(), Attachments::Complete(head.to_owned()));
                 }
                 Err(DriveError::Stopped) => return Err(DriveError::Stopped),
                 Err(error) => {
@@ -227,7 +246,7 @@ impl Drive {
             let Some(body) = AssetBody::from_path(path) else {
                 return Ok(());
             };
-            let finished = state.attachments.get(&body.prompt.id) == Some(&body.prompt.revision);
+            let finished = state.complete(&body.prompt.id, &body.prompt.revision);
             let current = pending
                 .get(&body.prompt.id)
                 .and_then(|r| r.revision.as_ref().map(|r| r.revision.as_str()))

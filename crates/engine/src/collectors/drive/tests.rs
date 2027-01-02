@@ -962,3 +962,82 @@ fn progressing_drive_body_can_outlast_one_read_deadline() {
     server.join().unwrap();
     assert_eq!(result.unwrap(), b"abcdef");
 }
+
+#[test]
+fn retry_uses_accepted_prompt_bytes_or_verifies_the_pinned_revision() {
+    for with_proof in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = FakeDrive::start();
+        let at = "2026-09-01T00:00:00Z";
+        provider.create("prompt", "Synthetic prompt", at);
+        let document = |id: &str| {
+            serde_json::to_vec(&serde_json::json!({
+            "chunkedPrompt":{"chunks":[{"role":"user","text":"read","driveDocument":{"fileId":id}}]}
+        })).unwrap()
+        };
+        let original = document("asset");
+        provider.save("prompt", "r1", at, &original);
+        provider.create_elsewhere("asset", "Synthetic asset", at);
+        provider.mime("asset", "application/octet-stream");
+        provider.save("asset", "v1", at, b"file");
+        let fail = AtomicBool::new(true);
+        provider.answer_status_when(
+            move |path| {
+                path.contains("/files/asset?alt=media") && fail.swap(false, Ordering::Relaxed)
+            },
+            "503 Service Unavailable",
+            "busy",
+        );
+        let start = || {
+            let mut drive = collector(&provider, dir.path());
+            drive.spool = dir.path().join("polylogue/drive/ai-studio");
+            drive
+        };
+        let count = |part: &str| {
+            provider
+                .seen()
+                .iter()
+                .filter(|url| url.contains(part))
+                .count()
+        };
+        let stop = AtomicBool::new(false);
+        let drive = start();
+        assert!(matches!(
+            drive.sync(&stop),
+            Err(DriveError::Status { code: 503, .. })
+        ));
+        let watched = drive.prompt_path("prompt").unwrap();
+        drive
+            .advance(&|path, hash, size| {
+                Ok(path == watched
+                    && hash == BlobHash::of(&original)
+                    && size == original.len() as u64)
+            })
+            .unwrap();
+        assert!(drive.pending_revisions().unwrap().is_empty());
+        if !with_proof {
+            // A known revision ID on its own says nothing about local bytes.
+            let mut cursor = drive.load_state().unwrap();
+            cursor.attachments.clear();
+            drive.save_state(&cursor).unwrap();
+        }
+        drop(drive);
+        let changed = document("other");
+        assert_eq!(changed.len(), original.len());
+        std::fs::write(&watched, changed).unwrap();
+        start().sync(&stop).unwrap();
+        assert_eq!(count("/files/other?"), 0);
+        assert_eq!(count("/files/asset?alt=media"), 1);
+        assert!(!start().load_state().unwrap().complete("prompt", "r1"));
+        std::fs::write(&watched, &original).unwrap();
+        start().sync(&stop).unwrap();
+        assert!(start().load_state().unwrap().complete("prompt", "r1"));
+        start().sync(&stop).unwrap();
+        assert_eq!(count("/files/asset?alt=media"), 2);
+        let prompts = count("/files/prompt/revisions/r1?alt=media");
+        eprintln!(
+            "accepted proof {with_proof}: {prompts} prompt downloads including initial capture"
+        );
+        assert_eq!(prompts, if with_proof { 1 } else { 3 });
+    }
+}

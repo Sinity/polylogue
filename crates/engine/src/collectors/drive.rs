@@ -16,7 +16,7 @@
 //! Hidden pending bodies survive restart; their cleanup leaves the watched
 //! prompt in place.
 
-use polylogue_model::{JsonExt, Timestamp};
+use polylogue_model::{BlobHash, JsonExt, Timestamp};
 use polylogue_sources::ai_studio::drive_attachments::decode;
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -819,14 +819,14 @@ impl Drive {
                 state.revision(&revision.file) != Some(accepted.revision.as_str())
             }) {
                 let body = std::fs::File::open(&revision.body)?;
-                let (hash, length) = polylogue_model::BlobHash::of_reader(body)?;
+                let (hash, length) = BlobHash::of_reader(body)?;
                 if !accepted(&self.prompt_path(&revision.file)?, hash, length)
                     .map_err(std::io::Error::other)?
                 {
                     continue;
                 }
                 if let Some(accepted) = revision.revision {
-                    state.accept(revision.file, accepted);
+                    state.accept(revision.file, accepted, hash, length);
                     changed = true;
                 }
             }
@@ -852,16 +852,7 @@ impl Drive {
     }
 
     fn save_state(&self, state: &Cursor) -> Result<(), DriveError> {
-        let bytes = serde_json::to_vec_pretty(&RevisionState {
-            version: 1,
-            accepted: state.accepted.clone(),
-            modified: state.modified.clone(),
-            attachments: state.attachments.clone(),
-            undownloadable_revisions: state.undownloadable_revisions.clone(),
-            change_token: state.change_token.clone(),
-            folder: state.folder.clone(),
-        })
-        .expect("map serializes");
+        let bytes = serde_json::to_vec_pretty(state).expect("cursor serializes");
         write_if_changed(&self.spool.join(STATE), &bytes)
     }
 }
@@ -889,33 +880,25 @@ fn read_cursor(spool: &Path) -> Result<Option<Cursor>, DriveError> {
         Err(error) => return Err(error.into()),
     };
     let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
-    let state =
-        serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
+    let state = serde_json::from_slice::<Cursor>(&bytes).map_err(|e| invalid(&e.to_string()))?;
     if state.version != 1 {
         return Err(invalid("unsupported Drive revision state version").into());
     }
-    Ok(Some(Cursor {
-        accepted: state.accepted,
-        modified: state.modified,
-        attachments: state.attachments,
-        undownloadable_revisions: state.undownloadable_revisions,
-        change_token: state.change_token,
-        folder: state.folder,
-    }))
+    Ok(Some(state))
 }
 
 /// The collector's saved cursor (`.revisions.json`).
-#[derive(Serialize, Deserialize)]
-struct RevisionState {
+#[derive(Debug, Serialize, Deserialize)]
+struct Cursor {
     version: u32,
     accepted: BTreeMap<String, String>,
     /// The accepted revision's Drive `modifiedTime`, per prompt, when
     /// known: it places the cursor once Drive prunes that revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     modified: BTreeMap<String, String>,
-    /// The last prompt head whose attachment requests reached an outcome.
+    /// Completed head or the exact accepted body still awaiting attachment work.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    attachments: BTreeMap<String, String>,
+    attachments: BTreeMap<String, Attachments>,
     /// Revision-specific provider denials by prompt and revision, with their
     /// Drive modification times. These are gaps, separate from accepted bytes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -928,24 +911,41 @@ struct RevisionState {
     folder: Option<String>,
 }
 
-/// The last revision the archive accepted for each prompt, and where the
-/// changes feed continues.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Cursor {
-    accepted: BTreeMap<String, String>,
-    modified: BTreeMap<String, String>,
-    attachments: BTreeMap<String, String>,
-    undownloadable_revisions: BTreeMap<String, BTreeMap<String, String>>,
-    change_token: Option<String>,
-    folder: Option<String>,
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            accepted: BTreeMap::new(),
+            modified: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            undownloadable_revisions: BTreeMap::new(),
+            change_token: None,
+            folder: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Attachments {
+    Complete(String),
+    Retry {
+        revision: String,
+        hash: BlobHash,
+        size: u64,
+    },
 }
 
 impl Cursor {
+    fn complete(&self, file: &str, head: &str) -> bool {
+        matches!(self.attachments.get(file), Some(Attachments::Complete(revision)) if revision == head)
+    }
+
     fn revision(&self, file: &str) -> Option<&str> {
         self.accepted.get(file).map(String::as_str)
     }
 
-    fn accept(&mut self, file: String, accepted: DriveRevision) {
+    fn accept(&mut self, file: String, accepted: DriveRevision, hash: BlobHash, size: u64) {
         if let Some(gaps) = self.undownloadable_revisions.get_mut(&file) {
             gaps.remove(&accepted.revision);
             if gaps.is_empty() {
@@ -956,6 +956,16 @@ impl Cursor {
             Some(modified) => self.modified.insert(file.clone(), modified),
             None => self.modified.remove(&file),
         };
+        if !self.complete(&file, &accepted.revision) {
+            self.attachments.insert(
+                file.clone(),
+                Attachments::Retry {
+                    revision: accepted.revision.clone(),
+                    hash,
+                    size,
+                },
+            );
+        }
         self.accepted.insert(file, accepted.revision);
     }
 

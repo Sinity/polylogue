@@ -81,25 +81,7 @@ impl Reader<'_> {
             .pointer("/provenance/capture_content")
             .and_then(polylogue_model::Json::as_str)
             == Some("rendered_turns");
-        if data.get("observation_id").is_some() {
-            let (downloading, missing) =
-                crate::assets::browser_file::status(self, statement, &data)?;
-            return Ok((downloading, missing, rendered_turns));
-        }
-        let mut downloading = false;
-        let mut missing = data
-            .pointer("/provenance/files_unlisted")
-            .and_then(polylogue_model::Json::as_bool)
-            == Some(true);
-        for reason in data["attachments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|file| file["not_fetched"].as_str())
-        {
-            missing = true;
-            downloading |= reason == "downloading";
-        }
+        let (downloading, missing) = crate::assets::browser_file::status(self, statement, &data)?;
         Ok((downloading, missing, rendered_turns))
     }
 }

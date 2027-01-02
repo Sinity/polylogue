@@ -104,7 +104,6 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                     CallRow {
                         background: false,
                         poll: false,
-                        pk: block_pk,
                         block_pk,
                         position: n as i64,
                         call_id: None,
@@ -444,7 +443,7 @@ fn timing_script_bounds_match_the_independent_call_population() {
     .unwrap();
     let expected = db
         .prepare(&format!(
-            "SELECT t.pk, {} FROM tool_call t ORDER BY t.pk",
+            "SELECT t.call_block_pk, {} FROM tool_call t ORDER BY t.call_block_pk",
             crate::session_sql::counts_as_action("t")
         ))
         .unwrap()
@@ -457,7 +456,7 @@ fn timing_script_bounds_match_the_independent_call_population() {
         let mut rows = Rows::for_timing(pk);
         let mut calls = Vec::new();
         while let Some(m) = rows.next_message(conn).unwrap() {
-            calls.extend(m.calls.into_iter().map(|c| (c.pk, c.counted)));
+            calls.extend(m.calls.into_iter().map(|c| (c.block_pk, c.counted)));
         }
         calls
     });
