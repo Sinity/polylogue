@@ -322,7 +322,8 @@ pub fn display_title(s: &str) -> String {
          JOIN authored.annotation ta ON ta.id = tl.annotation AND ta.kind = 'title' \
          JOIN authored.revision_standing ts ON ts.kind='annotation' AND ts.id = ta.id AND ts.state='current' \
          WHERE tl.ref = 'session:' || {s}.id AND tl.role = 'about' ORDER BY 1) tv), \
-         {s}.title, {s}.prompt_title)"
+         {s}.title, CASE WHEN {} THEN {s}.prompt_title END)",
+        current(s, "title")
     )
 }
 

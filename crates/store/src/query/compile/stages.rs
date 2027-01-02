@@ -492,11 +492,11 @@ impl<'a> Compiler<'a> {
 }
 
 fn session_derivation(field: &str) -> Option<&'static str> {
-    if crate::session_sql::COUNT_FIELDS
+    if let Some((_, column)) = crate::session_sql::COUNT_FIELDS
         .iter()
-        .any(|(name, _)| *name == field)
+        .find(|(name, _)| *name == field)
     {
-        Some("counts")
+        Some(crate::session_sql::count_owner(column))
     } else if matches!(
         field,
         "wall_span"
