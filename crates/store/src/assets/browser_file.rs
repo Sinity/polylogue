@@ -197,6 +197,10 @@ impl Capture {
 
 type Outcomes = (Vec<AssetMatch>, Vec<String>);
 
+fn requires_receipt(data: &Json) -> bool {
+    data["schema_version"] == 2 || data.get("observation_id").is_some()
+}
+
 fn unavailable(reason: &str) -> Outcomes {
     (Vec::new(), vec![reason.into()])
 }
@@ -227,7 +231,7 @@ pub(super) fn resolve(
     if rows.next()?.is_some() {
         return Ok(Some(unavailable("ambiguous capture observation")));
     }
-    if data.get("observation_id").is_none() && data["schema_version"] != 2 {
+    if !requires_receipt(&data) {
         return Ok(None);
     }
     let Some(capture) = Capture::load(conn, event, &data)? else {
@@ -254,14 +258,26 @@ pub(super) fn resolve(
 
 /// The same slot decision supplies the extension's pending and missing flags.
 pub(crate) fn status(reader: &Reader<'_>, event_pk: i64, data: &Json) -> Result<(bool, bool)> {
-    let Some(capture) = Capture::load(reader.conn()?, event_pk, data)? else {
-        return Ok((false, true));
-    };
     let mut pending = false;
     let mut missing = data
         .pointer("/provenance/files_unlisted")
         .and_then(Json::as_bool)
         == Some(true);
+    if !requires_receipt(data) {
+        for reason in data["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file["not_fetched"].as_str())
+        {
+            missing = true;
+            pending |= reason == "downloading";
+        }
+        return Ok((pending, missing));
+    }
+    let Some(capture) = Capture::load(reader.conn()?, event_pk, data)? else {
+        return Ok((false, true));
+    };
     for entry in &capture.entries {
         let (matches, reasons) = capture.outcomes(&reader.asset_read()?, entry)?;
         pending |= matches.is_empty() && reasons.is_empty();

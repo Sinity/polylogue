@@ -588,7 +588,6 @@ pub(crate) struct BlockRow {
 pub(crate) struct CallRow {
     pub background: bool,
     pub poll: bool,
-    pub pk: i64,
     pub block_pk: i64,
     pub position: i64,
     pub call_id: Option<String>,
@@ -1596,7 +1595,7 @@ impl Rows {
 // fold and timing replay bind the same query for every calling message.
 static CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
+        "SELECT t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
                 t.run_by_script, coalesce(t.at, ?2), t.outcome,
                 rm.session_order, rm.id,
                 CASE WHEN {} THEN
@@ -1619,33 +1618,32 @@ static CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 
 impl CallRow {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let order: Option<Vec<u8>> = r.get(9)?;
+        let order: Option<Vec<u8>> = r.get(8)?;
         Ok(CallRow {
-            pk: r.get(0)?,
-            block_pk: r.get(1)?,
-            position: r.get(17)?,
-            call_id: r.get(18)?,
-            result_at: r.get(19)?,
-            background: r.get(20)?,
-            poll: r.get(21)?,
-            tool: r.get(2)?,
-            action: r.get(3)?,
-            directory: r.get(13)?,
-            path: r.get(14)?,
-            command: r.get::<_, Option<String>>(4)?.map(Into::into),
-            command_norm: r.get(5)?,
-            run_by_script: r.get(6)?,
-            at: r.get(7)?,
-            outcome: r.get(8)?,
-            paired: r.get(12)?,
-            missing_result_message: r.get(22)?,
-            counted: r.get(15)?,
+            block_pk: r.get(0)?,
+            position: r.get(16)?,
+            call_id: r.get(17)?,
+            result_at: r.get(18)?,
+            background: r.get(19)?,
+            poll: r.get(20)?,
+            tool: r.get(1)?,
+            action: r.get(2)?,
+            directory: r.get(12)?,
+            path: r.get(13)?,
+            command: r.get::<_, Option<String>>(3)?.map(Into::into),
+            command_norm: r.get(4)?,
+            run_by_script: r.get(5)?,
+            at: r.get(6)?,
+            outcome: r.get(7)?,
+            paired: r.get(11)?,
+            missing_result_message: r.get(21)?,
+            counted: r.get(14)?,
             result: match order {
                 Some(order) => Some(ResultRow {
-                    inactive: r.get(16)?,
+                    inactive: r.get(15)?,
                     order,
-                    id: r.get(10)?,
-                    own_at: r.get(11)?,
+                    id: r.get(9)?,
+                    own_at: r.get(10)?,
                 }),
                 None => None,
             },

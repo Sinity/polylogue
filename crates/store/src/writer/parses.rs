@@ -697,12 +697,12 @@ pub(super) fn write_hook_fields<'a>(
         )?
         .execute(params![chain.input_pk, chain.chain, message])?;
     }
-    let insert = |block: u64, field: StatedHookField| -> Result<()> {
+    let insert = |block: u64, field: &StatedHookField| -> Result<()> {
         field.validate()?;
         tx.prepare_cached(
             "INSERT OR IGNORE INTO message_hook_field(input_pk,chain,message_id,source_block_position,field) VALUES (?1,?2,?3,?4,?5)",
         )?
-        .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
+        .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(field)?])?;
         Ok(())
     };
     for fact in facts {
@@ -710,7 +710,7 @@ pub(super) fn write_hook_fields<'a>(
         for stated_field in &attributes.hook_fields {
             insert(
                 stated_field.block,
-                StatedHookField {
+                &StatedHookField {
                     input: chain.input.into(),
                     chain: chain.chain,
                     start: stated_field.start,
@@ -720,11 +720,10 @@ pub(super) fn write_hook_fields<'a>(
             )?;
         }
         for injection in &attributes.declared_injections {
-            // A forged observed member stays a declaration from another source
-            // even if an importer skipped its into_declared conversion.
-            let declared = injection.clone().into_declared();
-            for field in declared.declared {
-                insert(declared.block, field)?;
+            // This input declares every imported field, including any it
+            // labels observed. The table key already deduplicates them.
+            for field in injection.observed.iter().chain(&injection.declared) {
+                insert(injection.block, field)?;
             }
         }
     }
