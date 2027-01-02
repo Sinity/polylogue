@@ -378,14 +378,13 @@ pub fn prepare(
 /// The first line of every brief with the notices that follow it.
 fn with_notices(header: &str) -> String {
     let (reference, rest) = header.split_once('\n').unwrap_or((header, ""));
-    let corpus = polylogue_render::commands::corpus().map_or(String::new(), |corpus| {
-        let corpus = polylogue_render::shell_quote(corpus);
-        format!(
-            "This is the corpus {corpus}: add --corpus {corpus} to any polylogue command below that omits it.\n"
-        )
-    });
+    let selection = if polylogue_render::commands::needs_target() {
+        "Replace --corpus CHOOSE with the archive or corpus that produced this brief.\n"
+    } else {
+        ""
+    };
     format!(
-        "{reference}\n{corpus}{}\nCheck facts about the code against the current files before acting on them.\n{rest}",
+        "{reference}\n{selection}{}\nCheck facts about the code against the current files before acting on them.\n{rest}",
         polylogue_render::ARCHIVE_NOTICE
     )
 }

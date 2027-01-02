@@ -60,6 +60,23 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     let daemon = crate::test_daemon::start_over_morrow(&|_| {});
     let socket = daemon.daemon.address().socket;
 
+    let mut clipped = request(
+        "rows",
+        json!({"selection":"sessions | group by origin | count"}),
+        "clipped",
+    );
+    clipped.budget_tokens = command_surface::TokenBudget::Tokens(5);
+    fault::arm("query.count", "", Action::Record, 0, 1);
+    let response = crate::client::call(&socket, &clipped).unwrap();
+    let counted = fault::recorded("query.count");
+    fault::clear();
+    let page = &response.value().unwrap()["reply"];
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    // This native-only fixture includes Claude Code and Codex.
+    assert_eq!(page["count"], 2);
+    assert!(page["next"].is_string());
+    assert!(counted.is_empty());
+
     // The count of the population is held until the time left for it (the
     // deadline less the reply's fifth) has passed.
     let mut listing = request(
@@ -88,7 +105,7 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
     assert!(reply["count"].is_null());
     assert!(reply["notes"].as_array().unwrap().contains(&json!(
-        "count deferred; run the exact count without a deadline: polylogue 'sessions | count' --deadline none"
+        "count deferred; run 'sessions | count' on the same archive with no deadline"
     )));
 
     listing.deadline = command_surface::Deadline::None;
@@ -137,7 +154,7 @@ fn a_ready_page_under_the_default_deadline_is_not_held_for_its_count() {
     assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
     assert!(reply["count"].is_null(), "{reply}");
     assert!(reply["notes"].as_array().unwrap().contains(&json!(
-        "count deferred; run the exact count without a deadline: polylogue 'sessions | count' --deadline none"
+        "count deferred; run 'sessions | count' on the same archive with no deadline"
     )));
 }
 

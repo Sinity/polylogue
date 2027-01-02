@@ -224,8 +224,11 @@ impl ScreenRows {
 /// cut text that held colours ends by resetting them.
 pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
     let room = cells.saturating_sub(usize::from(ellipsis));
-    let mut line = LineWidth::default();
-    let mut widths = text.char_indices().map(|(at, c)| (at, line.push(c)));
+    let mut used = 0;
+    let mut widths = results::display_clusters(text).map(|(at, width)| {
+        used += width;
+        (at, used)
+    });
     let Some((at, used)) = widths.find(|&(_, used)| used > room) else {
         return text.to_owned();
     };

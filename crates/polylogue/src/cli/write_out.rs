@@ -314,7 +314,7 @@ enum Transfer {
     Follow,
     Reading {
         sink: Sink,
-        citations: Option<polylogue_render::Citations>,
+        citations: Option<Box<polylogue_render::Citations>>,
         incomplete: bool,
     },
 }
@@ -345,7 +345,7 @@ impl Transfer {
         };
 
         let citations =
-            (json && format == Format::Citation).then(polylogue_render::Citations::default);
+            (json && format == Format::Citation).then(Box::<polylogue_render::Citations>::default);
         if !matches!(self, Self::Ready) {
             return Err(invalid("the read repeated its header"));
         }

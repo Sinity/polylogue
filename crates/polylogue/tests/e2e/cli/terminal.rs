@@ -20,7 +20,7 @@ fn terminal_pair() -> (File, File) {
     (File::from(master), slave)
 }
 
-fn on_terminal(mut command: Command, no_color: bool) -> String {
+pub(crate) fn on_terminal(mut command: Command, no_color: bool) -> String {
     let (mut master, slave) = terminal_pair();
     command.env_remove("NO_COLOR");
     if no_color {
@@ -280,6 +280,35 @@ fn first_five_minutes_on_morrow() {
     assert!(home.lines().count() <= 20, "{home}");
     assert!(!run(&["status"]).contains("Recent conversations"));
     assert!(json(&cli(&env, &["--json"])).get("headline").is_some());
+    let pages = on_terminal(
+        printed_command(
+            &env,
+            "polylogue --page-size 2 'sessions | group by origin | count' 2>&1 && echo PAGE && polylogue @next 2>&1 && echo PAGE && polylogue @prev 2>&1",
+        ),
+        true,
+    );
+    let parts: Vec<_> = pages.split("PAGE\n").collect();
+    assert_eq!(parts.len(), 3, "{pages}");
+    assert!(
+        parts[0].contains("@next") && parts[1].contains("@prev"),
+        "{pages}"
+    );
+    assert!(
+        !pages.contains("--cursor") && !pages.contains("--why"),
+        "{pages}"
+    );
+    for origin in ["chatgpt", "claude-code", "claude-ai", "codex"] {
+        assert_ne!(
+            parts[0].contains(origin),
+            parts[1].contains(origin),
+            "{pages}"
+        );
+        assert_eq!(
+            parts[0].contains(origin),
+            parts[2].contains(origin),
+            "{pages}"
+        );
+    }
     let help = run(&["help"]);
     assert!(
         help.contains("read") && help.contains("brief") && help.contains("status"),

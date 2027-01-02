@@ -164,37 +164,67 @@ fn readme_examples_run_against_morrow() {
     // of them logical sessions, and the messages they count, 12 + 18 + 6 +
     // 11 + 13 + 10 + 6 + 4 = 80 (#7's abandoned branch of 2 is stored but off
     // the active path).
-    let orientation = terminal.run(&env, &examples[2]);
+    let home = terminal.run(&env, &examples[2]);
     assert!(
-        orientation.contains(
-            "ARCHIVE    6 sessions (8 counting subagents and resumes on their own) · 80 messages"
-        ),
+        home.contains("Recent conversations")
+            && home.contains("@1")
+            && home.contains("status --details"),
+        "{home}"
+    );
+    let orientation = terminal.run(&env, "polylogue --archive ./archive status --details");
+    assert!(
+        orientation
+            .contains("6 sessions (8 counting subagents and resumes on their own) · 80 messages"),
         "{orientation}"
     );
 
     // Only session #5 is in the repository the morrow remote names and
     // started on or after 2026-10-05 (expected.json examples 5 and 26).
     let recent = terminal.run(&env, &examples[3]);
-    assert_eq!(listed_ids(&recent), ["codex:01a20000-0005"]);
+    assert_eq!(
+        recent.lines().filter(|l| l.starts_with('@')).count(),
+        1,
+        "{recent}"
+    );
+    let review = terminal.run(&env, "polylogue --archive ./archive @1 read");
+    assert!(review.contains("session:codex:01a20000-0005"), "{review}");
     assert!(recent.contains("Review parser"), "{recent}");
 
     // The word "chrono" occurs in the sessions of README wording (#8), Date
     // parsing (#2 and #4) and Date format edge cases (#7); the strongest
     // match is the README question that is only about chrono.
     let hits = terminal.run(&env, &examples[4]);
-    let mut ids = listed_ids(&hits);
-    assert_eq!(ids[0], "claude-ai:0b9d4e6c", "{hits}");
-    ids.sort();
     assert_eq!(
-        ids,
-        [
-            "chatgpt:68f0a1b2",
-            "claude-ai:0b9d4e6c",
-            "claude-code:7f3a2c10-0002",
-            "claude-code:7f3a2c10-0004",
-        ]
+        hits.lines().filter(|l| l.starts_with('@')).count(),
+        4,
+        "{hits}"
     );
-
+    assert!(
+        hits.lines()
+            .any(|l| l.starts_with("@1 ") && l.contains("README wording")),
+        "{hits}"
+    );
+    let hits = super::cli::query_rows(&env, &["--json", "chrono"]);
+    let mut ids: Vec<_> = hits["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(
+        ids[0],
+        "session:claude-ai:0b9d4e6c-0008-4000-8000-000000000008"
+    );
+    ids.sort();
+    for (id, prefix) in ids.iter().zip([
+        "session:chatgpt:68f0a1b2",
+        "session:claude-ai:0b9d4e6c",
+        "session:claude-code:7f3a2c10-0002",
+        "session:claude-code:7f3a2c10-0004",
+    ]) {
+        assert!(id.starts_with(prefix), "{id}");
+    }
     // Row 1 is that README session, read in full.
     let read = terminal.run(&env, &examples[5]);
     assert!(read.starts_with("README wording\n"), "{read}");
@@ -240,13 +270,6 @@ fn readme_examples_run_against_morrow() {
             ),
         ]
     );
-}
-
-/// The session IDs in a printed list, in row order.
-fn listed_ids(list: &str) -> Vec<&str> {
-    list.split_whitespace()
-        .filter_map(|field| field.strip_prefix("id="))
-        .collect()
 }
 
 /// The listener published by a normal daemon serves the same Morrow archive.

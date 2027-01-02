@@ -36,7 +36,7 @@ fn picker_shows_recorded_activity_for_untitled_sessions() {
     assert_eq!(row.reference, "session:codex:activity");
     let named =
         candidate(json!({"repo":"morrow","origin":"codex","last_active":"2026-10-07T10:00:00Z"}));
-    assert_eq!(named.description, "2026-10-07 · morrow · codex");
+    assert_eq!(named.description, "2026-10-07 · codex");
     assert_eq!(named.repository, "morrow");
     assert_eq!(
         candidate(json!({"last_active":null})).description,
@@ -467,7 +467,7 @@ fn picker_footer_shows_keys_and_enter_action() {
     assert_eq!(result, json!({"choice":["session:codex:Alpha"]}));
     let footer: Vec<_> = lines(&output)
         .into_iter()
-        .filter(|line| line.contains("Enter tag") || line.contains("^p print"))
+        .filter(|line| line.contains("Enter tag") || line.contains("^/ preview"))
         .take(2)
         .collect();
     assert_eq!(

@@ -2198,8 +2198,8 @@ fn attachment_action_survives_all_encoders() {
         concat!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#9\" data-block=\"9\">",
             "<p class=\"attachment\">▣ attachment (media type unknown, size unknown) · unknown ",
-            "<code class=\"ready-call\">",
-            "polylogue read --request '{&quot;target&quot;:&quot;attachment:synthetic&quot;}' --request-id synthetic</code></p></section>"
+            "CLI template: <code class=\"ready-call\">",
+            "polylogue --corpus CHOOSE read --request '{&quot;target&quot;:&quot;attachment:synthetic&quot;}' --request-id synthetic</code></p></section>"
         ),
     );
     assert!(html::inline_media_type("image/png"));

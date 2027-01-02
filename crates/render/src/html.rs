@@ -323,7 +323,7 @@ fn ready(call: &ReadyCall, rendering: &Rendering<'_>) -> Result<Markup, Failure>
     let cli = crate::web::cli_command(commands, &call.request)?;
     let link = rendering.link(call);
     Ok(
-        html! { @if let Some(url) = link { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
+        html! { @if let Some(url) = link { a class="ready-call" href=(url) { (cli) } } @else { "CLI template: " code class="ready-call" { (cli) } } },
     )
 }
 fn edit(edit: &EditView) -> Markup {
@@ -405,7 +405,7 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 p class="meta" { a href=(format!("/search?q={}", encode_url_component(&format!("annotations where root:{root}")))) { "Revisions of this note" } }
                 @let revision = format!("annotation:{root}@{id}");
                 @if selected == Some(revision.as_str()) && note["kind"] != "withdrawal" {
-                    (local_action("Withdraw this revision", &revision, "withdraw"))
+                    (local_action("Withdraw this revision", &revision, &["withdraw"]))
                 }
             }
         }
@@ -488,15 +488,13 @@ fn header_message(item: &ReadItem) -> Option<polylogue_model::MessageId> {
 }
 /// Keep the action on the exact message or annotation revision. The reader
 /// cannot choose a local archive or authorize a write on the user's behalf.
-fn local_action(label: &str, reference: &str, action: &str) -> Markup {
-    let command = format!(
-        "polylogue --corpus CHOOSE {} {action}",
-        crate::shell_quote(reference)
-    );
+fn local_action(label: &str, reference: &str, action: &[&str]) -> Markup {
+    let command =
+        crate::commands::template(std::iter::once(reference).chain(action.iter().copied()));
     html! { details { summary { (label) }
         p { "Replace " code { "--corpus CHOOSE" } " with this archive's corpus or " code { "--archive PATH" } "." }
         code class="ready-call" { (command) }
-        @if action == "note -" {
+        @if action == ["note", "-"] {
             p { "Type your note in the terminal, then press Ctrl-D on a new line. Find it under Notes." }
         }
     } }
@@ -520,11 +518,8 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         text: reference.clone(),
     });
     forms.push(web_shell::protocol::CopyForm {
-        label: "command".into(),
-        text: format!(
-            "polylogue --corpus CHOOSE {} read",
-            crate::shell_quote(reference)
-        ),
+        label: "CLI template".into(),
+        text: crate::commands::template([reference.as_str(), "read"]),
     });
     let copy = web_shell::protocol::CopyTarget {
         label: "Message".into(),
@@ -534,7 +529,7 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         a href=(format!("/m/{}", encode_url_component(&message.to_string()))) title=(reference) { "Permalink" }
         " " a href=(message_url(&message, "around=3")) { "In conversation" }
         " " (copy.render(html! {}))
-        (local_action("Add note", &format!("message:{message}"), "note -"))
+        (local_action("Add note", &format!("message:{message}"), &["note", "-"]))
     } }
 }
 fn item_markup(

@@ -15,7 +15,7 @@ pub fn cli_command(
     table: &OperationDeclarations,
     request: &RunnableRequest,
 ) -> Result<String, Failure> {
-    table.cli_command_with(request, &["--corpus", "CHOOSE"])
+    crate::commands::request_template(table, request)
 }
 
 pub mod page_view;
@@ -100,7 +100,7 @@ impl Page {
                         a href="/search?q=annotations" { "Notes" } " · "
                         a href="/search?q=pages" { "Pages" }
                     }
-                    (body) details { summary { "Run locally" } "Replace " code { "--corpus CHOOSE" } " with " code { "--corpus NAME" } " or " code { "--archive PATH" } " for this archive. Use the same connection for MCP." } script type="module" src="/assets/reader.js" {} })
+                    (body) details { summary { "CLI templates · choose this archive before running" } "Replace " code { "--corpus CHOOSE" } " with " code { "--corpus NAME" } " or " code { "--archive PATH" } " for this archive. Use the same connection for MCP." } script type="module" src="/assets/reader.js" {} })
                 .into_string(),
         )
     }

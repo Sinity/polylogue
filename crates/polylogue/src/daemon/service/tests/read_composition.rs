@@ -344,12 +344,14 @@ fn fixed_read_continuations_carry_the_accepted_outer_options_and_owner() {
 fn streamed_child_open_inherits_outer_options_with_its_own_target_and_deadline() {
     let (_archive, runtime) = morrow();
     let d = &runtime.daemon;
-    let call = read_call(request(
+    let mut read = request(
         &Reference::Session(session(2)).to_string(),
         View::Dialogue,
         ReadDelivery::Stream,
         ReadBudget::Default,
-    ));
+    );
+    read.options.show.push("spawns:card".into());
+    let call = read_call(read);
     let parent = with_outer_options(call.request.clone());
     let (bytes, answer) = Call::from_request(&parent)
         .caller(call.caller.clone())
@@ -408,6 +410,7 @@ fn html_links_a_delegation_only_when_the_export_includes_its_session() {
                 .map(|&n| Reference::Session(session(n)))
                 .collect(),
         );
+        read.options.show.push("spawns:card".into());
         read.format = Format::Html;
         let (bytes, answer) = read_call(read).answer_with_events(&runtime.daemon);
         let records = delivered_records(&bytes, &answer);

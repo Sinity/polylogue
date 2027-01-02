@@ -288,7 +288,13 @@ fn render_table(
                         crate::terminal::inline(&conversation.context())
                     )?;
                 }
-                if let Some(snippet) = marked(&row["snippet"], "", "", crate::terminal::inline) {
+                let (open, close) = if color {
+                    ("\x1b[1m", "\x1b[0m")
+                } else {
+                    ("", "")
+                };
+                if let Some(snippet) = marked(&row["snippet"], open, close, crate::terminal::inline)
+                {
                     for line in wrap_text(
                         &snippet,
                         width.map_or(usize::MAX, |w| w.saturating_sub(4).max(1)),
@@ -298,7 +304,7 @@ fn render_table(
                 }
                 attached(row, out, "    ")?;
             }
-            return footer(data, format, out, counted, shown_notes, labels);
+            return footer(data, format, out, counted, shown_notes);
         }
         let tools = data["unit"] == "tool_calls";
         let mut widths: Vec<_> = columns
@@ -413,12 +419,12 @@ fn render_table(
             &widths,
         )?;
     }
-    footer(data, format, out, counted, shown_notes, labels)
+    footer(data, format, out, counted, shown_notes)
 }
 
 /// Grapheme boundaries safe for a terminal line break. The only control
 /// sequences in these escaped fields are the renderer's own SGR marks.
-fn display_clusters(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(crate) fn display_clusters(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
     let mut in_mark = false;
@@ -433,7 +439,7 @@ fn display_clusters(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
         })
 }
 
-fn display_width(text: &str) -> usize {
+pub fn display_width(text: &str) -> usize {
     if text.is_ascii() && !text.contains('\x1b') {
         return text.len();
     }
@@ -1075,7 +1081,6 @@ fn footer(
     out: &mut dyn Write,
     counted: bool,
     shown_notes: &[String],
-    labels: RowLabels<'_>,
 ) -> io::Result<()> {
     let mut lines = vec![];
     // How much was shown and the calls that page on are the answer's own
@@ -1097,7 +1102,7 @@ fn footer(
             serde_json::from_value(registration.clone())?;
         if format == Format::Html {
             registration_detail = Some(evidence);
-        } else if labels == RowLabels::References || evidence.pre_registered() {
+        } else if evidence.pre_registered() {
             lines.push(evidence.to_string());
         }
     }

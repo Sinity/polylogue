@@ -6,6 +6,7 @@ use polylogue_model::Reference;
 use polylogue_model::annotation::{AnnotationKind, LinkRole, TargetState, values};
 use polylogue_model::page::{PlacedSlot, SlotBody, page_reference, reading_order};
 use polylogue_model::read::PageReview;
+use polylogue_render::commands::shell_line;
 use polylogue_store::StoreError;
 use polylogue_store::annotations::StoredPage;
 use std::collections::BTreeSet;
@@ -171,7 +172,7 @@ pub(super) fn entry_for(
     if full {
         item.quotes.push(Quote {
             text: body,
-            pull: format!("polylogue {target} read"),
+            pull: shell_line([&target.to_string(), "read"]),
             refs,
             ..Quote::default()
         });

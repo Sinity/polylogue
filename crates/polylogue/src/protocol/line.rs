@@ -96,8 +96,12 @@ impl Candidate {
                 cells.get("last_active"),
             ) {
                 (polylogue_model::Reference::Session(_), None, Some(_)) => {
-                    let session =
+                    let mut session =
                         polylogue_render::results::conversation::Conversation::from_row(cells);
+                    // The picker carries the repository in a separate field.
+                    if session.project == cells.get("repo").and_then(Value::as_str) {
+                        session.project = None;
+                    }
                     let context = session.context();
                     match (session.activity, context.is_empty()) {
                         (Some(at), true) => format!("Last active {at}"),
@@ -129,6 +133,15 @@ impl Candidate {
 pub use super::verbs::Step;
 
 impl Rows {
+    /// Resolve the saved query on the daemon, including authored overrides.
+    pub(crate) fn recent(limit: u64) -> Self {
+        Self {
+            selection: Some("query:recent".into()),
+            page_size: NonZeroU64::new(limit),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn selects_attachment(&self) -> bool {
         let single = match self.references.as_slice() {
             [r] => Some(r.as_str()),

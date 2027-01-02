@@ -118,7 +118,12 @@ fn resume(
                 {
                     return Err(Failure::refusal(Reason::NoHarnessFork {
                         session: session.to_string(),
-                        line: format!("polylogue {session} resume --in HARNESS"),
+                        line: polylogue_render::commands::shell_line([
+                            &session.to_string(),
+                            "resume",
+                            "--in",
+                            "HARNESS",
+                        ]),
                     }));
                 }
                 if let Some(cwd) = plan

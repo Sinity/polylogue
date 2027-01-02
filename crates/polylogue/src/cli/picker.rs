@@ -854,7 +854,12 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
         let mut word = word;
         while !word.is_empty() {
             let line = lines.last_mut().unwrap();
-            if !line.is_empty() && line.len() + word.len() + 1 > width {
+            if !line.is_empty()
+                && polylogue_render::results::display_width(line)
+                    + polylogue_render::results::display_width(word)
+                    + 1
+                    > width
+            {
                 lines.push(String::new());
                 continue;
             }
@@ -969,15 +974,15 @@ fn draw(
         );
         let label = if row.reference.starts_with("session:") {
             use polylogue_render::results::conversation::{compact, title};
-            let facts = if row.description.is_empty() {
-                &row.repository
-            } else {
-                &row.description
-            };
+            let facts = [row.repository.as_str(), row.description.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ");
             compact(
                 title(&row.title, &row.first_prompt),
-                facts,
-                width.saturating_sub(marker.chars().count()),
+                &facts,
+                width.saturating_sub(polylogue_render::results::display_width(&marker)),
             )
         } else {
             let name = if row.title.is_empty() {

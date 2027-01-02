@@ -7,7 +7,6 @@ pub const RECENT_SESSIONS: u64 = 30;
 /// The built-in saved queries Home shows, as bare `polylogue` does.
 pub const WAITING: &str = "query:waiting";
 pub const RUNNING: &str = "query:running";
-pub const RECENT: &str = "query:recent";
 
 /// One section's listing: what its request answered and the command line
 /// that repeats it.

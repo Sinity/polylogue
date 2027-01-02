@@ -270,7 +270,7 @@ impl PreparedQuery<'_, '_> {
             }
         } else {
             answer.note(format!(
-                "count deferred; run the exact count without a deadline: polylogue {} --deadline none",
+                "count deferred; run {} on the same archive with no deadline",
                 polylogue_render::shell_quote(&format!("{} | count", program.query))
             ));
         }
@@ -301,7 +301,7 @@ fn explain_counts(
 
 fn note_unfinished_counts(answer: &mut QueryAnswer, query: &str) {
     answer.note(format!(
-        "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
+        "some explanation counts are unknown; explain {} on the same archive with no deadline",
         polylogue_render::shell_quote(query)
     ));
 }
@@ -669,22 +669,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         if why && explanations.is_none() {
             note_unfinished_counts(&mut answer, plan.text());
         }
-        // A first page that holds every row counts them: the count statement
-        // would read them all again. An offset without a cut leaves rows out.
-        let counted = match &mut answer.value {
-            crate::protocol::query::Answer::Rows(rows)
-                if program.window.is_none_or(|window| window.count.is_some())
-                    && !program.counts_near
-                    && ask.cursor.is_none()
-                    && rows.next.is_none() =>
-            {
-                let count = rows.rows.len() as u64;
-                rows.count = Some(count);
-                reader.page_counted(&program, count)?;
-                true
-            }
-            _ => false,
-        };
+        let counted = ask.cursor.is_none() && answer.value.count().is_some();
         let uses_postings = program.uses_search_postings();
         let count_program = if fixed.is_some()
             || (call.is_some() && ask.cursor.is_some())
@@ -699,9 +684,6 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         // Authored overrides carry the annotation's revision instead.
         let quiet_live_queue = empty
             && !why
-            && call
-                .and_then(|call| call.invocation.accepted_request())
-                .is_some_and(|request| request.format == command_surface::Format::Text)
             && plan.saved_source().is_some_and(|name| {
                 matches!(name, "waiting" | "running")
                     && plan.definitions().iter().any(|definition| {
@@ -734,9 +716,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
 /// envelope. Keep a single oversized row intact so every cursor advances.
 fn row_range(
     rows: &[Value],
-    program: Option<&Program>,
     tokens: Option<usize>,
     before: bool,
+    mut charge: impl FnMut(&Value) -> Result<usize, Failure>,
 ) -> Result<std::ops::Range<usize>, Failure> {
     let Some(mut left) = tokens else {
         return Ok(0..rows.len());
@@ -744,16 +726,7 @@ fn row_range(
     let mut shown = 0;
     for i in 0..rows.len() {
         let row = &rows[if before { rows.len() - 1 - i } else { i }];
-        let projected;
-        let value = if let Some(program) = program {
-            let mut fields = row.clone();
-            present(program, &mut fields)?;
-            projected = fields;
-            &projected
-        } else {
-            row
-        };
-        let cost = polylogue_model::read::estimate_tokens(&value.to_string());
+        let cost = charge(row)?;
         if shown > 0 && cost > left {
             break;
         }
@@ -815,6 +788,7 @@ fn answer(
         }));
     }
     let mut moved_note = None;
+    let mut projected = Vec::new();
     let (
         PageRows {
             mut rows,
@@ -856,7 +830,9 @@ fn answer(
                 Ok(())
             },
         )?;
-        let keep = row_range(&rows, None, tokens, place.before)?;
+        let keep = row_range(&rows, tokens, place.before, |row| {
+            Ok(polylogue_model::read::estimate_tokens(&row.to_string()))
+        })?;
         let end = start + keep.end as u64;
         let start = start + keep.start as u64;
         let selected = &selected[keep.clone()];
@@ -884,7 +860,26 @@ fn answer(
         moved_note = moved_before(reader, program, place, paging, &read_position);
         polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
         let mut hits = enrich(reader, program, &mut page.rows)?;
-        let keep = row_range(&page.rows, Some(program), tokens, place.before)?;
+        // A complete first page proves the population even when the
+        // transport budget keeps only a prefix of those rows.
+        let count = (place.position.is_none()
+            && page.next.is_none()
+            && program.window.is_none_or(|window| window.count.is_some())
+            && !program.counts_near)
+            .then_some(page.rows.len() as u64);
+        if let Some(count) = count {
+            reader.page_counted(program, count)?;
+        }
+        let keep = row_range(&page.rows, tokens, place.before, |row| {
+            let shown = polylogue_store::query::execute::project(program, row)?;
+            let cost = polylogue_model::read::estimate_tokens(&shown.to_string());
+            projected.push(shown);
+            Ok(cost)
+        })?;
+        projected.truncate(keep.len());
+        if place.before {
+            projected.reverse();
+        }
         if keep.len() < page.rows.len() {
             page.offset += keep.start as u64;
             page.rows.truncate(keep.end);
@@ -921,7 +916,7 @@ fn answer(
         } else {
             None
         };
-        (page, references, hits, None)
+        (page, references, hits, count)
     };
     let short_references = references
         .as_deref()
@@ -944,7 +939,9 @@ fn answer(
     } else {
         Vec::new()
     };
-    if fixed.is_none() {
+    if !projected.is_empty() {
+        rows = projected;
+    } else if fixed.is_none() {
         for row in &mut rows {
             present(program, row)?;
         }

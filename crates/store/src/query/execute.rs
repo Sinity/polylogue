@@ -1363,6 +1363,12 @@ pub fn attach(
 
 /// Shape declared output columns and keep generated snippets.
 pub fn present(program: &Program, row: &mut Value) -> Result<(), StoreError> {
+    *row = project(program, row)?;
+    Ok(())
+}
+
+/// Keep the raw row for cursor edges, logical coordinates and references.
+pub fn project(program: &Program, row: &Value) -> Result<Value, StoreError> {
     let mut output = serde_json::Map::new();
     for col in &program.columns {
         let mut value = row[program.column_slot(&col.name)].clone();
@@ -1380,8 +1386,7 @@ pub fn present(program: &Program, row: &mut Value) -> Result<(), StoreError> {
     {
         output.entry("snippet").or_insert_with(|| snippet.clone());
     }
-    *row = Value::Object(output);
-    Ok(())
+    Ok(Value::Object(output))
 }
 
 /// Times leave as RFC 3339 in `zone` (the query's logical-day zone), with

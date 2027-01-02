@@ -8,6 +8,7 @@ use super::{BriefContext, PreparedBrief, delivered, first_line};
 use polylogue_model::annotation::AnnotationKind;
 use polylogue_model::user::LeftOut;
 use polylogue_model::{DeliveryEvent, Reference, SessionId, Timestamp};
+use polylogue_render::commands::shell_line;
 use polylogue_render::terminal::escape;
 use polylogue_store::StoreError;
 use polylogue_store::selection::ProviderPage;
@@ -68,11 +69,11 @@ pub(super) fn index(
         ),
         items,
         "sessions",
-        "polylogue REF brief",
+        &shell_line(["REF", "brief"]),
     );
     fit.finish(
         DeliveryEvent::SessionBrief,
-        "\n`polylogue REF brief` for any of these.",
+        &format!("\n`{}` for any of these.", shell_line(["REF", "brief"])),
     )
 }
 
@@ -81,8 +82,12 @@ pub(crate) fn missing_session(session: &SessionId) -> String {
     if let Some(origin) = polylogue_sources::origin::by_name(session.origin().as_str())
         && origin.web.is_some()
     {
-        write!(text, "; capture it with `polylogue import {}`", origin.name)
-            .expect("writing to a String");
+        write!(
+            text,
+            "; capture it with `{}`",
+            shell_line(["import", origin.name])
+        )
+        .expect("writing to a String");
     }
     text
 }
@@ -278,7 +283,7 @@ pub(super) fn takeover(
             )),
         }
     }
-    let pull = format!("polylogue {id} read");
+    let pull = shell_line([&id.to_string(), "read"]);
     fit.section("Recorded goal:", goals, "goal", &pull);
     fit.section(
         "Instructions recorded at the session's start:",
@@ -314,7 +319,7 @@ pub(super) fn takeover(
                 let answered = Reference::Message(answer.message).to_string();
                 Item::new(answered.clone(), vec![answered.clone()]).quoting(Quote {
                     text: answer.text,
-                    pull: format!("polylogue {answered} read"),
+                    pull: shell_line([&answered.to_string(), "read"]),
                     ..Quote::default()
                 })
             }),

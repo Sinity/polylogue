@@ -68,6 +68,17 @@ fn discovery_opens_each_morrow_title_without_changing_content_rows() {
         assert_eq!(shown["references"], primary["references"], "{title}");
         assert_eq!(shown["count"], primary["count"], "{title}");
     }
+    let preview = cli(&d, &["Date parsing", "note", "check", "--dry-run"]);
+    let step = &preview.value().unwrap()["reply"]["steps"][0]["outcome"];
+    let would = step["would"].as_str().unwrap();
+    assert!(
+        would.contains("README wording")
+            && would.contains(&format!("session:{}", polylogue_testkit::session(8))),
+        "{preview:?}"
+    );
+    for n in [2, 4] {
+        assert!(!would.contains(&polylogue_testkit::session(n).to_string()));
+    }
     for selection in [
         "sessions where title:\"Date parsing\"",
         "Date parsing | count",
