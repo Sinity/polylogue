@@ -23,9 +23,7 @@ pub(crate) struct Live;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct State {
     facts: LiveFacts,
-    #[serde(default)]
     calls: RunningCalls,
-    #[serde(default)]
     windows: OpenWindows,
 }
 

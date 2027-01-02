@@ -15,7 +15,7 @@ pub(crate) fn age_ordered_rule(conn: &rusqlite::Connection, name: &str, version:
         .map(|&(member, current)| (member, if member == name { version } else { current }))
         .collect();
     assert!(members.iter().any(|&(member, _)| member == name));
-    let stamp = super::ordered::version_of(&members, super::ordered::CODEC_VERSION);
+    let stamp = super::ordered::version_of(&members);
     assert_ne!(stamp, super::ordered::version());
     conn.execute(
         "UPDATE summary_state SET version=?1 WHERE name='ordered'",
@@ -306,7 +306,7 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     let conn =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     // A checkpoint from an older title rule that lost the untitled prompt.
-    write_plain_checkpoints(&conn, |state| state["title"] = Json::Null);
+    discard_encoding(&conn);
     age_ordered_rule(&conn, "title", 7);
     conn.execute("UPDATE session SET prompt_title='A later prompt'", [])
         .unwrap();
@@ -323,73 +323,57 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     assert_eq!(w.writer.summarize().unwrap(), 0);
 }
 
-/// Converts the saved states to the plain JSON checkpoints of an earlier build.
-fn write_plain_checkpoints(conn: &rusqlite::Connection, edit: impl Fn(&mut Json)) {
-    let checkpoints: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
-        .prepare("SELECT session_pk, after, state FROM summary_resume")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert!(!checkpoints.is_empty());
-    for (session, after, packed) in checkpoints {
-        let mut state: Json = crate::encoding::unpack_json(&packed).unwrap();
-        edit(&mut state);
-        let raw = serde_json::to_vec(&state).unwrap();
-        conn.execute(
-            "UPDATE summary_resume SET state=?3 WHERE session_pk=?1 AND after=?2",
-            rusqlite::params![session, after, raw],
-        )
-        .unwrap();
-    }
+/// Simulate a checkpoint whose encoding this build cannot use.
+fn discard_encoding(conn: &rusqlite::Connection) {
+    assert!(
+        conn.execute("UPDATE summary_resume SET state=X'7B7D'", [])
+            .unwrap()
+            > 0
+    );
 }
 
 #[test]
-fn only_complete_instant_counts_survive_the_clock_rule_change() {
+fn an_unreadable_checkpoint_costs_only_the_next_edit_of_that_session() {
     let mut w = WriterArchive::new();
-    for name in ["exact", "uncertain", "edited"] {
+    for name in ["a", "b"] {
         w.write(name, prose(name, 1, 1000, "row"));
     }
+    let published = "SELECT native_id,summary_commit_number,prompt_title FROM session ORDER BY id";
+    let before = w.rows(published);
     w.writer.stop();
-    let mut index =
+    let counts = "SELECT native_id,message_count FROM session ORDER BY id";
+    let db =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    let pending = |conn: &rusqlite::Connection| -> String {
-        conn.query_row(
-            "SELECT coalesce(group_concat(s.native_id, ',' ORDER BY s.native_id),'') FROM summary_pending p JOIN session s ON s.pk=p.session_pk",
-            [], |row| row.get(0)).unwrap()
-    };
-    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
-    assert_eq!(pending(&index), "", "unchanged restart");
-    drop(index);
+    discard_encoding(&db);
+    // A compressed but structurally unusable entry must also miss.
+    db.execute(
+        "UPDATE summary_resume SET state=?1 WHERE session_pk=(SELECT pk FROM session WHERE native_id='a')",
+        [crate::encoding::pack_bytes(b"{}").unwrap()]).unwrap();
+    drop(db);
     w.restart();
-    w.write_underived("edited", prose("edited", 2, 2000, "append"));
-    w.writer.stop();
-    let mut index =
-        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
-    assert_eq!(pending(&index), "edited", "one appended session");
-    age_ordered_rule(&index, "values", 3);
-    index
-        .execute(
-            "DELETE FROM session_field_count WHERE field='own_span'
-        AND session_pk=(SELECT pk FROM session WHERE native_id='uncertain')",
-            [],
-        )
-        .unwrap();
-    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
-    assert_eq!(pending(&index), "edited,uncertain", "rule upgrade");
-    drop(index);
-    w.restart();
-    w.writer.summarize().unwrap();
-    w.write("exact", prose("exact", 2, 3000, "append after restart"));
+    assert_eq!(w.writer.summarize().unwrap(), 0);
+    assert_eq!(w.rows(published), before);
+    w.write("a", prose("a", 2, 2000, "append"));
+    assert_eq!(
+        w.rows(counts),
+        vec![
+            json!({"native_id":"a","message_count":2}),
+            json!({"native_id":"b","message_count":1})
+        ]
+    );
+    assert_eq!(w.rows(published)[1], before[1]);
     assert_eq!(
         one(
             &w,
-            "SELECT sum(count) AS n FROM session_field_count WHERE field='own'"
-        )["n"],
-        5
+            "SELECT group_concat(native_id) AS untouched FROM summary_resume r JOIN session s ON s.pk=r.session_pk WHERE r.state=X'7B7D'"
+        ),
+        json!({"untouched":"b"})
     );
+    w.restart();
+    w.write("a", prose("a", 3, 3000, "next"));
+    assert_eq!(w.rows(counts)[0]["message_count"], 3);
+    w.write("b", prose("b", 2, 3000, "edit after miss"));
+    assert_eq!(w.rows(counts)[1]["message_count"], 2);
 }
 
 #[test]
@@ -403,20 +387,14 @@ fn older_completion_checkpoints_cannot_supply_message_groups() {
     w.writer.stop();
     let index =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    age_ordered_rule(&index, "values", 2);
+    age_ordered_rule(&index, "values", 3);
     index
         .execute(
             "DELETE FROM session_field_count WHERE field IN ('own','own_span')",
             [],
         )
         .unwrap();
-    write_plain_checkpoints(&index, |state| {
-        let values = &mut state["values"];
-        *values = values["values"].take();
-        let counts = values["counts"].as_object_mut().unwrap();
-        counts.remove("own");
-        counts.remove("own_span");
-    });
+    discard_encoding(&index);
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();
@@ -512,7 +490,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
             .versions
     };
     let old_cursor = line_version(&index);
-    write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
+    discard_encoding(&index);
     let old_stamp = age_ordered_rule(&index, "title", 7);
     index
         .execute_batch(
@@ -2125,10 +2103,6 @@ fn appending_to_a_long_session_folds_only_about_what_was_appended() {
         .collect();
     w.write("s", messages);
     w.writer.stop();
-    let index =
-        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    write_plain_checkpoints(&index, |_| {});
-    drop(index);
     w.restart();
     let before = crate::summary::rows_summarized();
     let more = (20_000..20_010u32)
@@ -2228,7 +2202,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
     // An earlier build with an older values rule derived every session;
     // `c` was computed again under the current rules before the move was
     // recorded.
-    let old = age_ordered_rule(&index, "values", 1);
+    let old = age_ordered_rule(&index, "values", 3);
     let c = w.session_pk("claude-code:c");
     index
         .execute(

@@ -453,7 +453,6 @@ struct CallPlacement {
     furthest_result: Option<OrderKey>,
     /// The latest end time of these calls: a background call can end after
     /// later messages, so no message before that time is settled.
-    #[serde(default)]
     latest_end: Option<i64>,
     /// An unpaired call in or after the latest model message of these rows.
     waiting: bool,
@@ -768,7 +767,7 @@ impl OrderedSummary for SessionSpan {
         if state.whole_from.is_none() {
             state.with_code.settle();
         } else if !state.with_code.pending.is_empty() {
-            // Retain a real row as evidence even for older readers. If all
+            // Keep evidence of an own message for has_messages(). If all
             // rows were settled, the prefix already provides that evidence.
             // A change removing the replay trigger resumes before this state.
             state.with_code.pending.truncate(1);
