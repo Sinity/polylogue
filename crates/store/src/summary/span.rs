@@ -37,8 +37,7 @@ const UNSETTLED_TAIL: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
-    /// Every call counted, until a whole replay takes over. From then on
-    /// only the presence of an own message matters to this calculation.
+    /// Every call counted until a whole replay takes over.
     with_code: SpanCalculation,
     /// The first row after which the intervals are read whole: it has a call
     /// a script ran, shown or not, or a recorded or coarse clock, and those
@@ -575,10 +574,6 @@ impl State {
 }
 
 impl SpanCalculation {
-    fn has_messages(&self) -> bool {
-        !self.prefix.is_empty() || !self.pending.is_empty()
-    }
-
     fn can_resume(&self, start: i64) -> bool {
         self.prefix.end.as_ref().is_none_or(|(_, at)| start >= *at)
     }
@@ -766,16 +761,10 @@ impl OrderedSummary for SessionSpan {
                 if m.calls.iter().any(|c| c.run_by_script) || (m.own && coarse_clock(m)) {
                     state.whole_from.get_or_insert_with(|| m.key.clone());
                 }
-                if m.own {
-                    if state.whole_from.is_none() {
-                        state
-                            .stream
-                            .push(ClockMessage::new(m, None, false), None, out);
-                    } else if state.with_code.has_messages() {
-                        // An early start cannot invalidate a settlement
-                        // that the answer will never use.
-                        return Ok(ResumeCheck::Continue);
-                    }
+                if m.own && state.whole_from.is_none() {
+                    state
+                        .stream
+                        .push(ClockMessage::new(m, None, false), None, out);
                     return Ok(state.with_code.add(m, |_| true));
                 }
             }
@@ -786,21 +775,17 @@ impl OrderedSummary for SessionSpan {
     fn rest(state: &mut State) {
         if state.whole_from.is_none() {
             state.with_code.settle();
-        } else if !state.with_code.pending.is_empty() {
-            // Keep evidence of an own message for has_messages(). If all
-            // rows were settled, the prefix already provides that evidence.
-            // A change removing the replay trigger resumes before this state.
-            state.with_code.pending.truncate(1);
-            state.with_code.prefix = Prefix::default();
+        } else {
+            // Removing the replay trigger resumes before this state.
+            state.with_code = SpanCalculation::default();
+            state.events = None;
         }
     }
 
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         out.interval_first = state.stream.ordinal - out.intervals.len();
         if let Some(from) = &state.whole_from {
-            // With no own messages, even ordinary events can move the
-            // endpoints. Otherwise only messages and their clocks matter.
-            if cx.timing_unchanged && state.with_code.has_messages() {
+            if cx.timing_unchanged {
                 return Ok(());
             }
             let mut calls = super::counts::CallGroups::new();

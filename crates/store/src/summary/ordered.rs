@@ -1261,7 +1261,10 @@ impl OrderedSummaryDriver<'_> {
                     // published timing. Check both kinds of membership,
                     // including clocks removed by this change.
                     let messages_intact = prior.rows.last_message.is_some();
-                    cx.timing_unchanged = !timing_changed
+                    // Even an ordinary event can move a session's endpoints
+                    // when it has no own messages.
+                    cx.timing_unchanged = states.counts.has_messages()
+                        && !timing_changed
                         && (prior.appended || (messages_intact && timing.clocks_before(from)));
                     if !prior.appended && !messages_intact {
                         timing.messages.before(from);
