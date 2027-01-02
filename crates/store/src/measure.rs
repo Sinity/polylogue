@@ -264,7 +264,11 @@ impl Paging {
                     next: (end < count).then(|| vec![end.into()]),
                 });
             }
-            Self::Facets => (facets::query(options)?, vec![], ["family", "value"]),
+            Self::Facets => (
+                facets::query(reader.conn()?, options)?,
+                vec![],
+                ["family", "value"],
+            ),
             Self::Responses => {
                 let (sql, params) = usage::responses_query(scope, options);
                 (sql, params, ["time_order", "id"])
