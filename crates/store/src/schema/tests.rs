@@ -158,26 +158,61 @@ const TWO: ArchiveFile = ArchiveFile {
 };
 
 #[test]
-fn the_sparse_extent_index_can_come_and_go_without_changing_the_archive() {
+fn both_inputs_layouts_advance_atomically_to_one_definition() {
+    let second = ArchiveFile {
+        steps: &INPUTS.steps[..2],
+        ..INPUTS
+    };
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inputs.db");
+        let conn = open(&path, &second, false).unwrap();
+        if indexed {
+            conn.execute_batch(INPUTS.steps[2]).unwrap();
+        }
+        let before = schema_rows(&conn, "main").unwrap();
+        drop(conn);
+        crate::fault::arm("archive.step", "inputs", crate::fault::Action::Fail, 0, 1);
+        open(&path, &INPUTS, true).unwrap_err();
+        crate::fault::clear();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn, "main").unwrap(), 2);
+        assert_eq!(schema_rows(&conn, "main").unwrap(), before);
+        drop(conn);
+        let conn = open(&path, &INPUTS, true).unwrap();
+        assert_eq!(
+            schema_rows(&conn, "main").unwrap(),
+            declared_rows(INPUTS.steps).unwrap()
+        );
+        assert_eq!(
+            crate::meta_get(&conn, "commit_number").unwrap().as_deref(),
+            Some("0")
+        );
+        assert!(matches!(
+            inspect(&path, &second, true, &id()),
+            Err(StoreError::NewerSchema { .. })
+        ));
+        conn.execute_batch("DROP INDEX extent_long_end").unwrap();
+        assert!(matches!(
+            inspect(&path, &INPUTS, true, &id()),
+            Err(StoreError::SchemaDiffers { .. })
+        ));
+    }
+}
+
+#[test]
+fn inputs_refuse_a_different_definition_before_advancing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inputs.db");
-    let conn = open(&path, &INPUTS, false).unwrap();
-    let before = schema_rows(&conn, "main").unwrap();
+    let second = ArchiveFile {
+        steps: &INPUTS.steps[..2],
+        ..INPUTS
+    };
+    let conn = open(&path, &second, false).unwrap();
     let reader = Connection::open_in_memory().unwrap();
     reader
         .execute("ATTACH ?1 AS inputs", [path.to_str().unwrap()])
         .unwrap();
-    let accepts = || {
-        assert!(!inspect(&path, &INPUTS, true, &id()).unwrap().is_older());
-        assert_eq!(archive_file::check(&reader, &INPUTS).unwrap(), None);
-        assert_eq!(user_version(&conn, "main").unwrap(), INPUTS.version());
-    };
-    accepts();
-    conn.execute_batch(include_str!("long_extent.sql")).unwrap();
-    accepts();
-    conn.execute_batch("DROP INDEX extent_long_end").unwrap();
-    accepts();
-    assert_eq!(schema_rows(&conn, "main").unwrap(), before);
     for other in [
         "CREATE INDEX extent_long_end ON extent(input, chain, chain_offset + length) WHERE length > 262145",
         "CREATE UNIQUE INDEX extent_long_end ON extent(input, chain, chain_offset + length) WHERE length > 262144",

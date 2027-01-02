@@ -83,32 +83,6 @@ fn a_hook_event_never_creates_a_session() {
     assert_eq!(w.count(on_h1), 2, "the events attached to it");
 }
 
-/// Hook files stored under the envelope version before the current one take
-/// the current one at the index's open, without their originals being read.
-#[test]
-fn hook_files_of_the_version_before_are_not_read_again() {
-    let w = ClaudeHome::new();
-    let spool = hook_spool(&w);
-    let line = hook_line(1, "SessionStart", "h1", serde_json::json!({"cwd": "/proj"}));
-    fs::write(spool.join("4242.ndjson"), line).unwrap();
-    let pass = |w: &ClaudeHome| {
-        let (mut e, _lock) = w.engine(64 << 20);
-        let pass = e.run_until_idle().unwrap();
-        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        pass.bytes_read
-    };
-    assert_ne!(pass(&w), 0);
-    {
-        let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
-        polylogue_store::fixture::parse_before_narrow_change(&archive, "hook-spool").unwrap();
-    }
-    let older =
-        "SELECT count(*) AS n FROM parse_state WHERE parser_version LIKE '%hook-envelope=3%'";
-    assert_eq!(w.count(older), 1);
-    assert_eq!(pass(&w), 0);
-    assert_eq!(w.count(older), 0);
-}
-
 /// Lines written while no daemon runs, in a file it knows and in one a hook
 /// made for itself, are read at the next start, each once.
 #[test]

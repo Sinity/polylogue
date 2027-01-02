@@ -62,6 +62,16 @@ impl Blobs {
         &self.root
     }
 
+    /// The archive's current manifest, when the original needed conversion.
+    pub fn bundle_manifest(&self, input: &str, chain: i64) -> Result<Option<Vec<u8>>> {
+        let conn = open_catalog(&self.catalog)?;
+        Ok(conn.query_row(
+            "SELECT bundle_manifest FROM inputs.chain WHERE input=?1 AND number=?2",
+            rusqlite::params![input, chain],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn extent(&self, hash: &hashed_blobs::Hash) -> Result<hashed_blobs::Extent> {
         let _timing: crate::timing::TimedStageTimer =
             crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);

@@ -588,24 +588,14 @@ fn a_sparse_seek_keeps_long_extents_exact_boundaries_and_distant_overlaps() {
     w.add(0, K + 2, 0, &bytes);
     w.add(K + 2, K, 0, &bytes);
     w.add(2 * K + 2, 3, 0, b"end");
-    let verify = || {
-        for start in [0, K, K + 1, K + 2, 2 * K + 1, 2 * K + 2] {
-            let chain = load(start, start + 1).unwrap();
-            let expected = if start == 2 * K + 2 { b'e' } else { b'x' };
-            assert_eq!(
-                chain.read_range(&w.store, start, start + 1).unwrap(),
-                [expected]
-            );
-        }
-    };
-    verify();
-    w.conn
-        .execute_batch(
-            &include_str!("../../schema/long_extent.sql")
-                .replace("INDEX extent_long_end", "INDEX inputs.extent_long_end"),
-        )
-        .unwrap();
-    verify();
+    for start in [0, K, K + 1, K + 2, 2 * K + 1, 2 * K + 2] {
+        let chain = load(start, start + 1).unwrap();
+        let expected = if start == 2 * K + 2 { b'e' } else { b'x' };
+        assert_eq!(
+            chain.read_range(&w.store, start, start + 1).unwrap(),
+            [expected]
+        );
+    }
     // The distant first extent now covers the tail. Looking at just
     // the predecessor or trusting an observed maximum would miss it.
     w.conn
@@ -613,10 +603,6 @@ fn a_sparse_seek_keeps_long_extents_exact_boundaries_and_distant_overlaps() {
             "UPDATE inputs.extent SET length=?1 WHERE chain_offset=0",
             [2 * K + 5],
         )
-        .unwrap();
-    assert!(load(2 * K + 3, 2 * K + 5).is_err());
-    w.conn
-        .execute_batch("DROP INDEX inputs.extent_long_end")
         .unwrap();
     assert!(load(2 * K + 3, 2 * K + 5).is_err());
 }

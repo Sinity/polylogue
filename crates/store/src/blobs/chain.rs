@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) use reader::TransactionChain;
 mod extents;
 #[cfg(test)]
 pub(crate) use extents::declared_rows;

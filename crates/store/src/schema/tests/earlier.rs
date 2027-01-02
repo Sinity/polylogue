@@ -152,7 +152,10 @@ fn an_archive_with_rows_in_its_first_version_keeps_them_in_this_one() {
         ]
     );
     assert_eq!(
-        lines(&inputs, "SELECT * FROM chain ORDER BY input, number"),
+        lines(
+            &inputs,
+            "SELECT input, number, commit_number FROM chain ORDER BY input, number"
+        ),
         [
             "file 3000000 3",
             "live 1000000 1",
@@ -304,11 +307,6 @@ fn assert_same_as_uninterrupted(paths: &crate::paths::HomePaths) {
             assert_eq!(user_version(&conn, "main").unwrap(), file.version());
             assert_eq!(schema_rows(&conn, "main").unwrap(), {
                 let expected = laid_out(file.steps).unwrap();
-                if file.schema == INPUTS.schema {
-                    expected
-                        .execute_batch(include_str!("../long_extent.sql"))
-                        .unwrap();
-                }
                 schema_rows(&expected, "main").unwrap()
             });
             assert_eq!(lines(&conn, "PRAGMA integrity_check"), ["ok"]);

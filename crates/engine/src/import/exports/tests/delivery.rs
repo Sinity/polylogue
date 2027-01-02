@@ -583,3 +583,35 @@ fn renamed_transcript_replays_the_same_deliveries_after_each_cut() {
         assert_eq!(delivered, &expected[..cut]);
     }
 }
+
+#[test]
+fn a_new_index_uses_the_migrated_manifest_after_the_source_disappears() {
+    let home = ClaudeHome::new();
+    let header = json!({"record":"manifest","data":{
+        "format":"polylogue-bundle","version":2,
+        "query":format!("query:{}", "ab".repeat(32)), "query_text":"annotations",
+        "ran_at":"2026-01-02T03:04:05.678Z",
+        "read_position":{"index_instance":"archive","index":1,"inputs":2,"authored":3,"queries":4},
+        "counts":polylogue_model::bundle::Counts::default(),
+        "flags":{"format":"jsonl","with_blobs":false,"read":{}},
+        "enabled_alternates":[],"author":"operator"
+    }})
+    .to_string();
+    let (engine, lock, plan) =
+        plan_for(&home, header.as_bytes(), "notes.jsonl", "polylogue-bundle");
+    assert!(collect(&engine, &plan)[0].failure.is_some());
+    fs::remove_file(plan.path()).unwrap();
+    let path = engine.archive.paths().inputs_db();
+    drop(engine);
+    drop(lock);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("ALTER TABLE chain DROP COLUMN bundle_manifest; PRAGMA user_version=2;")
+        .unwrap();
+    polylogue_testkit::delete_index(&home.root);
+    let (reopened, _lock) = crate::import::tests::engine(&home, 16);
+    let steps = collect(&reopened, &plan);
+    assert!(steps.iter().all(|step| step.failure.is_none()));
+    assert_eq!(steps[0].counts.used["manifest"], 1);
+    assert_eq!(steps.last().unwrap().parsed_upto, header.len() as u64);
+}

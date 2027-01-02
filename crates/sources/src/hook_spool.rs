@@ -37,25 +37,6 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook
 /// Hook-file framing and envelope interpretation, also used in harness streams.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("hook-envelope", 5);
-/// Stream readers only consume current records, so the import change
-/// leaves their parses alone.
-pub(crate) const STREAM_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
-    part: ENVELOPE_PART,
-    from: &[4],
-    retry_unreadable: false,
-    prompt: None,
-    fields: &[],
-};
-/// Version 4 added HEAD logs. Version 5 can recover records previously
-/// counted as unreadable for lack of an event name.
-pub(crate) const ENVELOPE_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
-    part: ENVELOPE_PART,
-    retry_unreadable: true,
-    from: &[3, 4],
-    prompt: None,
-    fields: &[("record", &FIELDS)],
-};
-
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};

@@ -8,36 +8,18 @@ use crate::{Result, StoreError};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
-/// A query accelerator, never an evidence format step. A release must
-/// accept both layouts before a later writer can install the index.
-const LONG_EXTENT: &str = include_str!("long_extent.sql");
-
-fn query_index(file: &ArchiveFile) -> Option<&'static str> {
-    (file.schema == crate::source::ArchiveSchema::Inputs).then_some(LONG_EXTENT)
-}
-
-/// Both writer and verifier inspect the same declaration. Only a writer
-/// uses the returned SQL, and only after all files have passed.
-fn layout(
-    file: &ArchiveFile,
-    version: u32,
-    mut stored: Vec<(String, String, String)>,
-) -> Result<(String, Option<&'static str>)> {
-    let mut missing = query_index(file);
-    if version >= 2
-        && let Some(expected) = missing
-    {
-        // A different predicate, a uniqueness constraint or a namesake
-        // stays in the inventory and fails the normal comparison.
-        if let Some(at) = stored.iter().position(|(kind, name, sql)| {
-            kind == "index" && name == "extent_long_end" && *sql == super::statement(expected)
-        }) {
-            stored.swap_remove(at);
-            missing = None;
-        }
-    }
+/// Step 2 shipped both without and with exactly the index in step 3.
+/// Compare complete inventories before allowing IF NOT EXISTS to run.
+fn layout(file: &ArchiveFile, version: u32, stored: &[(String, String, String)]) -> Result<String> {
     let declared = declared_rows(&file.steps[..version as usize])?;
-    Ok((difference(&stored, &declared), missing))
+    if version == 2
+        && file.schema == super::INPUTS.schema
+        && stored != declared
+        && stored == declared_rows(&super::INPUTS.steps[..3])?
+    {
+        return Ok(String::new());
+    }
+    Ok(difference(stored, &declared))
 }
 
 /// An archive file this build opens, or one still to be created.
@@ -48,9 +30,6 @@ pub struct Inspected<'a> {
     conn: Option<Connection>,
     /// How many of the file's steps it has; 0 for a new file.
     version: u32,
-    /// Optional query index for the archive writer to install after all
-    /// files pass inspection. Never needed by a verifier or a pack reader.
-    pub(crate) missing_index: Option<&'static str>,
 }
 
 /// Reads the file at `path`. `listed` says that `archive.json` names it: such
@@ -75,7 +54,6 @@ pub fn inspect<'a>(
         path: path.to_path_buf(),
         conn,
         version: 0,
-        missing_index: query_index(file),
     };
     if !path.try_exists()? {
         return if listed {
@@ -107,7 +85,7 @@ pub fn inspect<'a>(
             current: file.version(),
         });
     }
-    let (difference, missing_index) = layout(file, version, stored)?;
+    let difference = layout(file, version, &stored)?;
     if !difference.is_empty() {
         return Err(StoreError::SchemaDiffers {
             database,
@@ -123,7 +101,6 @@ pub fn inspect<'a>(
         path: path.to_path_buf(),
         conn: Some(conn),
         version,
-        missing_index,
     })
 }
 
@@ -167,6 +144,12 @@ impl Inspected<'_> {
             )?;
             for step in &self.file.steps[self.version as usize..] {
                 tx.execute_batch(step)?;
+                if self.version != 0
+                    && self.file.schema == super::INPUTS.schema
+                    && *step == super::INPUTS.steps[3]
+                {
+                    super::bundles::upgrade(&tx, &self.path)?;
+                }
                 crate::fault::check("archive.step", database)?;
             }
             if self.version == 0 {
@@ -181,6 +164,17 @@ impl Inspected<'_> {
                     )?;
                 }
                 tx.pragma_update(None, "application_id", self.file.application_id)?;
+            }
+            // Check the final inventory under the write lock, before
+            // publishing the version, even if a step reused an existing object.
+            let difference =
+                difference(&schema_rows(&tx, "main")?, &declared_rows(self.file.steps)?);
+            if !difference.is_empty() {
+                return Err(StoreError::SchemaDiffers {
+                    database,
+                    found: self.version,
+                    difference,
+                });
             }
             tx.pragma_update(None, "user_version", self.file.version())?;
             tx.commit()?;
@@ -237,7 +231,7 @@ pub fn check(conn: &Connection, file: &ArchiveFile) -> Result<Option<String>> {
             file.version()
         )));
     }
-    let (difference, _) = layout(file, found, schema_rows(conn, schema)?)?;
+    let difference = layout(file, found, &schema_rows(conn, schema)?)?;
     Ok((!difference.is_empty()).then_some(difference))
 }
 

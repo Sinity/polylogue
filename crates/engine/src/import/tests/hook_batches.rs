@@ -282,13 +282,11 @@ fn copied_hook_spool_reads_legacy_and_current_records_without_a_carrier_director
     // A previous parser counted the first two lines as unreadable. Reopen
     // must read that chain again from its archive, even after the copy goes.
     std::fs::remove_file(path).unwrap();
-    let origin = polylogue_sources::origin::by_name("hook-spool").unwrap();
-    let (version, _) = origin.narrow_predecessors().last().unwrap();
     rusqlite::Connection::open(home.index_db())
         .unwrap()
         .execute(
             "UPDATE parse_state SET parser_version=?1, unreadable=2, used=1",
-            [version],
+            ["older parse"],
         )
         .unwrap();
     let (mut e, _lock) = engine(&home, 64);

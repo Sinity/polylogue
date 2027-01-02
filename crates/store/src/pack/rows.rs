@@ -1183,6 +1183,18 @@ impl Admission<'_> {
                 )?;
             }
         }
+        // A later observation may specialize bytes first admitted as opaque.
+        if entry.input.origin == polylogue_sources::polylogue_bundle::ORIGIN
+            || entry
+                .place
+                .as_ref()
+                .and_then(|p| p.import.as_ref())
+                .and_then(|v| v.get("import_format"))
+                .and_then(|v| v.as_str())
+                == Some(polylogue_sources::polylogue_bundle::ORIGIN)
+        {
+            crate::schema::bundles::normalize(tx, self.blobs, "inputs", Some(input))?;
+        }
         if entry.order == Order::Assigned || entry.made.is_some() || entry.sources.is_some() {
             tx.prepare_cached(
                 "INSERT INTO inputs.assembled(recorder, sequence, arrangement, made_by, recipe,

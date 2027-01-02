@@ -13,7 +13,7 @@ const RULES: &str = "index/rules.json";
 // The author set by devkit's landing queue for each staged squash.
 const QUEUE_AUTHOR: &str = "landing-queue@users.noreply.github.com";
 
-/// The stored layouts one tree declares: every SQL file under [`SCHEMA`]
+/// The stored layouts one tree declares: the SQL in archive and index directories
 /// without its comments and spacing, and the index groups' rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Layouts {
@@ -85,7 +85,9 @@ fn layouts_at(root: &Path, rev: &str) -> Result<Layouts, String> {
             .map_err(|error| format!("{RULES} of {rev}: {error}"))?,
         files: paths
             .into_iter()
-            .filter(|path| path.ends_with(".sql"))
+            // Layouts belong to subdirectories. Include unnumbered files
+            // inside a group too (the search files have their own schema).
+            .filter(|path| path.contains('/') && path.ends_with(".sql"))
             .map(|path| Ok((path.to_owned(), words(&show(path)?))))
             .collect::<Result<_, String>>()?,
     })

@@ -79,7 +79,6 @@ use std::thread::JoinHandle;
 
 mod batch;
 pub(crate) mod capture;
-mod carry;
 pub(crate) mod chain;
 mod compare;
 mod facts;
@@ -607,8 +606,6 @@ impl IndexWriter {
         }
         let unread_fill = crate::summary::unread_fill::running(&index)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
-        // Before catch-up lists the chains another parser version read.
-        carry::carry_unchanged_parses(&mut index, archive_commits.position().inputs)?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
         let archive_reads = open_archive_reads(archive)?;

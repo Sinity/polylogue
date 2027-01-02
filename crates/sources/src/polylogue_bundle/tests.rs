@@ -224,7 +224,7 @@ fn a_message_record_states_its_time_as_the_newest_time() {
     ] {
         let bytes = serde_json::to_vec(&record).unwrap();
         let mut sink = crate::export::fixture::Counter::default();
-        let stats = Bundle
+        let stats = Bundle(None)
             .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
             .unwrap();
         assert_eq!((stats.elements, sink.newest_at), (1, expected));
@@ -314,7 +314,7 @@ fn unsupported_stored_bundle_record_reports_malformed_not_callback() {
     }))
     .unwrap();
     let mut sink = crate::export::fixture::Counter::default();
-    let error = Bundle
+    let error = Bundle(None)
         .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
         .unwrap_err();
     assert!(matches!(error, ScanError::Malformed(_)), "{error:?}");
@@ -364,37 +364,41 @@ fn archived_annotations_replay_without_reimporting_or_losing_the_query() {
     assert_eq!(converted.read_position.to_string(), "archive:1:2:3:4");
     assert_eq!(converted.ran_at.unix_ms(), 1_767_323_045_678);
     assert_eq!(converted.execution, None);
-    let parse = |input: &str| {
-        let mut parser = open(Path::new("bundle.jsonl")).unwrap();
-        crate::export::fixture::parse(&mut parser, input.as_bytes()).unwrap()
-    };
-    let step = parse(&input);
+    let mut parser = open(Path::new("bundle.jsonl")).unwrap();
+    let rejected = crate::export::fixture::parse(&mut parser, input.as_bytes()).unwrap();
+    assert!(!rejected.counts.unreadable.is_empty());
+    let bytes = migrate_header(input.as_bytes()).unwrap().unwrap();
+    let mut parser = Parse::Export(Box::new(with_manifest(bytes)));
+    let step = crate::export::fixture::parse(&mut parser, input.as_bytes()).unwrap();
     assert_eq!(step.counts.used["manifest"], 1);
     assert_eq!(
         step.counts.skipped["authored: historical state restored by import"],
         1
     );
     assert!(step.counts.unreadable.is_empty());
-    assert!(!parse(&header.to_string()).counts.unreadable.is_empty());
-    assert!(
-        !parse(&format!("{input}{note}"))
-            .counts
-            .unreadable
-            .is_empty()
-    );
     let message =
         serde_json::to_string(&Record::Message(Box::new(message_record("m", 1)))).unwrap();
-    assert!(
-        !parse(&format!("{header}\n{message}"))
-            .counts
-            .unreadable
-            .is_empty()
-    );
+    for other in [
+        String::new(),
+        "[]".into(),
+        header.to_string(),
+        format!("{input}{note}"),
+        format!("{header}\n{message}"),
+        format!("{header}\n{{"),
+    ] {
+        assert!(migrate_header(other.as_bytes()).unwrap().is_none());
+    }
     header["data"]["future"] = json!(true);
     assert!(
-        !parse(&format!("{header}\n{note}"))
-            .counts
-            .unreadable
-            .is_empty()
+        migrate_header(format!("{header}\n{note}").as_bytes())
+            .unwrap()
+            .is_none()
     );
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken storage"))
+        }
+    }
+    assert!(migrate_header(Broken).is_err());
 }

@@ -141,10 +141,8 @@ fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuil
     assert_eq!(read(false, 1), after);
 }
 
-/// A new Codex parser version reads again only the files whose prompts it
-/// can read otherwise, and leaves the index a build from empty gives.
 #[test]
-fn a_narrow_parser_change_reads_again_only_the_files_it_can_change() {
+fn a_stale_origin_reads_its_chains_once_and_leaves_other_origins_alone() {
     let home = ClaudeHome::new();
     let dir = home.home.join(".codex/sessions/2026/03/01");
     fs::create_dir_all(&dir).unwrap();
@@ -163,11 +161,12 @@ fn a_narrow_parser_change_reads_again_only_the_files_it_can_change() {
         fs::write(&path, &lines).unwrap();
         lines.len() as u64
     };
-    write("plain", "Please review the parser.");
-    write(
+    let plain = write("plain", "Please review the parser.");
+    let quoting = write(
         "quoting",
         "What does this mean?\nMessage from agent:codex:peer (delivery:note-0, annotation:note):",
     );
+    home.append("other.jsonl", &user("u1", "other", "current"));
     let delivered = write(
         "delivered",
         "Message from agent:codex:peer (delivery:note-0, annotation:note):\nPlease review.",
@@ -184,11 +183,11 @@ fn a_narrow_parser_change_reads_again_only_the_files_it_can_change() {
     }
     {
         let (archive, _lock) = Archive::open_or_create(&home.root).unwrap();
-        polylogue_store::fixture::parse_before_narrow_change(&archive, "codex").unwrap();
+        polylogue_store::fixture::older_parse(&archive, "codex").unwrap();
     }
     {
         let (mut engine, _lock) = home.engine(1 << 20);
-        assert_eq!(pass(&mut engine), delivered);
+        assert_eq!(pass(&mut engine), plain + quoting + delivered);
         assert_eq!(pass(&mut engine), 0);
     }
     let fresh = tempfile::tempdir().unwrap();
