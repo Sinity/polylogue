@@ -104,6 +104,21 @@ amounts, counter names and gaps.
 
 ## Reading several captures together
 
+### Decoded calls in Codex histories
+
+A decoded call belongs to a position in the exact history its description
+names. The turn and clocks must agree with that entry. A provider item ID
+identifies the entry across snapshots, even if its position changes.
+The decoder’s candidate ID is a guess.
+
+For simultaneous entries without IDs, the reading aligns the full running
+list with the full completed list in display order when the turn, start
+and counts agree throughout. That order cannot identify individual calls.
+Distinct decoded results stay visible. A later answer can replace an
+unanswered request only for a provider ID or a single unambiguous entry,
+and only when the tool and arguments agree. Incomplete evidence can leave
+unresolved placeholders.
+
 ### Rendered conversations
 
 A Markdown export gives no message IDs or timestamps. Its headings are

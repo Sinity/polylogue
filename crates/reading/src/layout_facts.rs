@@ -538,7 +538,7 @@ fn decoded_call_note(place: DecodedCall) -> &'static str {
         }
         DecodedCall::WithoutEntry => {
             "decoded, its fields inferred, not supplied by the provider; \
-             the history has no such entry where it was decoded from, so it stands at its own time"
+             no unique place in the history was established, so it stands at its own time"
         }
     }
 }

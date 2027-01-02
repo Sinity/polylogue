@@ -989,7 +989,7 @@ impl<'a> Delivery<'a> {
     }
 
     fn older_parser(&mut self) {
-        for origin in ["claude-code", "codex", "chatgpt"] {
+        for origin in ["claude-code", "codex", "chatgpt", "cloud-snapshot"] {
             polylogue_store::fixture::older_parse(&self.engine().archive, origin)
                 .expect("mark the parses older");
         }

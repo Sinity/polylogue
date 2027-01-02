@@ -244,17 +244,18 @@ impl Reader<'_> {
         call: &MessageId,
     ) -> Result<Option<DecodedCall>> {
         let call = call.to_string();
-        let Some(stamp) = thread::stamp_of_call(&call) else {
+        if thread::stamp_of_call(&call).is_none() {
             return Ok(None);
-        };
+        }
         let conn = self.conn()?;
-        // The entry has the call's stamp, and gives way to the call.
-        let entries = thread::unsupported_with(stamp);
-        if conn.exists(
-            "SELECT EXISTS (SELECT 1 FROM message
-                 WHERE id >= ?1 AND id < ?2 AND duplicate_of = ?3)",
-            params![entries.start, entries.end, call],
-        )? {
+        // A provider-named entry keeps its ID even as its clocks change.
+        if let Some(pk) = self.session_pk(session)?
+            && conn.exists(
+                "SELECT EXISTS (SELECT 1 FROM message INDEXED BY message_duplicate
+                 WHERE session_pk = ?1 AND duplicate_of = ?2)",
+                params![pk.0, call],
+            )?
+        {
             return Ok(Some(DecodedCall::InPlace));
         }
         let parses = conn

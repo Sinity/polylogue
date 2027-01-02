@@ -1,0 +1,76 @@
+about = "Provider IDs follow a reversed pair of simultaneous calls even when the second call finishes first"
+
+# The answer to B must not displace A's partial result. Both calls have
+# the same turn and start. Each decoding names only its own base positions.
+
+[[file]]
+name = "running"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000f7/20260304T080011Z-000000000001.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000f7","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"InProgress","started_at":1772611200,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Read both issues."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported","id":"A"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported","id":"B"}}]}'''
+
+[[file]]
+name = "running description"
+describes = { record = "running", retrieved_at = "2026-03-04T08:00:11Z", with = { running = true } }
+
+[[file]]
+name = "early"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000f7/20260304T080012Z-000000000002.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000f7","status":"inferred_fields",
+ "items":[
+  {"ordinal":1,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-1","arguments":{"issue":41},"content":[{"type":"text","text":"partial 41"}],"structured":null},
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-2","arguments":{"issue":42},"content":[],"structured":null}]}'''
+
+[[file]]
+name = "early description"
+describes = { record = "early", retrieved_at = "2026-03-04T08:00:12Z", base = "running" }
+
+[[file]]
+name = "done"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000f7/20260304T080031Z-000000000003.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000f7","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611230,"duration_ms":30000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Read both issues."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611213000,"unsupported_category":"mcp","item":{"type":"unsupported","id":"B"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611218000,"unsupported_category":"mcp","item":{"type":"unsupported","id":"A"}}]}'''
+
+[[file]]
+name = "done description"
+describes = { record = "done", retrieved_at = "2026-03-04T08:00:31Z", with = { running = false } }
+
+[[file]]
+name = "answer"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000f7/20260304T080032Z-000000000004.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000f7","status":"inferred_fields",
+ "items":[
+  {"ordinal":1,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611213000,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-2","arguments":{"issue":42},"content":[{"type":"text","text":"final 42"}],"structured":null}]}'''
+
+[[file]]
+name = "answer description"
+describes = { record = "answer", retrieved_at = "2026-03-04T08:00:32Z", base = "done" }
+
+[[way]]
+name = "reparse the preserved snapshots"
+steps = [
+  { write = { file = "running" } }, { write = { file = "running description" } },
+  { write = { file = "early" } }, { write = { file = "early description" } }, "store",
+  { write = { file = "done" } }, { write = { file = "done description" } }, "store",
+  { write = { file = "answer" } }, { write = { file = "answer description" } }, "store",
+  "older_parser", "restart", "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000f7"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000f7"
+holds = [
+  "user: Read both issues.",
+  'call mcp__tracker__read: {"issue":42}',
+  "result: final 42",
+  'call mcp__tracker__read: {"issue":41}',
+  "result: partial 41",
+]
