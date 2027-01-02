@@ -62,13 +62,20 @@ fn navigation(data: &Value, links: &[Next]) -> String {
 pub fn search(
     query: &str,
     data: &Value,
+    extra: Option<&crate::protocol::line::Discovery>,
     links: &[Next],
     notes: &[String],
     report: &str,
     command: &str,
 ) -> Page {
     let mut body = String::new();
-    if let Some(rows) = results(data, true, notes) {
+    if let Some(found) = extra {
+        write!(body, "<h1>Matches for <code>{}</code></h1>", esc(query)).unwrap();
+        body.push_str(&crate::print::discovery(
+            found,
+            crate::print::DiscoveryView::Web(notes),
+        ));
+    } else if let Some(rows) = results(data, true, notes) {
         write!(
             body,
             "<h1 class=\"summary\">{} <span class=\"for\">for</span> <code>{}</code></h1>",
@@ -103,6 +110,11 @@ pub fn search(
             .expect("writing to a String");
         }
     }
+    let data = if extra.is_some() {
+        &data["content"]
+    } else {
+        data
+    };
     body.push_str(&navigation(data, links));
     let mut page = layout(query, query, command, &body).in_section(Section::Search);
     page.handle = data["resolved"]["query"].as_str().map(str::to_owned);

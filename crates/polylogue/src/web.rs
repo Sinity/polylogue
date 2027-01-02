@@ -1001,7 +1001,7 @@ struct CostQuery {
 /// reads every response of the session until sessions keep it, which on a
 /// page of large sessions runs past the search deadline; a line that names
 /// `+cost` still gets it.
-const SEARCH_FIELDS: [&str; 1] = ["+messages"];
+pub(crate) const SEARCH_FIELDS: [&str; 1] = ["+messages"];
 
 /// `/search?q=QUERY` is the line `QUERY` with no steps: the reader route's
 /// request under the query field's name, with every option of that request

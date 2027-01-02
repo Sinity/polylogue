@@ -675,3 +675,48 @@ fn portable_mcp_image_attachment_returns_image_content() {
         "{reply}"
     );
 }
+
+#[test]
+fn discovery_opens_an_exact_decision_while_machine_rows_stay_exact() {
+    let d = test_daemon::start("a neutral prompt");
+    let paths = d.daemon.archive.paths();
+    let (text, _, failed) = invoke(
+        paths,
+        ToolAccess::Write,
+        json!({"arguments":{
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"note","as":"decision","text":"Use mangoarrival on Friday"}]
+        }}),
+    );
+    assert!(!failed, "{text}");
+    let (text, answer, failed) = invoke(
+        paths,
+        ToolAccess::Read,
+        json!({"arguments":{"selection":"mangoarrival"}}),
+    );
+    assert!(!failed, "{text}");
+    let hit = &answer.value().unwrap()["reply"]["authored"][0];
+    let exact = hit["reference"].as_str().unwrap();
+    assert!(
+        text.contains("Friday") && text.contains(exact) && exact.contains('@'),
+        "{text}"
+    );
+    let (opened, _, failed) = invoke(
+        paths,
+        ToolAccess::Read,
+        json!({"arguments":{
+            "selection":exact,"steps":[{"verb":"read"}]
+        }}),
+    );
+    assert!(!failed && opened.contains("Friday"), "{opened}");
+    for request in [
+        json!({"format":"json","arguments":{"selection":"mangoarrival"}}),
+        json!({"arguments":{"selection":"mangoarrival","page_size":1}}),
+        json!({"arguments":{"selection":"mangoarrival","fields":["id"]}}),
+    ] {
+        let (_, exact, _) = invoke(paths, ToolAccess::Read, request);
+        let value = exact.value().unwrap();
+        assert_eq!(value["kind"], "listing");
+        assert_eq!(value["reply"]["rows"], json!([]));
+    }
+}

@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod absent;
+mod discovery;
 pub(crate) mod sends;
 
 pub(crate) struct Line;
@@ -156,7 +157,13 @@ impl Operation for Line {
         let named = given.named_rows().map(<[_]>::to_vec).unwrap_or_default();
         if rows.steps.is_empty() {
             return expand_sessions(given, exact_send, call)
-                .and_then(|given| listing(rows, given, call))
+                .and_then(|given| {
+                    let suggestion = saved
+                        .is_none()
+                        .then(|| discovery::text(&rows, &given, call))
+                        .flatten();
+                    listing(rows, given, call, suggestion)
+                })
                 .map_err(|failure| not_indexed_yet(failure, &named, call));
         }
         let limit = ReadLimit::current();
@@ -1520,9 +1527,34 @@ fn rows_page<'daemon>(
     query: &str,
     fixed: Option<&[Reference]>,
     started: &mut Option<crate::daemon::query::history::StartedQuery<'daemon>>,
+    discover: Option<(&str, &mut crate::protocol::line::Discovery)>,
 ) -> Result<polylogue_reading::execution::InvocationResult<(Answer<LineAnswer>, bool)>, Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
+    let reserve = if let Some((text, extra)) = discover {
+        discovery::find(&reader, &context, text, call.limit, extra)?
+    } else {
+        None
+    };
+    let content = || content_page(call, rows, query, fixed, started, reader, context);
+    match reserve {
+        Some(at) => call
+            .limit
+            .until(at, content)?
+            .ok_or_else(|| Failure::new(Code::DeadlineExceeded, "content search ran out of time")),
+        None => content(),
+    }
+}
+
+fn content_page<'daemon>(
+    call: &Call<'daemon>,
+    rows: &Rows,
+    query: &str,
+    fixed: Option<&[Reference]>,
+    started: &mut Option<crate::daemon::query::history::StartedQuery<'daemon>>,
+    reader: polylogue_store::Reader<'_>,
+    context: Arc<Context>,
+) -> Result<polylogue_reading::execution::InvocationResult<(Answer<LineAnswer>, bool)>, Failure> {
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
     let mut missing = d.missing(&reader)?;
@@ -1674,7 +1706,12 @@ fn fixed_projection(references: &[Reference]) -> Result<String, Failure> {
 }
 
 /// The selection alone: its rows, a page at a time.
-fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+fn listing(
+    rows: Rows,
+    given: LineSubject,
+    call: &Call<'_>,
+    suggestion: Option<String>,
+) -> Result<Answer<LineAnswer>, Failure> {
     // An explicit population already supplies membership and order. The
     // unit only declares its projection, never a union to run as a query.
     let (query, fixed) = match &given {
@@ -1701,9 +1738,17 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
     // Finish history only after rows_page has released its snapshot. The
     // archive writer can take time to commit the outcome even for one row.
     let mut started = None;
+    let mut discovery = crate::protocol::line::Discovery::default();
     let observed = (|| {
         let Some(duration) = wait else {
-            return rows_page(call, &rows, &query, fixed, &mut started);
+            return rows_page(
+                call,
+                &rows,
+                &query,
+                fixed,
+                &mut started,
+                suggestion.as_deref().map(|text| (text, &mut discovery)),
+            );
         };
         // Subscribe before starting the run. Rechecks only read, so two
         // waits on the history cannot wake each other indefinitely.
@@ -1711,7 +1756,7 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
         let until = super::wait::until(duration, commits.limit());
         loop {
             commits.check(call.daemon)?;
-            let mut completed = rows_page(call, &rows, &query, fixed, &mut started)?;
+            let mut completed = rows_page(call, &rows, &query, fixed, &mut started, None)?;
             if !completed.value.1 {
                 return Ok(completed);
             }
@@ -1726,10 +1771,10 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
         }
     })();
     let completed = match started {
-        Some(started) => started.finish(observed)?,
-        None => observed?,
+        Some(started) => started.finish(observed),
+        None => observed,
     };
-    Ok(completed.value.0)
+    discovery::finish(discovery, completed.map(|completed| completed.value.0))
 }
 
 /// How the line is read and what each step would do; nothing resolves.

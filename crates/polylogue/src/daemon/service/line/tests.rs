@@ -1,5 +1,6 @@
 mod annotation_edits;
 mod compare;
+mod discovery;
 mod fields;
 mod outside_tables;
 mod paging;

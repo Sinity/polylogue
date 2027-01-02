@@ -878,17 +878,24 @@ pub(crate) fn output(
     state.accept(answer);
     let offset = state.offset;
     match line {
-        LineAnswer::Listing(found) => {
+        LineAnswer::Listing(_) | LineAnswer::Discovery(_) => {
+            let listing = match line {
+                LineAnswer::Discovery(found) => found.content.as_deref(),
+                LineAnswer::Listing(found) => Some(found.as_ref()),
+                _ => unreachable!(),
+            };
             if let Some(format) = delivery.line.and_then(|line| line.listing_format) {
-                let result = match found.as_ref() {
-                    crate::protocol::query::Answer::Rows(rows) => super::destination::listing(
-                        rows,
-                        answer,
-                        client,
-                        delivery.listing(),
-                        format,
-                    )
-                    .map_err(|error| crate::protocol::failure(Code::Io, error.to_string())),
+                let result = match listing {
+                    Some(crate::protocol::query::Answer::Rows(rows)) => {
+                        super::destination::listing(
+                            rows,
+                            answer,
+                            client,
+                            delivery.listing(),
+                            format,
+                        )
+                        .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))
+                    }
                     _ => Err(crate::protocol::failure(
                         Code::BadRequest,
                         "table export needs a row selection",
@@ -920,7 +927,19 @@ pub(crate) fn output(
                     .filter(|&width| width > 0)
                     .unwrap_or(80)
             });
-            let text = crate::print::listing(found, super::style(client.output), width);
+            let text = match line {
+                LineAnswer::Discovery(found) => crate::print::discovery(
+                    found,
+                    crate::print::DiscoveryView::Cli {
+                        width,
+                        style: super::style(client.output),
+                    },
+                ),
+                LineAnswer::Listing(found) => {
+                    crate::print::listing(found, super::style(client.output), width)
+                }
+                _ => unreachable!(),
+            };
             let displayed = match text_output(&text, delivery.listing(), client) {
                 Ok(displayed) => displayed,
                 Err(error) => {
@@ -934,7 +953,7 @@ pub(crate) fn output(
             );
             if eligible
                 && displayed
-                && let crate::protocol::query::Answer::Rows(rows) = found.as_ref()
+                && let Some(crate::protocol::query::Answer::Rows(rows)) = listing
             {
                 remember(
                     client,

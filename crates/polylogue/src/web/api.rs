@@ -398,9 +398,18 @@ pub(super) async fn execute(
 
 pub(super) async fn respond(
     web: &Arc<Web>,
-    request: command_surface::RunnableRequest,
+    mut request: command_surface::RunnableRequest,
     caller: crate::operation::Caller,
 ) -> HttpResponse {
+    // The program endpoint always serves JSON. Browser listings go through
+    // the reader and can include discovery links beside an exact query.
+    if request.operation == "rows"
+        && request.arguments["steps"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    {
+        request.format = command_surface::Format::Json;
+    }
     match execute(web, request, caller).await {
         HttpReply::Answer(answer) => {
             let (status, bytes) = super::prepare_json_answer(web, *answer);

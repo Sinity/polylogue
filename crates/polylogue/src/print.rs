@@ -168,6 +168,9 @@ pub(crate) fn read(page: &polylogue_model::read::ReadPage, via: command_surface:
     text
 }
 
+mod discovery;
+pub(crate) use discovery::{DiscoveryView, discovery};
+
 /// A line: its listing, or each step's reply in order with the failed and
 /// skipped steps named, then the lines that take its writes back.
 pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
@@ -182,6 +185,7 @@ pub(crate) fn line_for(
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
         LineAnswer::Listing(found) => return query_for(found, style, via),
+        LineAnswer::Discovery(found) => return discovery(found, DiscoveryView::References),
         LineAnswer::Explained(explanation) => return explained(explanation, style),
         LineAnswer::Steps(steps) => &steps.steps,
     };

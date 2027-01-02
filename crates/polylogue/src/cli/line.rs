@@ -590,6 +590,10 @@ impl Line {
                 ..request.arguments.clone()
             },
         ));
+        if self.listing_format.is_some() {
+            // Table exports consume the exact query, even for a single word.
+            sent.format = command_surface::Format::Json;
+        }
         if !steps.is_empty() {
             sent.arguments["steps"] = self.written[steps]
                 .iter()

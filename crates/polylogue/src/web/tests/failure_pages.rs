@@ -111,6 +111,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         crate::web::pages::search(
             "sessions",
             &answer.value().unwrap()["reply"],
+            None,
             &answer.envelope.next,
             &answer.envelope.notes,
             "",

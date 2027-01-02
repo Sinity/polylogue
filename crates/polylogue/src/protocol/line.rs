@@ -145,8 +145,27 @@ impl Rows {
 #[serde(tag = "kind", content = "reply", rename_all = "snake_case")]
 pub enum LineAnswer {
     Listing(Box<super::query::Answer>),
+    Discovery(Box<Discovery>),
     Steps(StepsAnswer),
     Explained(LineExplanation),
+}
+
+/// Extra routes to evidence alongside a plain text listing. Only content
+/// supplies rows, ordinals, cursors and the recorded query population.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Discovery {
+    pub titles: Vec<Match>,
+    pub authored: Vec<Match>,
+    pub more: Vec<String>,
+    pub missing: Vec<String>,
+    pub content: Option<Box<super::query::Answer>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Match {
+    pub reference: polylogue_model::Reference,
+    pub label: String,
+    pub about: Option<String>,
 }
 
 /// The rows a line resolved and what each step did with them.
