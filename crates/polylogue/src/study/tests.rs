@@ -18,15 +18,11 @@ fn note(d: &TestDaemon, id: &str, selection: &str, mut step: Value) -> String {
     step["verb"] = json!("note");
     let outcome = act(d, id, selection, step);
     assert_eq!(outcome["status"], "done", "{outcome}");
-    // The undo line names the revision the note wrote, as a link needs it.
-    let undo = outcome["undo"][0]
+    // A link needs the exact revision in the committed undo request.
+    outcome["undo"][0]["arguments"]["selection"]
         .as_str()
-        .unwrap_or_else(|| panic!("{outcome}"));
-    let written = undo
-        .split('\'')
-        .find(|word| word.starts_with("annotation:"))
-        .unwrap_or_else(|| panic!("{undo}"));
-    written.to_owned()
+        .unwrap_or_else(|| panic!("{outcome}"))
+        .to_owned()
 }
 
 #[track_caller]
