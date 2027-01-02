@@ -347,7 +347,12 @@ fn help_and_explain_keep_the_same_short_reading_on_pipe_and_tty() {
         let output = cli(&env, &args);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(text, String::from_utf8(output.stdout).unwrap(), "{args:?}");
+        assert!(text.lines().all(|line| line.len() <= 80), "{text}");
         if args[0] == "chrono" {
+            assert!(
+                text.contains("base order:") && !text.contains("default:    default"),
+                "{text}"
+            );
             assert!(
                 text.contains("text relevance")
                     && text.contains("chrono")

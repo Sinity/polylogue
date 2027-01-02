@@ -255,6 +255,20 @@ pub(crate) fn line_at(
     out
 }
 
+/// Keep examples and shell selections copyable by wrapping only prose.
+pub(crate) fn prose(out: &mut String, line: &str) {
+    for (i, part) in polylogue_render::results::wrap_text(line, 76)
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push_str("    ");
+        }
+        out.push_str(part);
+        out.push('\n');
+    }
+}
+
 /// The daemon's reading of a line: what each step would do, and the
 /// selection's plan.
 pub(crate) fn explained(
@@ -272,12 +286,13 @@ pub(crate) fn explained(
         let selection = &plan["explanation"];
         let program = &selection["program"];
         if let Some(read_as) = program["read_as"].as_str() {
-            writeln!(
-                text,
-                "matches:    {}",
-                polylogue_render::terminal::escape(read_as)
-            )
-            .unwrap();
+            prose(
+                &mut text,
+                &format!(
+                    "matches:    {}",
+                    polylogue_render::terminal::escape(read_as)
+                ),
+            );
         }
         let order = &selection["order"];
         let sort = match order.as_str().or_else(|| order["ranked"].as_str()) {
@@ -288,19 +303,22 @@ pub(crate) fn explained(
             Some("default") => "unit default",
             _ => "saved result order",
         };
-        writeln!(text, "order:      {sort}").unwrap();
+        let label = if selection["parsed"]["transforms"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty())
+        {
+            "base order:"
+        } else {
+            "order:"
+        };
+        writeln!(text, "{label:<12}{sort}").unwrap();
         for condition in selection["why"]["defaults"]
             .as_array()
             .into_iter()
             .flatten()
         {
             if let Some(clause) = condition["clause"].as_str() {
-                writeln!(
-                    text,
-                    "default:    {}",
-                    polylogue_render::terminal::escape(clause)
-                )
-                .unwrap();
+                prose(&mut text, &polylogue_render::terminal::escape(clause));
             }
         }
         for issue in program["incomplete"]
@@ -309,12 +327,10 @@ pub(crate) fn explained(
             .flatten()
             .filter_map(Value::as_str)
         {
-            writeln!(
-                text,
-                "incomplete: {}",
-                polylogue_render::terminal::escape(issue)
-            )
-            .unwrap();
+            prose(
+                &mut text,
+                &format!("incomplete: {}", polylogue_render::terminal::escape(issue)),
+            );
         }
     }
     for (index, step) in explained.steps.iter().enumerate() {

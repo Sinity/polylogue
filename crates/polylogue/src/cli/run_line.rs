@@ -68,7 +68,7 @@ pub(crate) fn explain(parsed: &Line) -> String {
     let mut text = if parsed.saved_name_shaped() {
         // The daemon holds the saved names, so it says which of the two the
         // word is; its part of the explanation names a saved query it found.
-        format!("first word: {rule} unless a saved query has that name (rule 5), rule {number}\n")
+        format!("first word: {rule} unless a saved query (rule 5), rule {number}\n")
     } else {
         format!("first word: {rule}, rule {number}\n")
     };
