@@ -23,9 +23,11 @@ const SWEEP = "polylogue.sweep";
 // The least time between two automatic captures of one tab.
 const SPACING_MS = 10_000;
 const PROBLEMS_KEPT = 20;
-// ImportJob job states that are over.
-const JOB_ENDED = ["finished", "incomplete", "failed", "cancelled"];
-const JOBS_ENDED_SHOWN = 3;
+const LISTS = {
+  import_job: "import_jobs",
+  approvals: "deliveries where chat_state:(awaiting_approval|blocked)",
+  actions: "deliveries where chat_state:(queued|claimed|drafted|outcome_unknown)",
+};
 const DEFAULT_SETTINGS = { automatic: true, panel: true, hidden_sites: [] };
 
 export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
@@ -206,11 +208,15 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   }
 
   // Rows for the popup. A refused listing says so; it is not an empty one.
-  async function listed(selection) {
+  async function listed(id, cursor) {
     try {
-      const { reply } = await host.call("rows", { selection });
+      if (!Object.hasOwn(LISTS, id)) throw new Error("Unknown list.");
+      const { value: { reply }, outcome, missing = [] } = await host.rows(LISTS[id], cursor);
       if (!Array.isArray(reply?.rows)) throw new Error("Polylogue returned no list.");
-      return { rows: reply.rows, error: null };
+      const reasons = [...new Set([...missing, ...(reply.incomplete || [])])];
+      const partial = outcome === "degraded" || reasons.length > 0;
+      const rows = id === "import_job" ? reply.rows : reply.rows.map(({ id, chat }) => ({ ...chat, id }));
+      return { rows, error: null, partial, reasons, next: reply.next || null };
     } catch (error) {
       return { rows: [], error: error.message };
     }
@@ -246,36 +252,25 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return { recent, providers };
   }
 
-  async function popup(tabId) {
+  async function popup(tabId, reading = []) {
     const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
     const status = await captureState.status(host);
-    // The footer explains a lost connection even if there are no rows.
-    const list = status.daemon === "running" ? listed : async () => ({
-      rows: [], error: status.daemon_reason || status.host_reason || "Check the Polylogue connection below.",
-    });
-    const { rows: jobs, error: importError } = await list("import_jobs");
-    // Held turns, and turns a provider refused before submission: neither is
-    // sent until the operator answers.
-    const { rows: waiting, error: approvalsError } = await list("deliveries where chat_state:(awaiting_approval|blocked)");
-    const { rows: actions, error: actionsError } = await list("deliveries where chat_state:(queued|claimed|drafted|outcome_unknown)");
+    // A later page stays put until the operator returns to the latest rows.
+    const lists = {};
+    for (const id of Object.keys(LISTS)) {
+      if (status.daemon !== "running") {
+        lists[id] = { rows: [], error: status.daemon_reason || status.host_reason || "Check the Polylogue connection below." };
+      } else if (!reading.includes(id)) lists[id] = await listed(id);
+    }
     const { problems } = await local.get({ problems: [] });
     const page = tab ? await pageState(tab) : null;
     return {
-      ...await activity(status, jobs, page),
-      actions: actions.map((delivery) => ({ id: delivery.id, ...delivery.chat })),
-      actionsError,
+      ...await activity(status, lists.import_job?.rows || [], page),
+      lists,
       status,
       page,
       waiting: await outbox.count(),
       refused: await outbox.refused(),
-      importJob: [
-        // The host lists jobs newest first.
-        ...jobs.filter((job) => !JOB_ENDED.includes(job.state)),
-        ...jobs.filter((job) => JOB_ENDED.includes(job.state)).slice(0, JOBS_ENDED_SHOWN),
-      ],
-      approvals: waiting.map((delivery) => ({ id: delivery.id, ...delivery.chat })),
-      importError,
-      approvalsError,
       problems,
       settings: await settings(),
       version: chrome.runtime.getManifest().version,
@@ -389,7 +384,8 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   // What the popup, the extension's own page, may ask.
   const popupHandlers = {
     "polylogue.capture": (message) => captureNow(message.tabId),
-    "polylogue.popup": (message) => popup(message.tabId),
+    "polylogue.popup": (message) => popup(message.tabId, message.reading),
+    "polylogue.list": ({ id, cursor }) => listed(id, cursor),
     "polylogue.export-refused": async (message) => ({ text: await outbox.refusedText(message.key) }),
     "polylogue.settings": async (message) => {
       const now = await settings();

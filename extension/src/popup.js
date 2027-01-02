@@ -1,6 +1,6 @@
 // The popup: what Polylogue holds of this page, what waits, and the few
 // choices the operator makes here. Everything shown comes from the
-// background's `polylogue.popup` answer.
+// background's popup and list answers.
 (function () {
   const words = globalThis.polylogueWording;
   const $ = (id) => document.getElementById(id);
@@ -22,12 +22,14 @@
   // Lists with buttons are drawn again only when their rows change, so a
   // refresh takes neither the focus nor an answer's error away.
   const drawn = {};
-  function draw(id, rows, error, nodes) {
-    const key = JSON.stringify([rows, error]);
+  const reading = new Set();
+  function draw(id, data, render) {
+    const key = JSON.stringify(data);
     if (drawn[id] === key) return;
     drawn[id] = key;
-    $(`${id}-section`).hidden = rows.length === 0 && !error;
-    $(id).replaceChildren(...(error ? [item("Could not be listed", error)] : []), ...nodes());
+    const nodes = render();
+    $(`${id}-section`).hidden = nodes.length === 0;
+    $(id).replaceChildren(...nodes);
   }
 
   /** Runs a button's work once at a time and says under it why it failed. */
@@ -102,54 +104,95 @@
     $("show-site").hidden = !page?.hidden_site;
   }
 
-  function showApprovals(actions, error) {
-    draw("approvals", actions, error, () => actions.map((action) => {
-      // The turn is shown whole: it is posted under the operator's account.
-      const what = action.conversation ? `send into conversation ${action.conversation}` : "submit a new conversation";
-      const blocked = action.state === "blocked";
-      // A blocked action was never submitted; it waits for the operator to
-      // send it again or cancel it.
-      const why = blocked ? ` (paused: ${action.detail || "refused by the provider"})` : "";
-      const li = item(`${words.providerName(action.provider)}: ${what}${why}`, action.text);
-      // Its text keeps the line breaks it will be sent with.
-      li.querySelector("p.meta").classList.add("prompt");
-      // The files go first, so the card names each one before Allow.
-      const files = Array.isArray(action.attachments) ? action.attachments : [];
-      if (files.length) {
-        const list = document.createElement("ul");
-        list.className = "attachments";
-        list.setAttribute("aria-label", "Files sent first");
-        list.append(...files.map((file) => item(`${file.name} · ${file.media_type} · ${words.size(file.size)}`)));
-        const heading = document.createElement("p");
-        heading.className = "meta";
-        heading.textContent = `${files.length} file${files.length === 1 ? "" : "s"} sent first:`;
-        li.append(heading, list);
-      }
+  // Later pages are snapshots. Fetch only the requested page, never a
+  // whole history, and don't replace it during a first-page refresh.
+  function showList(id, list, later = false) {
+    draw(id, [list, later], () => listItems(id, list, later));
+  }
+
+  function listItems(id, { rows, error, partial, reasons, next }, later) {
+    const nodes = [];
+    if (error) nodes.push(item("Could not be listed", error));
+    if (partial) nodes.push(item("Partial list", ...reasons));
+    if (later) nodes.push(item("Earlier results", "Return to the first page for updates."));
+    if (id === "import_job") nodes.push(...importJobs(rows));
+    else nodes.push(...rows.map(id === "approvals" ? approval : actionRow));
+    if (next || later) {
+      const nav = document.createElement("li");
       const status = statusLine();
-      const buttons = document.createElement("div");
-      buttons.className = "buttons";
-      // The operator's answer, as `polylogue SESSION answer allow|deny` gives it.
-      const labels = blocked ? [["Send again", "allow"], ["Cancel", "deny"]] : [["Allow", "allow"], ["Deny", "deny"]];
-      for (const [label, value] of labels) {
+      const links = [];
+      if (next) links.push(["More", next]);
+      if (later) links.push(["First page", null]);
+      for (const [label, cursor] of links) {
         const button = document.createElement("button");
         button.textContent = label;
-        if (value === "allow") button.className = "primary";
         onClick(button, status, async () => {
-          const answer = await ask({ type: "polylogue.answer", id: action.id, value });
-          $("decision").hidden = false;
-          $("decision").textContent = `${words.providerName(action.provider)}: ${answer.action?.status || (value === "allow" ? "Allowed" : "Denied")}.`;
-          await refresh();
+          if (!cursor) {
+            reading.delete(id);
+            await refresh();
+            return;
+          }
+          const result = await ask({ type: "polylogue.list", id, cursor });
+          if (!button.isConnected) return;
+          reading.add(id);
+          showList(id, result, true);
         });
-        buttons.append(button);
+        nav.append(button);
       }
-      li.append(buttons, status);
-      return li;
-    }));
+      nav.append(status);
+      nodes.push(nav);
+    }
+    return nodes;
+  }
+
+  function approval(action) {
+    // The turn is shown whole: it is posted under the operator's account.
+    const what = action.conversation ? `send into conversation ${action.conversation}` : "submit a new conversation";
+    const blocked = action.state === "blocked";
+    // A blocked action was never submitted; it waits for the operator to
+    // send it again or cancel it.
+    const why = blocked ? ` (paused: ${action.detail || "refused by the provider"})` : "";
+    const li = item(`${words.providerName(action.provider)}: ${what}${why}`, action.text);
+    // Its text keeps the line breaks it will be sent with.
+    li.querySelector("p.meta").classList.add("prompt");
+    // The files go first, so the card names each one before Allow.
+    const files = Array.isArray(action.attachments) ? action.attachments : [];
+    if (files.length) {
+      const list = document.createElement("ul");
+      list.className = "attachments";
+      list.setAttribute("aria-label", "Files sent first");
+      list.append(...files.map((file) => item(`${file.name} · ${file.media_type} · ${words.size(file.size)}`)));
+      const heading = document.createElement("p");
+      heading.className = "meta";
+      heading.textContent = `${files.length} file${files.length === 1 ? "" : "s"} sent first:`;
+      li.append(heading, list);
+    }
+    const status = statusLine();
+    const buttons = document.createElement("div");
+    buttons.className = "buttons";
+    // The operator's answer, as `polylogue SESSION answer allow|deny` gives it.
+    const labels = blocked ? [["Send again", "allow"], ["Cancel", "deny"]] : [["Allow", "allow"], ["Deny", "deny"]];
+    for (const [label, value] of labels) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      if (value === "allow") button.className = "primary";
+      onClick(button, status, async () => {
+        if (!button.isConnected) return;
+        const answer = await ask({ type: "polylogue.answer", id: action.id, value });
+        reading.delete("approvals");
+        $("decision").hidden = false;
+        $("decision").textContent = `${words.providerName(action.provider)}: ${answer.action?.status || (value === "allow" ? "Allowed" : "Denied")}.`;
+        await refresh();
+      });
+      buttons.append(button);
+    }
+    li.append(buttons, status);
+    return li;
   }
 
   function showRecent(rows) {
     const entries = rows.map((row) => ({ row, ago: words.ago(row.at), said: words.conversation(row) }));
-    draw("recent", entries, null, () => entries.map(({ row, ago, said }) => {
+    draw("recent", entries, () => entries.map(({ row, ago, said }) => {
       const site = globalThis.polylogueProviders[row.provider];
       const li = item(row.title || row.conversation, `${site.label} · ${ago} · ${said.label}`);
       if (said.detail && ["bad", "warn"].includes(said.tone)) {
@@ -193,35 +236,50 @@
       else if (last?.outcome === "failed") guidance = `${last.text}. Open the conversation and choose Capture now.`;
       else if (["paused", "failed", "incomplete"].includes(job?.state)) {
         guidance = job.detail?.includes(`polylogue import ${provider}`) ? job.detail : [job.detail, retry].filter(Boolean).join(" ");
-      } else if (state.importError) guidance = "Import status unavailable. See Provider imports.";
-      else if (state.status.daemon !== "running") guidance = "Check the Polylogue connection below.";
+      } else if (state.lists.import_job?.error) guidance = "Import status unavailable. See Provider imports.";
+      else if (!state.lists.import_job || (!job && (state.lists.import_job.partial || state.lists.import_job.next))) {
+        guidance = "Only some imports are shown. See Provider imports.";
+      } else if (state.status.daemon !== "running") guidance = "Check the Polylogue connection below.";
       else if (job && !["finished", "cancelled"].includes(job.state)) return [name, `Import ${job.state}. See progress below.`];
       else if (last?.outcome === "waiting") guidance = "Waiting for storage. Check the connection below.";
       else if (last) return [name, `Last check: ${last.text}.`];
       else return [name, `${job ? `Import ${job.state}.` : "No page checked yet."} Open a conversation to capture it.`];
       return [name, guidance, true];
     });
-    draw("providers", rows, null, () => rows.map(([name, detail, attention]) => {
+    draw("providers", rows, () => rows.map(([name, detail, attention]) => {
       const li = item(name, detail);
       if (attention) li.firstChild.className = "warn";
       return li;
     }));
   }
 
-  function showActions(actions, error) {
+  function actionRow(action) {
     const labels = { claimed: "Preparing", queued: "Queued", drafted: "Drafted", outcome_unknown: "Submission uncertain" };
-    draw("actions", actions, error, () => actions.map((action) => item(
-      `${words.providerName(action.provider)} · ${labels[action.state] || action.state}`,
-      action.conversation || "New conversation", action.detail || "",
-    )));
+    return item(`${words.providerName(action.provider)} · ${labels[action.state] || action.state}`,
+      action.conversation || "New conversation", action.detail || "");
   }
 
-  function showImportJobs(jobs, error) {
-    draw("import_job", jobs, error, () => jobs.map((job) => item(
+  function importJobs(jobs) {
+    const ended = (job) => ["finished", "incomplete", "failed", "cancelled"].includes(job.state);
+    const row = (job) => item(
       `${words.providerName(job.provider)}: ${job.state}`,
       `${job.listed} listed, ${job.captured} captured, ${job.unchanged} already in the archive, ${job.failed} failed`
         + (job.detail ? `. ${job.detail}` : ""),
-    )));
+    );
+    const past = jobs.filter(ended);
+    const nodes = [...jobs.filter((job) => !ended(job)), ...past.slice(0, 3)].map(row);
+    if (past.length > 3) {
+      const li = document.createElement("li");
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = `${past.length - 3} older import${past.length === 4 ? "" : "s"}`;
+      const older = document.createElement("ul");
+      older.append(...past.slice(3).map(row));
+      details.append(summary, older);
+      li.append(details);
+      nodes.push(li);
+    }
+    return nodes;
   }
 
   function showProblems(problems) {
@@ -236,7 +294,7 @@
 
   /** Each refused capture with its refusal and a button that saves its JSON. */
   function showRefused(refused) {
-    draw("refused", refused, null, () => refused.map((capture) => {
+    draw("refused", refused, () => refused.map((capture) => {
       const li = item(
         `${words.providerName(capture.provider)} conversation ${capture.conversation || "unknown"}`,
         `${capture.error} (${words.ago(capture.refused_at)})`,
@@ -261,7 +319,7 @@
   async function refresh() {
     const turn = asked += 1;
     let state;
-    try { state = await ask({ type: "polylogue.popup", tabId }); }
+    try { state = await ask({ type: "polylogue.popup", tabId, reading: [...reading] }); }
     catch (error) {
       if (turn !== asked) return;
       setDot("polylogue-dot", "bad");
@@ -272,11 +330,12 @@
     showPolylogue(state);
     // A capture asked for meanwhile has the newer word about the page.
     if (!capturing) showPage(state.page);
-    showApprovals(state.approvals, state.approvalsError);
+    for (const [id, list] of Object.entries(state.lists)) {
+      if (state.status.daemon !== "running") reading.delete(id);
+      if (!reading.has(id)) showList(id, list);
+    }
     showRecent(state.recent);
     showProviders(state);
-    showActions(state.actions, state.actionsError);
-    showImportJobs(state.importJob, state.importError);
     showRefused(state.refused || []);
     showProblems(state.problems);
     $("automatic").checked = state.settings.automatic;
