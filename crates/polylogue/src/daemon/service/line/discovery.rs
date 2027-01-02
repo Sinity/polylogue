@@ -4,31 +4,86 @@ use super::*;
 use crate::daemon::query::{self, QueryRequest};
 use crate::protocol::line::{Discovery, Match};
 
-pub(super) fn text(rows: &Rows, given: &LineSubject, call: &Call<'_>) -> Option<String> {
-    if !matches!(given, LineSubject::Query(_))
-        || !matches!(
-            call.caller.channel(),
-            Channel::Cli | Channel::Mcp | Channel::Web
-        )
-        || call.invocation.accepted_request()?.format != command_surface::Format::Text
-        || call.cursor.is_some()
-        || !rows.steps.is_empty()
-        || rows.all
-        || rows.dry_run
-        || rows.explain
-        || rows.why
-        || (!rows.fields.is_empty()
-            && !(call.caller.channel() == Channel::Web && rows.fields == crate::web::SEARCH_FIELDS))
-        || rows.wait.is_some()
-        || rows.picked.is_some()
-        || rows.page_size.is_some()
-    {
-        return None;
-    }
-    words(rows.selection.as_deref()?.trim())
+/// A saved name wins before any interpretation as search text. Only a
+/// single unquoted word changes ranking. Phrases and adjacent terms can
+/// suggest other routes, but keep the caller's exact query and population.
+pub(super) enum Intent {
+    Direct,
+    Saved(String),
+    Fused(String),
+    Literal(String),
 }
 
-fn words(text: &str) -> Option<String> {
+impl Intent {
+    pub(super) fn query(&self) -> Option<String> {
+        match self {
+            Self::Saved(name) => Some(format!("query:{name}")),
+            Self::Fused(word) => Some(format!(
+                "sessions where {word} | fuse (sessions where {word} | sort by last_active desc, id desc)"
+            )),
+            Self::Direct | Self::Literal(_) => None,
+        }
+    }
+
+    pub(super) fn saved(self) -> Option<String> {
+        match self {
+            Self::Saved(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(super) fn describe(&self, mut answer: LineAnswer) -> LineAnswer {
+        if matches!(self, Self::Fused(_))
+            && let LineAnswer::Listing(listing) = &mut answer
+            && let crate::protocol::query::Answer::Rows(page) = listing.as_mut()
+        {
+            page.notes
+                .push("ranked by reciprocal rank fusion of relevance and recency".into());
+        }
+        answer
+    }
+
+    pub(super) fn preview(&self, rows: &Rows, call: &Call<'_>) -> Option<&str> {
+        match self {
+            Self::Fused(text) | Self::Literal(text) if previews(rows, call) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+fn previews(rows: &Rows, call: &Call<'_>) -> bool {
+    matches!(
+        call.caller.channel(),
+        Channel::Cli | Channel::Mcp | Channel::Web
+    ) && call
+        .invocation
+        .accepted_request()
+        .is_some_and(|request| request.format == command_surface::Format::Text)
+        && call.cursor.is_none()
+        && rows.steps.is_empty()
+        && !rows.all
+        && !rows.dry_run
+        && !rows.explain
+        && !rows.why
+        && (rows.fields.is_empty()
+            || (call.caller.channel() == Channel::Web && rows.fields == crate::web::SEARCH_FIELDS))
+        && rows.wait.is_none()
+        && rows.picked.is_none()
+        && rows.page_size.is_none()
+}
+
+pub(super) fn interpret(text: &str, rows: &Rows, call: &Call<'_>) -> Result<Intent, Failure> {
+    let word = text.trim();
+    if let Some(intent) = saved_word(word, |name| Ok(call.reader()?.saved_query_named(name)?))? {
+        return Ok(intent);
+    }
+    if word.contains(char::is_whitespace) && !previews(rows, call) {
+        return Ok(Intent::Direct);
+    }
+    Ok(words(word).unwrap_or(Intent::Direct))
+}
+
+fn words(text: &str) -> Option<Intent> {
     use polylogue_query::ast::{ConditionKind, Source, TextMode};
     if text.is_empty()
         || polylogue_query::defaults::id_shaped(text)
@@ -50,10 +105,19 @@ fn words(text: &str) -> Option<String> {
     }
     if let ConditionKind::Text {
         text: part,
+        mode: TextMode::Word,
+    } = &condition.kind
+        && part == text
+        && !text.contains(char::is_whitespace)
+    {
+        return Some(Intent::Fused(text.to_owned()));
+    }
+    if let ConditionKind::Text {
+        text: part,
         mode: TextMode::Phrase,
     } = &condition.kind
     {
-        return (!part.is_empty()).then(|| part.clone());
+        return (!part.is_empty()).then(|| Intent::Literal(part.clone()));
     }
     let mut pending = vec![&condition];
     while let Some(term) = pending.pop() {
@@ -82,7 +146,7 @@ fn words(text: &str) -> Option<String> {
             _ => return None,
         }
     }
-    Some(text.to_owned())
+    Some(Intent::Literal(text.to_owned()))
 }
 
 /// Use the query language's title and active annotation relations, including

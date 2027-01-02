@@ -86,24 +86,18 @@ impl Operation for Line {
         // deadline that expires while waiting for one knows a query was to
         // run; a saved query's name then replaces it.
         let mut given = given(&rows)?;
-        let mut saved = None;
+        let mut intent = discovery::Intent::Direct;
         if let LineSubject::Query(text) = &mut given
             && member_alias(text).is_none()
         {
             call.runs_query(text);
-            // A standalone brief resolves a saved name on its own snapshot.
-            if !standalone_brief(&rows)
-                && let Some(query) =
-                    saved_word(text, |word| Ok(call.reader()?.saved_query_named(word)?))?
-            {
-                saved = Some(text.trim().to_owned());
-                *text = query;
-                call.runs_query(text);
-            } else if !standalone_brief(&rows)
-                && let Some(query) = plain_search(text)
-            {
-                *text = query;
-                call.runs_query(text);
+            // A standalone brief resolves the saved name on its own snapshot.
+            if !standalone_brief(&rows) {
+                intent = discovery::interpret(text, &rows, call)?;
+                if let Some(query) = intent.query() {
+                    *text = query;
+                    call.runs_query(text);
+                }
             }
         }
         if let Some(failure) = refused_surface(&rows, call)? {
@@ -132,7 +126,7 @@ impl Operation for Line {
         }
         if rows.explain {
             let given = expand_sessions(given, exact_send, call)?;
-            return explain(&rows, given, saved, call);
+            return explain(&rows, given, intent.saved(), call);
         }
         if picking(&rows) && call.caller.channel() != Channel::Cli {
             return Err(refused_pick());
@@ -157,13 +151,7 @@ impl Operation for Line {
         let named = given.named_rows().map(<[_]>::to_vec).unwrap_or_default();
         if rows.steps.is_empty() {
             return expand_sessions(given, exact_send, call)
-                .and_then(|given| {
-                    let suggestion = saved
-                        .is_none()
-                        .then(|| discovery::text(&rows, &given, call))
-                        .flatten();
-                    listing(rows, given, call, suggestion)
-                })
+                .and_then(|given| listing(rows, given, call, intent))
                 .map_err(|failure| not_indexed_yet(failure, &named, call));
         }
         let limit = ReadLimit::current();
@@ -302,7 +290,11 @@ pub(crate) fn brief_subject(
                 LineSubject::Reference(Reference::Session(reader.member_session(alias, None)?))
             } else {
                 let saved = saved_word(text, |word| Ok(reader.saved_query_named(word)?))?;
-                LineSubject::Query(saved.unwrap_or_else(|| text.clone()))
+                LineSubject::Query(
+                    saved
+                        .and_then(|intent| intent.query())
+                        .unwrap_or_else(|| text.clone()),
+                )
             }
         }
         other => expand_named(other.clone(), reader)?,
@@ -408,37 +400,6 @@ fn streams_read(rows: &Rows) -> bool {
         })
 }
 
-/// A bare search on the command line, MCP or web uses the same order as
-/// an explicit fusion. Restrict both lists before assigning their ranks.
-fn plain_search(text: &str) -> Option<String> {
-    use polylogue_query::ast::{ConditionKind, Source, TextMode};
-    let word = text.trim();
-    if word.contains(char::is_whitespace)
-        || polylogue_query::defaults::id_shaped(word)
-        || polylogue_query::catalog::REFERENCE_WORDS.contains(&word)
-    {
-        return None;
-    }
-    let Source::Unit {
-        implicit: true,
-        condition: Some(condition),
-        ..
-    } = polylogue_query::parse(word).ok()?.source
-    else {
-        return None;
-    };
-    let ConditionKind::Text {
-        text,
-        mode: TextMode::Word,
-    } = &condition.kind
-    else {
-        return None;
-    };
-    (text == word).then(|| format!(
-        "sessions where {word} | fuse (sessions where {word} | sort by last_active desc, id desc)"
-    ))
-}
-
 /// The saved query a selection of one plain word names, as `query:WORD`:
 /// the fifth rule of the first word, read here so that the command line,
 /// MCP and the web run the same query for the same word. A current saved
@@ -448,7 +409,7 @@ fn plain_search(text: &str) -> Option<String> {
 fn saved_word(
     text: &str,
     recorded: impl FnOnce(&str) -> Result<bool, Failure>,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<discovery::Intent>, Failure> {
     let word = text.trim();
     if !polylogue_model::annotation::policy::valid_saved_name(word) {
         return Ok(None);
@@ -457,7 +418,7 @@ fn saved_word(
         .iter()
         .any(|query| query.name == word)
         || recorded(word)?;
-    Ok(saved.then(|| format!("query:{word}")))
+    Ok(saved.then(|| discovery::Intent::Saved(word.to_owned())))
 }
 
 pub(super) fn parse_selection_reference(
@@ -1579,12 +1540,6 @@ fn content_page<'daemon>(
                     prepared.complete_within(call.limit)?
                 };
                 use crate::protocol::query::{Answer as Listing, paging};
-                if let Listing::Rows(page) = &mut answer.value
-                    && rows.selection.as_deref().and_then(plain_search).as_deref() == Some(query)
-                {
-                    page.notes
-                        .push("ranked by reciprocal rank fusion of relevance and recency".into());
-                }
                 let mut next = None;
                 let mut links = Vec::new();
                 let accepted = context.invocation().accepted_request();
@@ -1710,7 +1665,7 @@ fn listing(
     rows: Rows,
     given: LineSubject,
     call: &Call<'_>,
-    suggestion: Option<String>,
+    intent: discovery::Intent,
 ) -> Result<Answer<LineAnswer>, Failure> {
     // An explicit population already supplies membership and order. The
     // unit only declares its projection, never a union to run as a query.
@@ -1747,7 +1702,9 @@ fn listing(
                 &query,
                 fixed,
                 &mut started,
-                suggestion.as_deref().map(|text| (text, &mut discovery)),
+                intent
+                    .preview(&rows, call)
+                    .map(|text| (text, &mut discovery)),
             );
         };
         // Subscribe before starting the run. Rechecks only read, so two
@@ -1774,7 +1731,10 @@ fn listing(
         Some(started) => started.finish(observed),
         None => observed,
     };
-    discovery::finish(discovery, completed.map(|completed| completed.value.0))
+    discovery::finish(
+        discovery,
+        completed.map(|completed| completed.value.0.map(|answer| intent.describe(answer))),
+    )
 }
 
 /// How the line is read and what each step would do; nothing resolves.

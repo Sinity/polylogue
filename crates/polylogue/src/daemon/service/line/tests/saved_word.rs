@@ -62,6 +62,22 @@ fn an_authored_saved_name_is_its_saved_query_and_comes_before_a_shipped_one() {
     let searched = listed(&d, &["second"]);
     assert_eq!(ids(&searched), ["claude-code:s2"]);
     assert_eq!(searched["ranked"], true);
+    let fused_note = |result: &Value| {
+        result["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|note| {
+                note.as_str()
+                    .is_some_and(|text| text.contains("reciprocal rank fusion"))
+            })
+            .count()
+    };
+    assert_eq!(fused_note(&searched), 1);
+    assert_eq!(fused_note(&listed(&d, &["--json", "second"])), 1);
+    for explicit in [r#""second""#, "sessions where second"] {
+        assert_eq!(fused_note(&listed(&d, &[explicit])), 0);
+    }
     save(
         &d,
         "save-second",
