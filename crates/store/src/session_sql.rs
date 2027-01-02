@@ -332,12 +332,12 @@ pub fn display_title(s: &str) -> String {
 pub(crate) const ROWS_UNCHANGED: &str = "(dd.from_order=X'FF' AND dd.marked=0
       AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";
 
-/// The stamp must match even when no work is pending. Token, tool count and triage
+/// The stamp must match even when no work is pending. Token, tool count, link and triage
 /// facts depend only on rows, so ancestry and other rules leave them
 /// usable. Ordered values still wait for publication of the whole fold.
 pub fn current(s: &str, name: &str) -> String {
     let name = crate::summary::publication(name);
-    let cause = if crate::summary::from_messages(name) {
+    let cause = if crate::summary::from_rows(name) {
         format!(" AND NOT {ROWS_UNCHANGED}")
     } else {
         String::new()

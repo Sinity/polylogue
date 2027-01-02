@@ -1,4 +1,5 @@
 use crate::fixture::writer::*;
+use polylogue_model::{Session, SessionKind};
 use serde_json::json;
 
 #[test]
@@ -196,8 +197,10 @@ fn stored_and_derived(w: &WriterArchive) -> (Vec<serde_json::Value>, Vec<serde_j
     let links = |conn: &rusqlite::Connection| -> Vec<serde_json::Value> {
         let mut rows = Vec::new();
         for sql in [
-            "SELECT json_array(session_pk, commit_hash, evidence_block_pk, evidence) FROM commit_link ORDER BY 1",
-            "SELECT json_array(session_pk, repo, number, url, evidence) FROM pull_request_link ORDER BY 1",
+            "SELECT json_array(session_pk, commit_hash, evidence_block_pk, evidence,hex(row_key)) FROM commit_link ORDER BY 1",
+            "SELECT json_array(session_pk, repo, number, url, evidence,hex(row_key)) FROM pull_request_link ORDER BY 1",
+            "SELECT json_array(session_pk,repo,number,evidence_block_pk,hex(row_key)) FROM issue_link ORDER BY 1",
+            "SELECT json_array(session_pk,url,hex(row_key)) FROM session_url ORDER BY 1",
         ] {
             let mut statement = conn.prepare(sql).unwrap();
             for row in statement.query_map([], |r| r.get::<_, String>(0)).unwrap() {
@@ -325,53 +328,19 @@ fn links_after_append_equal_full_recompute() {
     assert_eq!(seen.len(), 6, "{seen:?}");
 }
 
-#[test]
-fn links_derived_by_the_earlier_rules_are_derived_again() {
-    // Version 1 is the previous release, and #6808 also shipped version 2.
-    for version in [1, 2] {
-        verify_link_upgrade(version);
-    }
-}
-
-fn verify_link_upgrade(version: i64) {
-    let mut w = WriterArchive::new();
-    w.write(
-        "s",
-        bash(
-            "s",
-            1,
-            1_000,
-            "gh pr create --fill",
-            true,
-            "https://github.com/Sinity/polylogue/pull/6300/files\n",
-        ),
-    );
-    // An index the earlier rules derived: the raw URL token, at their version.
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    crate::content::register_group_body(&conn).unwrap();
-    conn.execute(
-        "UPDATE pull_request_link SET url='https://github.com/Sinity/polylogue/pull/6300/files'",
-        [],
+fn age_links(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "UPDATE summary_state SET version='4' WHERE name='links';
+         UPDATE meta SET value=json_set(value,'$.links','4') WHERE key='summary_versions';",
     )
     .unwrap();
-    crate::summary::tests::age_ordered_rule(&conn, "links", version);
-    drop(conn);
-    w.writer.summarize().unwrap();
-    assert_eq!(
-        w.rows("SELECT url FROM pull_request_link"),
-        vec![json!({"url": "https://github.com/Sinity/polylogue/pull/6300"})]
-    );
 }
 
-/// The session's links folded from its first row, written in `tx`.
 fn from_start(tx: &rusqlite::Transaction<'_>, pk: i64) {
-    let folded = crate::summary::ordered::OrderedSummaryDriver {
-        conn: tx,
-        end_states: None,
-    }
-    .session(pk, &crate::summary::Key::start())
-    .unwrap();
-    super::apply(tx, pk, &folded.after, folded.output.links.as_ref().unwrap()).unwrap();
+    let mut output = crate::summary::Output::default();
+    super::compute(tx, pk, &mut output, super::Key::start()).unwrap();
+    let (from, found) = output.links.unwrap();
+    super::apply(tx, pk, &from, &found).unwrap();
 }
 
 #[test]
@@ -433,10 +402,10 @@ fn replay_writes_only_the_links_whose_evidence_changed() {
     found
         .urls
         .insert("https://example.org/page".into(), later.clone());
-    let write = |after: &Key, links: &CallLinks| {
+    let write = |from: &Key, links: &CallLinks| {
         let before = tx.total_changes();
         let (_, steps) =
-            crate::fixture::steps(&*tx, |_| super::apply(&tx, session, after, links).unwrap());
+            crate::fixture::steps(&*tx, |_| super::apply(&tx, session, from, links).unwrap());
         let changes = tx.total_changes() - before;
         eprintln!("link replay: {changes} writes in {steps} steps");
         changes
@@ -444,10 +413,215 @@ fn replay_writes_only_the_links_whose_evidence_changed() {
     assert_eq!(write(&Key::start(), &found), 4);
     let unchanged = write(&Key::start(), &found);
     // A resumed fold discovers the same commit later. Its earlier evidence wins.
-    found.commits.insert("1234567".into(), (block, later));
+    found
+        .commits
+        .insert("1234567".into(), (block, later.clone()));
     found.urls.clear();
-    let suffix = write(&first, &found);
-    assert_eq!(write(&first, &CallLinks::default()), 2);
+    let suffix = write(&later, &found);
+    assert_eq!(write(&later, &CallLinks::default()), 2);
     assert_eq!(write(&Key::start(), &CallLinks::default()), 1);
     assert_eq!((unchanged, suffix), (0, 1));
+}
+
+fn page(at: i64, url: &str) -> polylogue_model::Event {
+    let mut e = event(
+        "claude-code:s",
+        polylogue_model::SESSION_URL_EVENT,
+        at,
+        None,
+    );
+    e.data = json!({"url":url});
+    e
+}
+
+#[test]
+fn a_link_rule_refresh_recovers_evidence_without_reading_ordered_states() {
+    let mut w = WriterArchive::new();
+    let mut rows = bash(
+        "s",
+        1,
+        1000,
+        "git commit -m x",
+        false,
+        "[main 1234567] nope\nhttps://github.com/Example/Morrow/issues/7",
+    );
+    rows.extend(bash(
+        "s",
+        2,
+        2000,
+        "gh pr create",
+        false,
+        "https://github.com/example/morrow/pull/42",
+    ));
+    rows.extend(bash(
+        "s",
+        3,
+        3000,
+        "git commit -m x",
+        true,
+        "[main 7654321] yes\nhttps://github.com/example/morrow/issues/7",
+    ));
+    rows.extend(bash(
+        "s",
+        4,
+        4000,
+        "gh pr create --fill",
+        true,
+        "https://github.com/example/morrow/pull/11/files",
+    ));
+    w.events.push(page(500, "https://example.org/one"));
+    w.events.push(page(600, "https://example.org/one"));
+    w.write("s", rows);
+    w.writer.stop();
+    let mut db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let (fresh, derived) = stored_and_derived(&w);
+    assert_eq!(fresh, derived);
+    assert_eq!(fresh.len(), 4);
+    age_links(&db);
+    db.execute_batch(
+        "DELETE FROM summary_resume; DELETE FROM commit_link; DELETE FROM issue_link;
+        UPDATE pull_request_link SET url='https://example.org/stale'; DELETE FROM session_url;",
+    )
+    .unwrap();
+    use crate::selection::ProviderPage;
+    let provider_page = || {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader.provider_page(&sid("s")).unwrap()
+    };
+    assert_eq!(provider_page(), ProviderPage::Pending);
+    let before = crate::summary::rows_summarized();
+    let (_, steps) = crate::fixture::steps(&mut db, |db| {
+        assert_eq!(crate::summary::run(db).unwrap(), 1)
+    });
+    eprintln!("links-only refresh: {steps} VM steps");
+    assert_eq!(crate::summary::rows_summarized(), before);
+    let known = ProviderPage::Known("https://example.org/one".into());
+    assert_eq!(provider_page(), known);
+    crate::lineage::mark_pending(&db, "claude-code:s").unwrap();
+    assert_eq!(provider_page(), known);
+    assert_eq!(crate::summary::run(&mut db).unwrap(), 1);
+    assert_eq!(stored_and_derived(&w).0, fresh);
+    assert_eq!(
+        w.rows("SELECT commit_hash FROM commit_link"),
+        [json!({"commit_hash":"7654321"})]
+    );
+    assert_eq!(
+        w.rows("SELECT url FROM pull_request_link"),
+        [json!({"url":"https://github.com/example/morrow/pull/11"})]
+    );
+    assert_eq!(w.rows("SELECT i.number,t.call_id FROM issue_link i JOIN tool_call t ON t.call_block_pk=i.evidence_block_pk"),
+        [json!({"number":7,"call_id":"t1"})]);
+    assert_eq!(
+        w.rows("SELECT url FROM session_url"),
+        [json!({"url":"https://example.org/one"})]
+    );
+    assert_eq!(crate::summary::run(&mut db).unwrap(), 0);
+}
+
+#[test]
+fn a_correction_rejects_an_in_flight_links_only_refresh_and_moves_first_evidence() {
+    use crate::summary;
+    let session = || Session::new(sid("s"), SessionKind::Main);
+    let mut w = WriterArchive::new();
+    let duplicate = |n, at| {
+        bash(
+            "s",
+            n,
+            at,
+            "git commit -m x",
+            true,
+            "[main abcdef0] x\nhttps://github.com/example/morrow/issues/12",
+        )
+    };
+    w.events.push(page(500, "https://example.org/gone"));
+    w.write_from("early", session(), duplicate(1, 1000));
+    w.write_from("late", session(), duplicate(2, 3000));
+    let evidence =
+        "SELECT call_id FROM commit_link c JOIN tool_call t ON t.call_block_pk=c.evidence_block_pk";
+    assert_eq!(w.rows(evidence), [json!({"call_id":"t1"})]);
+    let mut db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let versions = summary::builtin_versions();
+    age_links(&db);
+    summary::mark_moved_versions(&mut db, &versions).unwrap();
+    let mut held = None;
+    let interrupted = summary::Pass::new(&versions).run(
+        &db,
+        &mut |write| {
+            assert!(write.sessions[0].folded.is_none());
+            assert!(write.sessions[0].output.links.is_some());
+            held = Some(write);
+            Err(crate::StoreError::WriterGone)
+        },
+        &|| false,
+        true,
+        &mut || Ok(()),
+    );
+    assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.reparse_session_underived(
+        "early",
+        session(),
+        bash("s", 1, 1000, "git commit -m x", false, "no commit"),
+    );
+    pause.wait().unwrap();
+    let rejected = summary::apply(&db, &held.unwrap(), &versions).unwrap();
+    assert_eq!(rejected.accepted, [false]);
+    assert_eq!(
+        w.rows("SELECT version FROM summary_state WHERE name='links'"),
+        [json!({"version":"4"})]
+    );
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(evidence), [json!({"call_id":"t2"})]);
+    assert!(w.rows("SELECT url FROM session_url").is_empty());
+    let (stored, derived) = stored_and_derived(&w);
+    assert_eq!(stored, derived);
+    assert_eq!(stored.len(), 2);
+}
+
+#[test]
+fn the_link_suffix_seeks_to_the_changed_call() {
+    let mut w = WriterArchive::new();
+    let mut rows = Vec::new();
+    for i in 1..=64 {
+        rows.extend(bash(
+            "s",
+            i,
+            i64::from(i) * 1000,
+            "git commit -m x",
+            true,
+            &format!("[main {i:07x}] x"),
+        ));
+    }
+    w.write("s", rows);
+    let pk = w.session_pk("claude-code:s");
+    let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let last = db
+        .query_row(
+            "SELECT session_order,id FROM message WHERE session_pk=?1 AND role='assistant'
+        ORDER BY session_order DESC,id DESC LIMIT 1",
+            [pk],
+            |r| {
+                Ok(super::Key::message(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    let read = |from| {
+        let mut out = crate::summary::Output::default();
+        let (_, steps) = crate::fixture::steps(&db, |conn| {
+            super::compute(conn, pk, &mut out, from).unwrap()
+        });
+        (out.links.unwrap().1.commits, steps)
+    };
+    let (all, full) = read(super::Key::start());
+    let (tail, short) = read(last);
+    assert_eq!(all.len(), 64);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail["0000040"], all["0000040"]);
+    eprintln!("link output scan: {short} steps for the last call vs {full} for all");
+    assert!(short < full / 4);
 }

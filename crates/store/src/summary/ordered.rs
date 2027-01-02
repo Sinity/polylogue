@@ -99,9 +99,11 @@ fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
     };
     // No summary_resume table yet. An append must not even prepare that read.
     assert_eq!(before(7, 8), Some(6));
-    conn.execute_batch(
-        "CREATE TABLE summary_resume(session_pk, after, rows, state);
-         INSERT INTO summary_resume VALUES (1, X'04', 4, X'04');",
+    conn.execute_batch("CREATE TABLE summary_resume(session_pk, after, rows, state);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO summary_resume VALUES (1, X'04', 4, ?1)",
+        [crate::encoding::pack_bytes(&[4]).unwrap()],
     )
     .unwrap();
     assert_eq!(before(7, 6), Some(4));
@@ -767,22 +769,17 @@ macro_rules! ordered_summaries {
 /// them.
 pub(super) const NAME: &str = "ordered";
 
-/// Bumped when the encoding of stored checkpoints (`summary_resume.state`)
-/// changes; it moves [`version`].
-pub(super) const CODEC_VERSION: i64 = 1;
-
-/// The stamp of the ordered summaries declared as `members` (name and rule
-/// version, in order) with checkpoints encoded under `codec`: a digest of
-/// both, so any rule or codec change moves it.
-pub(super) fn version_of(members: &[(&str, i64)], codec: i64) -> String {
-    let canonical = serde_json::json!([NAME, codec, members]).to_string();
+/// Only the calculations determine whether an answer is current.
+/// Changes to stored resume hints belong to the summary group's SQL steps.
+pub(super) fn version_of(members: &[(&str, i64)]) -> String {
+    let canonical = serde_json::json!([NAME, members]).to_string();
     let digest = blake3::hash(canonical.as_bytes()).to_hex();
     format!("{NAME}-{}", &digest[..16])
 }
 
 /// The stamp of the declared ordered summaries.
 pub(super) fn version() -> String {
-    version_of(DECLARED, CODEC_VERSION)
+    version_of(DECLARED)
 }
 
 ordered_summaries! {
@@ -791,7 +788,6 @@ ordered_summaries! {
     span: super::span::SessionSpan,
     values: super::values::Values,
     title: super::title::Title,
-    links: super::links::Links,
     live: super::live::Live,
     work: super::work::Work,
 }
@@ -850,16 +846,9 @@ impl ResumeState {
     /// The session's intervals this state stands for, which a run resumed
     /// from it does not emit again.
     pub(super) fn intervals(&self) -> Result<super::span::Emitted> {
-        Ok(read_state(&self.state)?.span.emitted())
-    }
-}
-
-fn read_state(bytes: &[u8]) -> Result<States> {
-    if bytes.first() == Some(&b'{') {
-        // The in-memory state and checkpoints stored before row compression.
-        Ok(serde_json::from_slice(bytes)?)
-    } else {
-        crate::encoding::unpack_json(bytes)
+        Ok(crate::encoding::unpack_json::<States>(&self.state)?
+            .span
+            .emitted())
     }
 }
 
@@ -978,7 +967,12 @@ impl OrderedSummaryDriver<'_> {
                 else {
                     break (States::default(), Key::start(), 0);
                 };
-                let states = read_state(&state)?;
+                let Ok(states) = serde_json::from_slice::<States>(&state) else {
+                    // A stored checkpoint can have the current compression
+                    // but lack fields required by today's calculation.
+                    limit = after;
+                    continue;
+                };
                 if retry.is_none_or(|(_, at)| states.span.can_resume(at)) {
                     break (states, after, rows);
                 }
@@ -1054,10 +1048,17 @@ impl OrderedSummaryDriver<'_> {
                 })
             })
             .optional()?;
-        Ok(cached
-            .into_iter()
-            .chain(stored)
-            .max_by(|a, b| a.after.cmp(&b.after)))
+        // Only the database stores compressed states. A discarded or
+        // unreadable cache entry costs this session a longer replay. Never
+        // reinterpret the bytes with a different decoder.
+        if let Some(mut disk) = stored
+            && cached.as_ref().is_none_or(|mem| disk.after > mem.after)
+            && let Ok(raw) = crate::encoding::unpack_bytes(&disk.state)
+        {
+            disk.state = raw;
+            return Ok(Some(disk));
+        }
+        Ok(cached)
     }
 
     fn run_ordered_summaries(

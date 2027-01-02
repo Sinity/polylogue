@@ -88,6 +88,7 @@ pub const GROUPS: &[Group] = &[
         steps: &[
             include_str!("index/summary/0001.sql"),
             include_str!("index/summary/0002-session_url.sql"),
+            include_str!("index/summary/0003-split_publication.sql"),
         ],
         rule: SUMMARY_TABLES_VERSION,
         depends_on: &["parse"],
@@ -267,15 +268,14 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     };
     let mut stored: BTreeMap<String, GroupVersion> = serde_json::from_str(&stored)
         .map_err(|e| crate::StoreError::stored_data(format!("meta group_versions: {e}")))?;
-    // Older builds ignore extra groups when current. If they instead
-    // recreate another group they drop undeclared objects, while leaving
-    // the extra version stamp. An absent key cache starts empty again.
+    // A missing disposable cache can be filled from the indexed keys.
     if stored.contains_key("key_blocks") && !conn.table_exists(None, "row_key_block")? {
         stored.remove("key_blocks");
     }
-    if GROUPS
-        .iter()
-        .all(|g| stored.get(g.name) == Some(&g.version()))
+    if stored.len() == GROUPS.len()
+        && GROUPS
+            .iter()
+            .all(|g| stored.get(g.name) == Some(&g.version()))
     {
         return Ok(GroupCheck::Current);
     }
@@ -308,53 +308,40 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map(|g| g.name)
         .filter(|name| recompute.contains(name))
         .collect();
-    let mut kept: BTreeMap<&str, u32> = GROUPS
-        .iter()
-        .filter(|group| !recompute.contains(&group.name))
-        .filter_map(|group| Some((group.name, reachable(group)?.steps)))
-        .collect();
-    // Search 3 replaced the numbered output files only. The catalog,
-    // pending work and tool-call postings have exactly the same rules.
-    // Replace the files and queue their refill in this transaction as
-    // usual, without tokenizing every command before the first read.
-    if stored.get("search") == Some(&GroupVersion { rule: 2, steps: 1 })
-        && group("search").version() == (GroupVersion { rule: 3, steps: 1 })
-    {
-        kept.insert("search", 1);
-    }
     for name in recompute.iter().rev() {
-        if !kept.contains_key(name) {
-            drop_group(&tx, group(name))?;
-        }
+        drop_group(&tx, group(name))?;
     }
     for group in GROUPS {
-        group.run(&tx, kept.get(group.name).copied().unwrap_or(0))?;
+        let start = if recompute.contains(&group.name) {
+            0
+        } else {
+            stored[group.name].steps
+        };
+        group.run(&tx, start)?;
     }
     drop_undeclared(&tx)?;
-    if !kept.contains_key("search") {
+    if recompute.contains(&"search") {
         // The triggers can run as soon as catch-up begins. Their deletes
         // require postings for the calls, even before text refill.
         tx.execute(
             "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
             [],
         )?;
-    }
-    if recompute.contains(&"search") {
         // The full-text entries are keyed by text rows, and a recreated
         // text table numbers its rows from the start: the entries of the
         // rows before would name other texts. The group starts with an
         // empty set of files; the old set is swept.
         crate::search::files::create(&tx)?;
     }
-    for group in GROUPS {
-        stored.insert(group.name.to_owned(), group.version());
-    }
-    crate::meta_set(&tx, GROUP_VERSIONS, serde_json::to_string(&stored)?)?;
+    // Record exactly the objects we kept. Leaving a removed group's
+    // stamp behind can make a later open trust a table that no longer exists.
+    crate::meta_set(&tx, GROUP_VERSIONS, serde_json::to_string(&versions())?)?;
     let mut queue: Vec<String> = crate::meta_get(&tx, RECOMPUTE_QUEUE)?
         .map(|text| serde_json::from_str(&text))
         .transpose()
         .map_err(|e| crate::StoreError::stored_data(format!("meta recompute_queue: {e}")))?
         .unwrap_or_default();
+    queue.retain(|name| GROUPS.iter().any(|g| g.name == name));
     for name in &recompute {
         // SQLite populated the indexes in the schema transaction. Key
         // blocks fill from unmerged rows between ordinary writer batches.

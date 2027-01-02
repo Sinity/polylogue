@@ -794,7 +794,7 @@ What a change costs:
 | the `work_indexes` group alone | SQLite builds the indexes from existing summaries in the opening transaction | down for the restart, no summaries queued |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a table, index or column added to a group (its next SQL file) | SQLite adds it in the opening transaction | down for the restart, nothing recomputed |
-| search rule 2 to 3 | replace the numbered full-text files and queue refill, keeping the unchanged catalog and command trigrams | other groups serve during refill |
+| change only how fold checkpoints are saved | convert or discard the affected resume hints in a numbered SQL step when needed | published answers stay available, a missing hint costs a longer read on the next change to that session |
 | what a group's rows mean (its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
 | the rule of the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | the next SQL file of an archive file | run at open in one transaction with the file's new version | down for the restart |

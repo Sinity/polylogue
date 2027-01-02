@@ -50,7 +50,10 @@ treat every unbuilt design as a prerequisite or every discovery as a task.
 Make complete coherent changes. One mechanism per concept: replace the old
 implementation and all its callers, tests and docs together. No compatibility
 shims or permanent dual formats for Polylogue's own data. External provider
-formats remain supported as original evidence. Rebuild derived data from
+formats remain supported as original evidence. Keep one-way conversions in
+numbered SQL steps. Do not teach the runtime about specific pairs of old
+and new rule versions. A new encoding of a disposable cache cannot make
+an otherwise valid published answer stale. Rebuild derived data from
 originals; preserve irreplaceable bytes, authored records and paid vectors.
 
 Prefer deep useful abstractions, direct data flow and ordinary names. The
