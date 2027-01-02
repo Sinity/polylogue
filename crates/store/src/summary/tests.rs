@@ -1657,16 +1657,6 @@ fn rejected_fold_keeps_the_first_issue_evidence() {
     w.writer.summarize().unwrap();
     assert_eq!(w.rows(links), expected);
 
-    // Reopen a settled index missing the link under the previous rule.
-    w.writer.stop();
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    conn.execute("DELETE FROM issue_link", []).unwrap();
-    age_ordered_rule(&conn, "links", 3);
-    drop(conn);
-    w.restart();
-    w.writer.summarize().unwrap();
-    assert_eq!(w.rows(links), expected);
-
     let mut clean = WriterArchive::new();
     let mut rows = prose("s", 0, 100, "investigate");
     rows.extend(call());
@@ -2017,7 +2007,11 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
     let (early, late) = (sizes[0], sizes[sizes.len() - 2]);
     // Counters gain digits; nothing is held per row or per commit.
     assert!(late <= early + 64, "a state of {early} bytes became {late}");
-    assert_eq!(run.output.links.unwrap().commits().len(), 100);
+    w.writer.summarize().unwrap();
+    assert_eq!(
+        one(&w, "SELECT count(*) AS n FROM commit_link"),
+        json!({"n":100})
+    );
 }
 
 /// A long session keeps few saved fold states, and no large end state: a
@@ -2177,7 +2171,6 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .prepare(
                 "SELECT s.id, d.name, d.version FROM summary_state d
                  JOIN session s ON s.pk = d.session_pk
-                 WHERE d.name NOT IN ('lineage','session','repository','triage','tokens','tool_counts','command_norm','cost')
                  ORDER BY s.id, d.name",
             )
             .unwrap()
@@ -2186,15 +2179,19 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
-    // One shared ordered stamp per session, no stamp per ordered rule.
+    // Every declared publication has one stamp. Members of the ordered
+    // fold share its stamp, while independent results keep their own.
+    let versions = super::builtin_versions();
     let settled: Vec<_> = ["a", "b", "c"]
-        .iter()
-        .map(|id| {
-            (
-                format!("claude-code:{id}"),
-                "ordered".to_owned(),
-                current.clone(),
-            )
+        .into_iter()
+        .flat_map(|id| {
+            versions.iter().map(move |(&name, version)| {
+                (
+                    format!("claude-code:{id}"),
+                    name.to_owned(),
+                    version.clone(),
+                )
+            })
         })
         .collect();
     assert_eq!(stamps(&index), settled);

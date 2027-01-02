@@ -788,7 +788,6 @@ ordered_summaries! {
     span: super::span::SessionSpan,
     values: super::values::Values,
     title: super::title::Title,
-    links: super::links::Links,
     live: super::live::Live,
     work: super::work::Work,
 }

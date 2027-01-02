@@ -3,14 +3,12 @@
 //! `gh pr create`), and the pages the session says it has. A session's live task never comes from here: a command's
 //! name or arguments establish no task (`polylogue_model::live`).
 //!
-//! A fold over the session's finished calls in session order: a commit's
-//! evidence is the first call in that order to report it. The fold keeps no
-//! state: each run finds the links of the rows it reads, and its write
-//! replaces the links found after its start (`row_key`), so a link found
-//! before keeps its earlier evidence.
+//! Read only page events and paired outputs from the same key used to
+//! withdraw stale evidence. A rule change starts before every row, even
+//! when the ordered summaries can resume later or need no work at all.
 
-use super::Output;
-use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, Key};
+use super::{Kind, Output, Summary, Version};
 use crate::Result;
 use crate::row::{Rows as _, row};
 use polylogue_model::command::PipelineCommand;
@@ -18,7 +16,11 @@ use polylogue_model::{Block, Json, JsonExt as _};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
-pub(crate) struct Links;
+pub(super) const SUMMARY: Summary = Summary {
+    name: "links",
+    version: Version::Rules(5),
+    kind: Kind::Suffix(compute),
+};
 
 /// The links the calls of a run's rows made, each with the row that first
 /// reported it.
@@ -43,122 +45,139 @@ impl CallLinks {
             .chain(self.urls.values())
             .min()
     }
-
-    #[cfg(test)]
-    pub(crate) fn commits(&self) -> &BTreeMap<String, (i64, Key)> {
-        &self.commits
-    }
 }
 
-impl OrderedSummary for Links {
-    type State = ();
-    const NAME: &'static str = "links";
-    const VERSION: i64 = 5;
-
-    fn step(
-        _: &mut (),
-        row: &SessionRow,
-        cx: &Context<'_>,
-        out: &mut Output,
-    ) -> Result<ResumeCheck> {
-        let m = match row {
-            SessionRow::Message(m) => m,
-            SessionRow::Event(e) => {
-                if e.kind == polylogue_model::SESSION_URL_EVENT
-                    && let Some(url) = cx.json::<Json>(e.data)?.str("url")
-                {
-                    let urls = &mut out.links.get_or_insert_default().urls;
-                    urls.entry(url.to_owned()).or_insert_with(|| e.key.clone());
-                }
-                return Ok(ResumeCheck::Continue);
-            }
-        };
-        let state = out.links.get_or_insert_default();
-        for call in &m.calls {
-            if !call.paired {
-                continue;
-            }
-            let Some(output) = result(cx, call.pk)? else {
-                continue;
+/// The two kinds of evidence never compete for the same key. Within each
+/// query the first occurrence wins, including ties on session_order.
+fn compute(conn: &Connection, pk: i64, out: &mut Output, from: Key) -> Result<()> {
+    let cx = Context::new(conn, pk);
+    let mut found = CallLinks::default();
+    let mut urls = conn.prepare_cached(
+        "SELECT e.session_order,e.id,s.content_group,s.content_start+s.content_length,s.data_length
+         FROM event e INDEXED BY event_session_order
+         JOIN event_parse s ON s.pk=e.statement_pk
+         WHERE e.session_pk=?1 AND (e.session_order,e.id)>=(?2,?3) AND e.kind=?4
+         ORDER BY e.session_order,e.id",
+    )?;
+    let mut events = urls.query(params![
+        pk,
+        from.order(),
+        from.id(),
+        polylogue_model::SESSION_URL_EVENT
+    ])?;
+    while let Some(row) = events.next()? {
+        let data = cx.json::<Json>(crate::content::ContentRange {
+            group: row.get(2)?,
+            start: row.get(3)?,
+            length: row.get(4)?,
+        })?;
+        if let Some(url) = data.str("url") {
+            found.urls.entry(url.to_owned()).or_insert(Key::event(
+                &row.get::<_, Vec<u8>>(0)?,
+                &row.get::<_, String>(1)?,
+            ));
+        }
+    }
+    let _flow = conn.each(
+        &ResultBody::AFTER,
+        params![pk, from.order(), from.id()],
+        |body| {
+            let Some(output) = body.output(&cx)? else {
+                return Ok(std::ops::ControlFlow::Continue(()));
             };
+            let key = Key::message(&body.session_order, &body.id);
             for issue in issues(&output) {
-                state
+                found
                     .issues
                     .entry(issue)
-                    .or_insert_with(|| (call.block_pk, m.key.clone()));
+                    .or_insert_with(|| (body.call_block_pk, key.clone()));
             }
-            let Some(command) = call.command.as_ref().filter(|_| call.outcome == "ok") else {
-                continue;
-            };
-            for stage in command.effective() {
-                match (stage.program.as_str(), stage.subcommand()) {
-                    ("git", Some("commit")) => {
-                        for hash in committed(&output) {
-                            state
-                                .commits
-                                .entry(hash)
-                                .or_insert((call.block_pk, m.key.clone()));
-                        }
+            if let Some(command) = body.successful_command {
+                let command = polylogue_model::command::Invocation::from(command);
+                // Only parse a shell command when its output actually
+                // offers evidence. Compound commands share this parse.
+                let hashes = committed(&output);
+                if !hashes.is_empty()
+                    && command
+                        .effective()
+                        .iter()
+                        .any(|stage| stage.program == "git" && stage.subcommand() == Some("commit"))
+                {
+                    for hash in hashes {
+                        found
+                            .commits
+                            .entry(hash)
+                            .or_insert_with(|| (body.call_block_pk, key.clone()));
                     }
-                    ("gh", Some("pr")) if is_create(stage) => {
-                        for pull in pull_requests(&output) {
-                            state.pulls.entry(pull).or_insert_with(|| m.key.clone());
-                        }
+                }
+                let pulls = pull_requests(&output);
+                if !pulls.is_empty() && command.effective().iter().any(is_create) {
+                    for pull in pulls {
+                        found.pulls.entry(pull).or_insert_with(|| key.clone());
                     }
-                    _ => {}
                 }
             }
-        }
-        Ok(ResumeCheck::Continue)
-    }
-
-    fn end(_: &(), _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.links.get_or_insert_default();
-        Ok(())
-    }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
+    out.links = Some((from, found));
+    Ok(())
 }
 
+// Drive the range from message_session even for a tiny append to a long
+// session. An in-progress background call has no usable paired output.
 row! {
     pub(crate) struct ResultBody {
+        session_order: Vec<u8>,
+        id: String,
+        call_block_pk: i64,
+        successful_command: Option<String>,
         plain_text: bool,
         group_id: i64,
         start: i64,
         length: i64,
     }
     statements {
-        const FOR_CALL = "SELECT rt.group_id IS NOT NULL AS plain_text,
+        const AFTER = "SELECT m.session_order, m.id, t.call_block_pk,
+                CASE WHEN t.outcome='ok' THEN t.command END AS successful_command,
+                rt.group_id IS NOT NULL AS plain_text,
                 coalesce(rt.group_id, rb.content_group) AS group_id,
                 coalesce(rt.start, rb.content_start) AS start,
                 coalesce(rt.length, rb.content_length) AS length
-            FROM tool_call t
-            JOIN message rm ON rm.id=t.result_message_id AND rm.session_pk=t.session_pk
-            JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
+            FROM message m INDEXED BY message_session
+            CROSS JOIN block b ON b.message_pk=m.pk AND b.kind='tool_call'
+            CROSS JOIN tool_call t ON t.call_block_pk=b.pk AND t.session_pk=m.session_pk
+            CROSS JOIN message rm ON rm.id=t.result_message_id AND rm.session_pk=t.session_pk
+            CROSS JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
             LEFT JOIN text rt ON rt.id=rb.text_id
-            WHERE t.pk=?1 AND (rt.group_id IS NOT NULL OR rb.content_group IS NOT NULL)";
+            WHERE m.session_pk=?1 AND (m.session_order,m.id)>=(?2,?3)
+              AND t.outcome_reason IS NOT 'running_in_background'
+            ORDER BY m.session_order,m.id,b.position";
     }
 }
 
-/// The stored output of a call, including references in failure text.
-fn result(cx: &Context<'_>, call_pk: i64) -> Result<Option<String>> {
-    let Some(body) = cx.conn.maybe(&ResultBody::FOR_CALL, [call_pk])? else {
-        return Ok(None);
-    };
-    let at = crate::content::ContentRange {
-        group: body.group_id,
-        start: body.start,
-        length: body.length,
-    };
-    if body.plain_text {
-        return cx.text(at).map(Some);
-    }
-    match cx.json::<Block>(at)? {
-        Block::ToolResult { output, .. } => Ok(output),
-        _ => Ok(None),
+impl ResultBody {
+    fn output(&self, cx: &Context<'_>) -> Result<Option<String>> {
+        let at = crate::content::ContentRange {
+            group: self.group_id,
+            start: self.start,
+            length: self.length,
+        };
+        if self.plain_text {
+            return cx.text(at).map(Some);
+        }
+        match cx.json::<Block>(at)? {
+            Block::ToolResult { output, .. } => Ok(output),
+            _ => Ok(None),
+        }
     }
 }
 
 /// `[branch abc1234] subject` lines of `git commit` output.
 pub(crate) fn committed(output: &str) -> Vec<String> {
+    if !output.contains('[') {
+        return Vec::new();
+    }
     output
         .lines()
         .filter_map(|l| {
@@ -174,6 +193,9 @@ pub(crate) fn committed(output: &str) -> Vec<String> {
 /// The URL is the pull request's own, so a link does not depend on which
 /// mention of it (a `/files` suffix, trailing punctuation) was read first.
 fn pull_requests(output: &str) -> Vec<(String, i64, String)> {
+    if !output.contains("/pull/") {
+        return Vec::new();
+    }
     output
         .split_whitespace()
         .filter_map(|w| {
@@ -199,14 +221,14 @@ fn pull_requests(output: &str) -> Vec<(String, i64, String)> {
 fn withdraw<P: rusqlite::Params>(
     tx: &Connection,
     session_pk: i64,
-    after: &Key,
+    from: &Key,
     select: &str,
     delete: &str,
     stale: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Option<P>>,
 ) -> Result<()> {
     let removed = tx
         .prepare_cached(select)?
-        .query_map(params![session_pk, after.0], stale)?
+        .query_map(params![session_pk, from.0], stale)?
         .filter_map(|row| row.transpose())
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !removed.is_empty() {
@@ -218,20 +240,14 @@ fn withdraw<P: rusqlite::Params>(
     Ok(())
 }
 
-/// Replaces the links this summary found for the session after `after`
-/// (the row a run started after) with `found`; those found before stay.
-pub(super) fn apply(
-    tx: &Connection,
-    session_pk: i64,
-    after: &Key,
-    found: &CallLinks,
-) -> Result<()> {
+/// Replace evidence from the first affected key. Earlier evidence stays.
+pub(super) fn apply(tx: &Connection, session_pk: i64, from: &Key, found: &CallLinks) -> Result<()> {
     withdraw(
         tx,
         session_pk,
-        after,
+        from,
         "SELECT commit_hash, evidence_block_pk, row_key FROM commit_link
-         WHERE session_pk=?1 AND evidence='commit-output' AND row_key>?2",
+         WHERE session_pk=?1 AND evidence='commit-output' AND row_key>=?2",
         "DELETE FROM commit_link WHERE session_pk=?1 AND commit_hash=?2",
         |r| {
             let hash: String = r.get(0)?;
@@ -247,9 +263,9 @@ pub(super) fn apply(
     withdraw(
         tx,
         session_pk,
-        after,
+        from,
         "SELECT repo, number, url, row_key FROM pull_request_link
-         WHERE session_pk=?1 AND evidence='gh-output' AND row_key>?2",
+         WHERE session_pk=?1 AND evidence='gh-output' AND row_key>=?2",
         "DELETE FROM pull_request_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
         |r| {
             let repo: String = r.get(0)?;
@@ -264,9 +280,9 @@ pub(super) fn apply(
     withdraw(
         tx,
         session_pk,
-        after,
+        from,
         "SELECT repo, number, evidence_block_pk, row_key FROM issue_link
-         WHERE session_pk=?1 AND row_key>?2",
+         WHERE session_pk=?1 AND row_key>=?2",
         "DELETE FROM issue_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
         |r| {
             let key: (String, i64) = (r.get(0)?, r.get(1)?);
@@ -277,8 +293,8 @@ pub(super) fn apply(
     withdraw(
         tx,
         session_pk,
-        after,
-        "SELECT url, row_key FROM session_url WHERE session_pk=?1 AND row_key>?2",
+        from,
+        "SELECT url, row_key FROM session_url WHERE session_pk=?1 AND row_key>=?2",
         "DELETE FROM session_url WHERE session_pk=?1 AND url=?2",
         |r| {
             let url: String = r.get(0)?;
@@ -317,7 +333,9 @@ pub(super) fn apply(
 }
 
 fn is_create(stage: &PipelineCommand) -> bool {
-    stage.operands().first().is_some_and(|o| o == "create")
+    stage.program == "gh"
+        && stage.subcommand() == Some("pr")
+        && stage.operands().first().is_some_and(|o| o == "create")
 }
 
 fn issues(output: &str) -> impl Iterator<Item = (String, i64)> + '_ {

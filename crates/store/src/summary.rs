@@ -75,6 +75,8 @@ enum Kind {
     Ordered,
     /// Derived entirely from message and call rows. Can run without a checkpoint.
     Messages(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
+    /// Stateless evidence from the first changed message or event, inclusive.
+    Suffix(fn(&Connection, i64, &mut Output, Key) -> Result<()>),
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
@@ -108,15 +110,16 @@ const ALL: &[Summary] = &[
         version: Version::Ordered,
         kind: Kind::Ordered,
     },
+    links::SUMMARY,
     counts::TOOL_COUNTS,
     session::SUMMARY,
     triage::SUMMARY,
     tokens::SUMMARY,
 ];
 
-pub(crate) fn from_messages(name: &str) -> bool {
+pub(crate) fn from_rows(name: &str) -> bool {
     ALL.iter()
-        .any(|rule| rule.name == name && matches!(rule.kind, Kind::Messages(_)))
+        .any(|rule| rule.name == name && matches!(rule.kind, Kind::Messages(_) | Kind::Suffix(_)))
 }
 
 /// The stamp in `summary_state` that says whether the session summary
@@ -163,7 +166,7 @@ pub(crate) struct Output {
     pub previous_span: Option<std::sync::Arc<crate::measure::time::Timing>>,
     pub values: Option<values::Value>,
     pub title: Option<Option<String>>,
-    pub links: Option<links::CallLinks>,
+    pub links: Option<(Key, links::CallLinks)>,
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
     pub work: Option<work::Found>,
@@ -915,7 +918,10 @@ impl Prepared {
             for rule in ALL {
                 if stored.get(rule.name) != versions.get(rule.name) {
                     stamps.push(rule.name);
-                    needs_fold |= !matches!(rule.kind, Kind::Messages(_) | Kind::Lineage(_));
+                    needs_fold |= !matches!(
+                        rule.kind,
+                        Kind::Messages(_) | Kind::Suffix(_) | Kind::Lineage(_)
+                    );
                 }
             }
         }
@@ -1003,11 +1009,10 @@ impl Prepared {
         let mut from_start = 0;
         let mut messages = ordered::MessageChange::Replay;
         if ordered {
-            let marked = pending.from;
             let from = if result.stamps.contains(&ordered::NAME) {
                 &Key::start()
             } else {
-                &marked
+                &pending.from
             };
             let id = session_id(snapshot, pk)?;
             let unpublished =
@@ -1031,7 +1036,7 @@ impl Prepared {
                 crate::log!(
                     info,
                     "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows read",
-                    marked.row(),
+                    pending.from.row(),
                     from.row(),
                     run.began,
                     run.read,
@@ -1056,6 +1061,15 @@ impl Prepared {
                     compute(snapshot, pk, out, &ordered::MessageChange::Replay)?
                 }
                 Kind::Messages(compute) if ordered => compute(snapshot, pk, out, &messages)?,
+                // A rewind for a stateful fold does not invalidate earlier evidence.
+                Kind::Suffix(compute) if moved || pending.from < Key::past_every_row() => {
+                    let from = if moved {
+                        Key::start()
+                    } else {
+                        pending.from.clone()
+                    };
+                    compute(snapshot, pk, out, from)?;
+                }
                 Kind::AfterOrdered(compute) if ordered => compute(snapshot, pk, out)?,
                 Kind::Lineage(compute) if moved || pending.lineage => compute(snapshot, pk, out)?,
                 _ => {}
@@ -1357,6 +1371,9 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             activity.extend(root_before);
             activity.extend(crate::lineage::stored_root(tx, session.pk)?);
         }
+        if let Some((from, found)) = &session.output.links {
+            links::apply(tx, session.pk, from, found)?;
+        }
         if let Some(folded) = &session.folded {
             live::apply(
                 tx,
@@ -1366,9 +1383,6 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
                 &session.output.live,
                 counter,
             )?;
-            if let Some(found) = &session.output.links {
-                links::apply(tx, session.pk, &folded.after, found)?;
-            }
             if let Some(found) = &session.output.work {
                 work::apply_spans(tx, session.pk, &folded.after, None, found)?;
                 work::apply_places(tx, session.pk, found)?;
@@ -1442,7 +1456,7 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
                 .output
                 .links
                 .as_ref()
-                .and_then(links::CallLinks::first_row),
+                .and_then(|(_, found)| found.first_row()),
         )
         .fold(&recent, std::cmp::min);
     if folded
