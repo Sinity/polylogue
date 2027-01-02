@@ -223,6 +223,7 @@ fn logical_listing_orders_shows_and_cuts_by_the_whole_logical_session() {
             .clone()
     };
     let listing = q(&w, "sessions");
+    assert_eq!(q(&w, "query:recent")["rows"], listing["rows"]);
     // The root's own activity is day 1, the reference's day 6; its fork's day 7.
     assert_eq!(ids(&listing), ["codex:work-root", "codex:work-reference"]);
     assert_eq!(listing["rows"][0]["last_active"], own("codex:work-fork"));

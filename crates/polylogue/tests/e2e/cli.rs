@@ -1256,8 +1256,14 @@ fn verb_alone_refused_off_terminal_with_lines() {
                 "polylogue --archive {} --request-id choose --json -- session:claude-code:s2 read",
                 env.archive().display()
             ),
-            "polylogue SESSION read".to_owned(),
-            "polylogue latest read".to_owned()
+            format!(
+                "polylogue --archive {} SESSION read",
+                env.archive().display()
+            ),
+            format!(
+                "polylogue --archive {} latest read",
+                env.archive().display()
+            )
         ]
     );
     let output = cli(
@@ -1937,6 +1943,9 @@ fn every_shipped_query_runs_on_the_demo_archive() {
         assert_eq!(reply["definitions"][0]["name"], shipped.name);
         if shipped.name == "recent" {
             assert_eq!(reply["count"], 6);
+            let sessions = listing(json(&cli(&env, &["--json", "sessions"])));
+            assert_eq!(reply["rows"], sessions["rows"]);
+            assert!(reply["rows"][0]["last_active"].is_string());
         }
         units.insert(shipped.name, reply["unit"].as_str().unwrap().to_owned());
     }

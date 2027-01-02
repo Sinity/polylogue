@@ -26,8 +26,8 @@ is not stored again. An interrupted import is finished by running it again.
 to 64 lowercase letters, digits, `-`, `_` and `.`. A value with a `/` is the
 path of a corpus anywhere else. Nothing remembers a selection: every
 invocation names its corpus, and without the option it is the personal archive.
-Commands Polylogue prints to run next name the corpus they came from; a brief
-states it once at the top.
+Commands Polylogue prints to run next name the corpus they came from.
+Briefs also name it at the top for examples that omit the selector.
 To compare several corpora, run the same query on each, with `--json` for a
 typed answer.
 

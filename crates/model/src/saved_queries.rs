@@ -19,8 +19,10 @@ pub const SHIPPED_QUERIES: &[ShippedQuery] = &[
     },
     ShippedQuery {
         name: "recent",
-        text: "sessions | sort by last_event_at desc",
-        help: "Sessions with the most recent activity first",
+        // The unit's time sort breaks ties by ID in the same direction.
+        // Keep this a shaped query, like other ordered saved selections.
+        text: "sessions | sort by last_active desc",
+        help: "Logical conversations by last recorded message, newest first",
     },
     ShippedQuery {
         name: "unfinished",

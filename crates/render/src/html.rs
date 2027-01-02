@@ -318,7 +318,7 @@ fn ready(call: &ReadyCall, rendering: &Rendering<'_>) -> Result<Markup, Failure>
             "rendering a ready call requires operation declarations",
         )
     })?;
-    let cli = crate::commands::cli_command(commands, &call.request)?;
+    let cli = crate::web::cli_command(commands, &call.request)?;
     let link = rendering.link(call);
     Ok(
         html! { @if let Some(url) = link { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
@@ -498,7 +498,10 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
     });
     forms.push(web_shell::protocol::CopyForm {
         label: "command".into(),
-        text: format!("polylogue {} read", crate::shell_quote(reference)),
+        text: format!(
+            "polylogue --corpus CHOOSE {} read",
+            crate::shell_quote(reference)
+        ),
     });
     let copy = web_shell::protocol::CopyTarget {
         label: "Message".into(),

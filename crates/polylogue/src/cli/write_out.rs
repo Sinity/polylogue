@@ -359,7 +359,7 @@ fn write_read_stream(
         }
         if frame.event == "steps" {
             let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
-            reports(client, delivery, state, json_output, &answer, "steps")?;
+            reports(client, delivery, state, json_output, answer, "steps")?;
             return Ok(false);
         }
         if json && frame.event != "record" {
@@ -628,7 +628,7 @@ fn write_read_stream(
                 delivery,
                 state,
                 json_output,
-                &answer,
+                answer,
                 crate::protocol::stream::ANSWER_EVENT,
             )
             .map_err(|error| error.to_string())?;
@@ -722,24 +722,23 @@ fn reports(
     delivery: &super::run_line::Delivery<'_>,
     state: &mut super::run_line::OutputState,
     json_output: &mut dyn Write,
-    answer: &command_surface::Answer<serde_json::Value>,
+    answer: command_surface::Answer<serde_json::Value>,
     event: &str,
 ) -> io::Result<()> {
     use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
     if event == "steps" && answer.is_error() {
         return Err(invalid("a steps event must contain completed reports"));
     }
-    if delivery.json {
-        json_event(json_output, event, answer)?;
-    }
     if answer.value().is_none() {
-        state.accept(answer);
-        if !delivery.json {
-            super::fail_answer(client.output, false, answer);
+        state.accept(&answer);
+        if delivery.json {
+            json_event(json_output, event, &answer)?;
+        } else {
+            super::fail_answer(client.output, false, &answer);
         }
         return Ok(());
     }
-    let line = super::run_line::decoded(answer).map_err(|error| invalid(error.message))?;
+    let line = super::run_line::decoded(&answer).map_err(|error| invalid(error.message))?;
     let LineAnswer::Steps(steps) = &line else {
         return Err(invalid("expected step reports"));
     };
@@ -750,7 +749,11 @@ fn reports(
         spool.confirm(steps.resolved.as_ref().map(|summary| summary.count))?;
     }
     if delivery.json {
-        state.accept(answer);
+        let shown = crate::actions::Target::local(client)
+            .json(answer)
+            .map_err(|e| invalid(e.message))?;
+        json_event(json_output, event, &shown)?;
+        state.accept(&shown);
         if client.output.stdout_terminal {
             for (index, step) in steps.steps.iter().enumerate() {
                 if matches!(
@@ -768,7 +771,7 @@ fn reports(
         }
         state.offset += steps.steps.len();
     } else {
-        super::run_line::output(delivery, &line, answer, client, state);
+        super::run_line::output(delivery, &line, &answer, client, state);
     }
     Ok(())
 }

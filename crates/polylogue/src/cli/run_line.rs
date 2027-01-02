@@ -554,10 +554,10 @@ fn choose_in_picker(
                     .push(crate::protocol::person_line(&next.request));
             }
             if needs_choice && !resume_candidates {
-                refusal.candidates.extend([
-                    "polylogue latest read".into(),
-                    "polylogue SESSION read".into(),
-                ]);
+                refusal.candidates.extend(
+                    ["latest", "SESSION"]
+                        .map(|target| polylogue_render::commands::shell_line([target, "read"])),
+                );
             }
             return Break(self::refusal(refusal, client, json));
         }
@@ -847,6 +847,10 @@ fn deliver(
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
     if json {
+        let answer = match crate::actions::Target::local(client).json(answer) {
+            Ok(answer) => answer,
+            Err(error) => return super::fail_with(client.output, true, &error, &[]),
+        };
         if let Err(error) = write_json(&answer) {
             return super::fail(client.output, false, Code::ReadOutput, &error.to_string());
         }
@@ -878,17 +882,24 @@ pub(crate) fn output(
     state.accept(answer);
     let offset = state.offset;
     match line {
-        LineAnswer::Listing(found) => {
+        LineAnswer::Listing(_) | LineAnswer::Discovery(_) => {
+            let listing = match line {
+                LineAnswer::Discovery(found) => found.content.as_deref(),
+                LineAnswer::Listing(found) => Some(found.as_ref()),
+                _ => unreachable!(),
+            };
             if let Some(format) = delivery.line.and_then(|line| line.listing_format) {
-                let result = match found.as_ref() {
-                    crate::protocol::query::Answer::Rows(rows) => super::destination::listing(
-                        rows,
-                        answer,
-                        client,
-                        delivery.listing(),
-                        format,
-                    )
-                    .map_err(|error| crate::protocol::failure(Code::Io, error.to_string())),
+                let result = match listing {
+                    Some(crate::protocol::query::Answer::Rows(rows)) => {
+                        super::destination::listing(
+                            rows,
+                            answer,
+                            client,
+                            delivery.listing(),
+                            format,
+                        )
+                        .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))
+                    }
                     _ => Err(crate::protocol::failure(
                         Code::BadRequest,
                         "table export needs a row selection",
@@ -920,7 +931,19 @@ pub(crate) fn output(
                     .filter(|&width| width > 0)
                     .unwrap_or(80)
             });
-            let text = crate::print::listing(found, super::style(client.output), width);
+            let text = match line {
+                LineAnswer::Discovery(found) => crate::print::discovery(
+                    found,
+                    crate::print::DiscoveryView::Cli {
+                        width,
+                        style: super::style(client.output),
+                    },
+                ),
+                LineAnswer::Listing(found) => {
+                    crate::print::listing(found, super::style(client.output), width)
+                }
+                _ => unreachable!(),
+            };
             let displayed = match text_output(&text, delivery.listing(), client) {
                 Ok(displayed) => displayed,
                 Err(error) => {
@@ -934,7 +957,7 @@ pub(crate) fn output(
             );
             if eligible
                 && displayed
-                && let crate::protocol::query::Answer::Rows(rows) = found.as_ref()
+                && let Some(crate::protocol::query::Answer::Rows(rows)) = listing
             {
                 remember(
                     client,
@@ -970,7 +993,10 @@ pub(crate) fn output(
                     | StepOutcome::StoppedEarly {
                         reply, undo: lines, ..
                     } => {
-                        state.undo.extend(lines.iter().cloned());
+                        let target = crate::actions::Target::local(client);
+                        state
+                            .undo
+                            .extend(lines.iter().map(|request| target.render(request)));
                         let to = delivery.destination(index);
                         let result = match reply {
                             StepAnswer::Read(page) => super::write_out::line_page(
@@ -1362,7 +1388,8 @@ impl picker::Source for Source {
         )
         .await?;
         match decoded(&answer).map_err(crate::daemon::Failure::from)? {
-            LineAnswer::Steps(steps) => Ok(crate::print::line(
+            LineAnswer::Steps(steps) => Ok(crate::print::local_line(
+                &self.client,
                 &LineAnswer::Steps(steps),
                 command_surface::TextStyle::Plain,
             )),
@@ -1386,7 +1413,11 @@ impl picker::Source for Source {
                     reply: StepAnswer::Wrote(_),
                     ..
                 }) => {
-                    return Ok(crate::print::line(&line, command_surface::TextStyle::Plain));
+                    return Ok(crate::print::local_line(
+                        &self.client,
+                        &line,
+                        command_surface::TextStyle::Plain,
+                    ));
                 }
                 Some(StepOutcome::Failed { error, .. }) => return Err(error.clone().into()),
                 _ => {}

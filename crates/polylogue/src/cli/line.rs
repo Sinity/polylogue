@@ -109,7 +109,7 @@ impl Refusal {
     }
     fn at(mut self, position: usize, words: &[String]) -> Self {
         self.position = Some(position);
-        self.try_line = Some(crate::print::shell_line(words));
+        self.try_line = Some(polylogue_render::commands::shell_line(words));
         self
     }
 }
@@ -500,7 +500,9 @@ fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
     Refusal {
         position: Some(position),
         candidates: failure.candidates().to_vec(),
-        try_line: Some(format!("polylogue '\"{unit}\"'")),
+        try_line: Some(polylogue_render::commands::shell_line([format!(
+            "\"{unit}\""
+        )])),
         code: error.kind(),
         message: failure.message,
     }
@@ -590,6 +592,10 @@ impl Line {
                 ..request.arguments.clone()
             },
         ));
+        if self.listing_format.is_some() {
+            // Table exports consume the exact query, even for a single word.
+            sent.format = command_surface::Format::Json;
+        }
         if !steps.is_empty() {
             sent.arguments["steps"] = self.written[steps]
                 .iter()
@@ -900,7 +906,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
         corrected.insert(selection_index + 1, "pick".into());
         refusal
             .candidates
-            .push(crate::print::shell_line(&corrected));
+            .push(polylogue_render::commands::shell_line(&corrected));
         return Err(refusal);
     }
     if let [before @ .., _] = steps

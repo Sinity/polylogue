@@ -392,3 +392,44 @@ fn the_query_field_and_the_api_read_a_saved_name_as_its_saved_query() {
         assert_eq!(page.matches("role=\"alert\"").count(), 0, "{page}");
     });
 }
+
+#[test]
+fn discovery_in_the_reader_opens_the_visible_revision_without_changing_the_api() {
+    let r = reader();
+    let answer = test_daemon::Call::new(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"note","as":"decision","text":"quincearrival use <Tuesday>"}]
+        }),
+    )
+    .id("fruit")
+    .answer(&r.web.daemon);
+    crate::test_answers::step(answer);
+    let note = references(&r, "annotations where kind:decision")[0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(note.contains('@'));
+    let href = format!("/a/{}", enc(&note));
+    rt().block_on(async {
+        let (status, _, page) = send(
+            &r,
+            authed(get("/search?q=quincearrival"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains(&href)
+                && page.contains("&lt;Tuesday&gt;")
+                && page.contains("/s/claude-code%3As1"),
+            "{page}"
+        );
+        let (status, _, opened) = send(&r, authed(get(&href)).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert!(opened.contains("quincearrival"));
+    });
+    assert!(references(&r, "quincearrival").is_empty());
+}

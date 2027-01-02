@@ -816,6 +816,19 @@ enum ViewRequest {
     Listing(Rows),
 }
 
+fn browser_command(request: &RunnableRequest) -> String {
+    if !crate::protocol::empty_line(request)
+        && let Ok(line) =
+            polylogue_render::web::cli_command(crate::commands::declarations(), request)
+    {
+        return line;
+    }
+    format!(
+        "polylogue --corpus CHOOSE --request {}",
+        polylogue_render::shell_quote(&serde_json::to_string(request).expect("request serializes"))
+    )
+}
+
 async fn ask(web: &Arc<Web>, lifetime: &Lifetime, view: ViewRequest) -> Asked {
     let (row, arguments) = match view {
         ViewRequest::Pending => (
@@ -862,7 +875,7 @@ async fn ask(web: &Arc<Web>, lifetime: &Lifetime, view: ViewRequest) -> Asked {
     access::scrub_value(&mut request.arguments, root);
     Asked {
         answer: browser_response(answer, root),
-        command: crate::protocol::person_line(&request),
+        command: browser_command(&request),
         tool_call: polylogue_render::web::tool_call(crate::commands::declarations(), &request),
     }
 }
@@ -1001,7 +1014,7 @@ struct CostQuery {
 /// reads every response of the session until sessions keep it, which on a
 /// page of large sessions runs past the search deadline; a line that names
 /// `+cost` still gets it.
-const SEARCH_FIELDS: [&str; 1] = ["+messages"];
+pub(crate) const SEARCH_FIELDS: [&str; 1] = ["+messages"];
 
 /// `/search?q=QUERY` is the line `QUERY` with no steps: the reader route's
 /// request under the query field's name, with every option of that request

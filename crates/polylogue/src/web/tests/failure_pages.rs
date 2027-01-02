@@ -31,7 +31,7 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
         )
         .await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
-        let (id, _) = body.split_once("Command: <code>polylogue --request-id ")
+        let (id, _) = body.split_once("Command: <code>polylogue --corpus CHOOSE --request-id ")
             .expect("failed command with request identity").1.split_once(' ').unwrap();
         uuid::Uuid::parse_str(id).expect("generated request ID");
         assert!(
@@ -48,12 +48,12 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
         // The rerun is a link to follow, with the line to type beside it.
         assert!(
             body.contains(&format!(
-                "\">complete without a deadline</a> <code>polylogue --request-id {id} --deadline none -- sessions</code>"
+                "\">complete without a deadline</a> <code>polylogue --corpus CHOOSE --request-id {id} --deadline none -- sessions</code>"
             )),
             "{body}"
         );
         assert!(
-            body.contains(&format!("Command: <code>polylogue --request-id {id} -- sessions</code>")),
+            body.contains(&format!("Command: <code>polylogue --corpus CHOOSE --request-id {id} -- sessions</code>")),
             "{body}"
         );
     });
@@ -70,7 +70,7 @@ fn stale_sign_in_keeps_the_requested_session() {
         let next_cookie = headers[header::SET_COOKIE].to_str().unwrap();
         assert_eq!(next_cookie, "polylogue_abc123def456_page=%2Fs%2Fclaude-code%3As1%3Fview%3Ddialogue; Path=/auth; HttpOnly; SameSite=Strict");
         let (_, _, body) = send(&r, get(headers[header::LOCATION].to_str().unwrap()).body(Body::empty()).unwrap()).await;
-        assert!(body.contains("Sign-in is needed. The daemon may have restarted. Run <code>polylogue web</code> again to sign in and return to your page."));
+        assert!(body.contains("Sign-in is needed. The daemon may have restarted. Run <code>polylogue --corpus CHOOSE web</code> again to sign in and return to your page."));
         let (status, signed_in, _) = send(&r, own_origin(post("/auth"))
             .header(header::COOKIE, next_cookie.split(';').next().unwrap())
             .body(Body::from(format!("token={TOKEN}"))).unwrap()).await;
@@ -111,6 +111,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         crate::web::pages::search(
             "sessions",
             &answer.value().unwrap()["reply"],
+            None,
             &answer.envelope.next,
             &answer.envelope.notes,
             "",
@@ -125,7 +126,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         assert!(
             body.contains(concat!(
                 "<p><a class=\"follow\" href=\"/rows?operation=rows&amp;arguments=%7B%22selection%22%3A%22sessions%22%7D&amp;request_id=next\">Read sessions</a> ",
-                "<code>polylogue --request-id next -- sessions</code></p>"
+                "<code>polylogue --corpus CHOOSE --request-id next -- sessions</code></p>"
             )),
             "{body}"
         );

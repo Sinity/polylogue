@@ -219,7 +219,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
 }
 
 fn daemon_line() -> String {
-    polylogue_render::commands::in_this_archive("polylogue daemon --no-sources".into())
+    polylogue_render::commands::shell_line(["daemon", "--no-sources"])
 }
 
 /// The fixture supplies ordinary CLI words. Parse them once as a new
@@ -239,12 +239,7 @@ impl Example {
     }
 
     fn command_line(&self) -> String {
-        let words = self
-            .args
-            .iter()
-            .map(|arg| polylogue_render::shell_quote(arg))
-            .collect::<Vec<_>>();
-        polylogue_render::commands::in_this_archive(format!("polylogue {}", words.join(" ")))
+        polylogue_render::commands::shell_line(&self.args)
     }
 }
 

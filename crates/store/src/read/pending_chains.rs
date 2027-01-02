@@ -358,29 +358,53 @@ impl Reader<'_> {
         let token = self.scope_token();
         let state = crate::parse_state::PLANNED_COLUMNS;
         let conn = self.conn()?;
-        // A followed chain already has its exact length and import state.
-        // Its last revision tells which chain is current, even on a return
-        // to an older chain. A single seen time at least as late as the
-        // activity proves the cap below cannot change it. With an earlier
-        // or missing clock we still need the maximum over the history.
-        let chains = if crate::stored_chains::current(conn)? {
-            "chains AS MATERIALIZED (
-                 SELECT x.slot, c.chain, c.stored AS length, c.chain AS head
-                 FROM chosen x CROSS JOIN stored_chain c ON c.input = x.input
-             ),
-             latest AS (
-                 SELECT x.slot, r.chain AS head,
-                     EXISTS (SELECT 1 FROM stored_chain c WHERE c.input=x.input AND c.finished) AS imported,
-                     CASE WHEN w.observed_at IS NULL OR w.observed_at <= r.seen_at THEN r.seen_at
-                          ELSE (SELECT max(seen_at) FROM inputs.revision WHERE input=x.input) END AS seen_at
-                 FROM chosen x CROSS JOIN inputs.revision r ON r.input=x.input
-                     AND r.number=(SELECT number FROM inputs.revision
-                                   WHERE input=x.input ORDER BY number DESC LIMIT 1)
-                 LEFT JOIN catch_up_order w ON w.input=x.input
-             )"
+        let cut = crate::stored_chains::unfollowed(conn)?.filter(|(after, last)| after <= last);
+        let tail = cut.filter(|(after, last)| after < last);
+        let chains = if cut.is_some() {
+            // An append can be visible one commit before the index follows
+            // it. Only those later revisions can add a chain, extend it or
+            // finish an input. An observation can change the reading below.
+            let (extra, source) = if tail.is_some() {
+                (
+                    "updated AS MATERIALIZED (
+                         SELECT input, chain, max(stored) AS stored, max(finished) AS finished
+                         FROM (
+                             SELECT c.input, c.chain, c.stored, c.finished
+                             FROM chosen x CROSS JOIN stored_chain c ON c.input=x.input
+                             UNION ALL
+                             SELECT input, chain, length, kind='imported'
+                             FROM inputs.revision INDEXED BY revision_commit_number
+                             WHERE commit_number > ?2 AND commit_number <= ?3
+                               AND input IN (SELECT input FROM chosen)
+                         ) GROUP BY input, chain
+                     ),",
+                    "updated",
+                )
+            } else {
+                ("", "stored_chain")
+            };
+            // The last revision identifies the head even on a return to
+            // an older chain. If its clock cannot prove the activity cap
+            // unchanged, compare against the maximum over the history.
+            format!(
+                "{extra} chains AS MATERIALIZED (
+                     SELECT x.slot, c.chain, c.stored AS length, c.chain AS head
+                     FROM chosen x CROSS JOIN {source} c ON c.input = x.input
+                 ),
+                 latest AS (
+                     SELECT x.slot, r.chain AS head,
+                         EXISTS (SELECT 1 FROM {source} c WHERE c.input=x.input AND c.finished) AS imported,
+                         CASE WHEN w.observed_at IS NULL OR w.observed_at <= r.seen_at THEN r.seen_at
+                              ELSE (SELECT max(seen_at) FROM inputs.revision WHERE input=x.input) END AS seen_at
+                     FROM chosen x CROSS JOIN inputs.revision r ON r.input=x.input
+                         AND r.number=(SELECT number FROM inputs.revision
+                                       WHERE input=x.input ORDER BY number DESC LIMIT 1)
+                     LEFT JOIN catch_up_order w ON w.input=x.input
+                 )"
+            )
         } else {
-            // While capture facts are behind, group the archive's original
-            // revisions. The largest revision number marks the current chain.
+            // Without a complete prefix, group the original revisions.
+            // The largest revision number marks the current chain.
             "chains AS MATERIALIZED (
                  SELECT x.slot, r.chain, max(r.length) AS length, max(r.number) AS head,
                      max(r.kind = 'imported') AS imported, max(r.seen_at) AS seen_at
@@ -392,6 +416,7 @@ impl Reader<'_> {
                      max(seen_at) AS seen_at
                  FROM chains GROUP BY slot
              )"
+            .to_owned()
         };
         let sql = format!(
             "WITH chosen AS MATERIALIZED (
@@ -423,7 +448,10 @@ impl Reader<'_> {
         );
         let mut statement = conn.prepare_cached(&sql)?;
         let selected = serde_json::to_string(selected)?;
-        let mut rows = statement.query([selected])?;
+        let mut rows = match tail {
+            Some((after, last)) => statement.query(params![selected, after, last])?,
+            None => statement.query([selected])?,
+        };
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
             token.check()?;

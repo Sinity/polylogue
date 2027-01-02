@@ -55,8 +55,7 @@ fn a_deadline_stops_a_read_on_the_socket() {
 #[test]
 fn a_hang_up_stops_a_read_on_the_socket() {
     let daemon = test_daemon::start("socket hang-up stop");
-    let mut socket =
-        std::os::unix::net::UnixStream::connect(daemon.daemon.address().socket).unwrap();
+    let mut socket = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     writeln!(
         socket,
         "{}",

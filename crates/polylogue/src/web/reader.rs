@@ -65,7 +65,7 @@ pub(super) async fn render(
         }
     };
     let declarations = crate::commands::declarations();
-    let cli = crate::protocol::person_line(&request);
+    let cli = super::browser_command(&request);
     let asked = rows.selection.as_deref().unwrap_or_default();
     if let Some(LineAnswer::Steps(steps)) = &line
         && steps.steps.len() == 1
@@ -85,14 +85,24 @@ pub(super) async fn render(
         };
     }
     answer_page_keeping(&strip, &[(&answer, &cli)], asked, "", || {
-        if let (Some(LineAnswer::Listing(listing)), Some(value)) = (&line, answer.value()) {
-            let report = match listing.as_ref() {
-                crate::protocol::query::Answer::Rows(_) => String::new(),
-                measure => crate::print::query(measure, command_surface::TextStyle::Plain),
+        if let (Some(listing @ (LineAnswer::Listing(_) | LineAnswer::Discovery(_))), Some(value)) =
+            (&line, answer.value())
+        {
+            let report = match listing {
+                LineAnswer::Listing(answer)
+                    if !matches!(answer.as_ref(), crate::protocol::query::Answer::Rows(_)) =>
+                {
+                    crate::print::query(answer, command_surface::TextStyle::Plain)
+                }
+                _ => String::new(),
             };
             return pages::search(
                 asked,
                 &value["reply"],
+                match listing {
+                    LineAnswer::Discovery(found) => Some(found),
+                    _ => None,
+                },
                 &answer.envelope.next,
                 &answer.envelope.notes,
                 &report,

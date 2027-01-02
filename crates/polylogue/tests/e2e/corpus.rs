@@ -211,6 +211,7 @@ fn a_corpus_that_cannot_be_used_opens_no_archive() {
     let known = lab.create("known");
     let before = contents(lab.root.path());
 
+    lab.refusal(&["--corpus", "CHOOSE", "--json", "sessions"], "bad_value");
     let missing = lab.refusal(&["--corpus", "knwon", "--json", "sessions"], "not_found");
     assert!(
         missing.contains("there are known") && missing.contains("corpus create knwon"),
@@ -356,6 +357,23 @@ fn a_printed_command_names_the_corpus_it_came_from() {
     let continued = lab.shell(next, bin);
     assert!(continued.status.success(), "{continued:?}");
     assert!(!continued.stdout.is_empty());
+    let tagged = lab.run(&["--corpus", "morrow", &session, "tag", "demo-binding"]);
+    let text = String::from_utf8_lossy(&tagged.stderr);
+    let undo = text
+        .lines()
+        .find_map(|line| line.strip_prefix("undo: "))
+        .unwrap_or_else(|| panic!("{tagged:?}"));
+    assert!(undo.starts_with("polylogue --corpus morrow "), "{undo}");
+    assert_eq!(
+        lab.rows("morrow", "sessions where tag:demo-binding").len(),
+        1
+    );
+    let withdrawn = lab.shell(undo, bin);
+    assert!(withdrawn.status.success(), "{withdrawn:?}");
+    assert!(
+        lab.rows("morrow", "sessions where tag:demo-binding")
+            .is_empty()
+    );
     let brief = lab.run(&["--corpus", "morrow", &session, "brief"]);
     let text = String::from_utf8_lossy(&brief.stdout).into_owned();
     assert!(text.contains("add --corpus morrow"), "{brief:?}");
@@ -542,6 +560,56 @@ fn a_printed_command_keeps_an_explicit_archive_with_spaces() {
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("fixture"),
         "{out:?}"
     );
+    let tag = || {
+        success(
+            &lab.command()
+                .current_dir(lab.path(""))
+                .args([
+                    "--archive",
+                    "./reader's archive",
+                    "--json",
+                    "--request-id",
+                    "undo-here",
+                    &format!("session:claude-code:{SESSION}"),
+                    "tag",
+                    "demo-binding",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let tagged = tag();
+    let undo = &tagged["value"]["reply"]["steps"][0]["outcome"]["undo"][0];
+    assert_eq!(
+        undo,
+        &tag()["value"]["reply"]["steps"][0]["outcome"]["undo"][0]
+    );
+    let undo = undo.as_str().unwrap_or_else(|| panic!("{tagged}"));
+    assert!(
+        undo.starts_with("polylogue --archive ") && undo.contains("undo-here"),
+        "{undo}"
+    );
+    let tagged_count = || {
+        let out = lab.run(&[
+            "--archive",
+            archive.to_str().unwrap(),
+            "--json",
+            "sessions where tag:demo-binding",
+        ]);
+        let answer = answer(&out);
+        assert!(
+            matches!(answer["outcome"].as_str(), Some("ok" | "empty")),
+            "{out:?}"
+        );
+        listing(answer["value"].clone())["rows"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(tagged_count(), 1);
+    let withdrawn = lab.shell(undo, Path::new(crate::BIN).parent().unwrap());
+    assert!(withdrawn.status.success(), "{withdrawn:?}");
+    assert_eq!(tagged_count(), 0);
     drop(daemon);
     assert!(!lab.path("archive").exists());
 }

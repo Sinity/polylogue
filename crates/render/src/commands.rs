@@ -28,74 +28,59 @@ pub fn corpus() -> Option<&'static str> {
     }
 }
 
-/// `request` as a shell line.
+impl Target {
+    fn arguments(&self) -> [&str; 2] {
+        match self {
+            Self::Corpus(name) => ["--corpus", name],
+            Self::Archive(path) => ["--archive", path],
+        }
+    }
+}
+
+/// A typed request. The command surface places global arguments on the
+/// consuming command even when it supplies references on standard input.
 pub fn cli_command(
     table: &OperationDeclarations,
     request: &RunnableRequest,
 ) -> Result<String, Failure> {
-    table.cli_command(request).map(in_this_archive)
+    match TARGET.get() {
+        Some(target) => table.cli_command_with(request, &target.arguments()),
+        None => table.cli_command(request),
+    }
 }
 
-/// A follow-up as the surface of `via` writes it.
+/// Only a local CLI command carries the caller's archive selection.
 pub fn follow_up(
     table: &OperationDeclarations,
     via: Via,
     request: &RunnableRequest,
 ) -> Result<String, Failure> {
-    let line = table.follow_up(via, request)?;
-    Ok(if via == Via::Cli {
-        in_this_archive(line)
+    if via == Via::Cli {
+        cli_command(table, request)
     } else {
-        line
-    })
-}
-
-/// A `polylogue` shell line, naming the selected archive.
-pub fn in_this_archive(line: String) -> String {
-    match TARGET.get() {
-        Some(Target::Corpus(name)) => naming(&line, "--corpus", name),
-        Some(Target::Archive(path)) => naming(&line, "--archive", path),
-        None => line,
+        table.follow_up(via, request)
     }
 }
 
-/// `line` with the selector after each `polylogue` that is a command's name:
-/// the line's first word, or the first after a pipe. Quoted text is data.
-fn naming(line: &str, option: &str, selector: &str) -> String {
-    const PROGRAM: &str = "polylogue";
-    let mut named = String::with_capacity(line.len() + selector.len() + 12);
-    let mut quoted = false;
-    let mut command = true;
-    let mut rest = line;
-    while let Some(next) = rest.chars().next() {
-        if command
-            && rest
-                .strip_prefix(PROGRAM)
-                .is_some_and(|after| after.is_empty() || after.starts_with(' '))
-        {
-            named.push_str(PROGRAM);
-            named.push(' ');
-            named.push_str(option);
-            named.push(' ');
-            named.push_str(&crate::shell_quote(selector));
-            rest = &rest[PROGRAM.len()..];
-            command = false;
-            continue;
-        }
-        let mut length = next.len_utf8();
-        match next {
-            '\'' => quoted = !quoted,
-            // An escaped quote outside quotes opens nothing.
-            '\\' if !quoted => {
-                length += rest[length..].chars().next().map_or(0, char::len_utf8);
-            }
-            _ => {}
-        }
-        command = !quoted && (next == '|' || command && next == ' ');
-        named.push_str(&rest[..length]);
-        rest = &rest[length..];
+/// An invocation whose original argument boundaries are already known,
+/// such as a corrected command or a new example without a request ID.
+pub fn shell_line(words: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    line(TARGET.get(), words)
+}
+
+fn line(target: Option<&Target>, words: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut line = String::from("polylogue");
+    let mut push = |word: &str| {
+        line.push(' ');
+        line.push_str(&crate::shell_quote(word));
+    };
+    if let Some(target) = target {
+        target.arguments().into_iter().for_each(&mut push);
     }
-    named
+    for word in words {
+        push(word.as_ref());
+    }
+    line
 }
 
 #[cfg(test)]

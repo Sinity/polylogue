@@ -314,6 +314,13 @@ async fn run(
         ))
     });
     let text = format_answer(command, &request.arguments, &answer, request.format);
+    let answer = if command.name == "rows" {
+        crate::actions::Target::Mcp
+            .json(answer)
+            .unwrap_or_else(Answer::error)
+    } else {
+        answer
+    };
     Ok((text, answer))
 }
 

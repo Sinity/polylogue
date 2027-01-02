@@ -381,7 +381,7 @@ fn with_notices(header: &str) -> String {
     let corpus = polylogue_render::commands::corpus().map_or(String::new(), |corpus| {
         let corpus = polylogue_render::shell_quote(corpus);
         format!(
-            "This is the corpus {corpus}: add --corpus {corpus} to every polylogue command below.\n"
+            "This is the corpus {corpus}: add --corpus {corpus} to any polylogue command below that omits it.\n"
         )
     });
     format!(
@@ -395,10 +395,7 @@ pub(crate) fn brief_command(
     cwd: Option<&Path>,
     recipient: Option<&SessionId>,
 ) -> String {
-    let mut command = format!(
-        "polylogue {} brief",
-        polylogue_render::shell_quote(selection)
-    );
+    let mut command = polylogue_render::commands::shell_line([selection, "brief"]);
     if let Some(cwd) = cwd {
         write!(
             command,

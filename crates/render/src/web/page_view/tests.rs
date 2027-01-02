@@ -241,7 +241,7 @@ fn relations_link_to_the_notes_they_name() {
 fn an_empty_page_says_how_to_write_on_it() {
     let html = drawn(vec![], "");
     assert!(
-        html.contains("polylogue page:synthetic note 'TEXT'"),
+        html.contains("polylogue --corpus CHOOSE page:synthetic note 'TEXT'"),
         "{html}"
     );
     assert!(!html.contains("class=\"strip\""), "{html}");

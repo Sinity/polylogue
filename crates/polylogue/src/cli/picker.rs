@@ -600,11 +600,11 @@ fn run<S: Source>(
             .iter()
             .map(|row| {
                 format!(
-                    "{}  {}  {}\npolylogue {} {}",
+                    "{}  {}  {}\n{} {}",
                     row.reference,
                     row.description,
                     row.title,
-                    polylogue_render::shell_quote(&row.reference),
+                    polylogue_render::commands::shell_line([&row.reference]),
                     if options.enter.is_empty() {
                         "read"
                     } else {

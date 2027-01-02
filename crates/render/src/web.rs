@@ -9,6 +9,15 @@ use polylogue_model::{
     read::{ReadPage, ReadyCall, View},
 };
 
+/// Browser copies cannot assume a local default or reveal the server's path.
+/// Uppercase is deliberately outside the corpus name grammar.
+pub fn cli_command(
+    table: &OperationDeclarations,
+    request: &RunnableRequest,
+) -> Result<String, Failure> {
+    table.cli_command_with(request, &["--corpus", "CHOOSE"])
+}
+
 pub mod page_view;
 
 /// The navigation's sections, for the one a view belongs to.
@@ -84,7 +93,7 @@ impl Page {
         frame.inspector = self.inspector.clone();
         crate::terminal::escape(
             &frame
-                .render(&self.body, &|body: &Markup| html! { (body) script type="module" src="/assets/reader.js" {} })
+                .render(&self.body, &|body: &Markup| html! { (body) details { summary { "Run locally" } "Replace " code { "--corpus CHOOSE" } " with " code { "--corpus NAME" } " or " code { "--archive PATH" } " for this archive. Use the same connection for MCP." } script type="module" src="/assets/reader.js" {} })
                 .into_string(),
         )
     }
@@ -114,7 +123,7 @@ pub fn read(
         _ => None,
     };
     let title = query.unwrap_or(title);
-    let command = crate::commands::cli_command(table, request)?;
+    let command = cli_command(table, request)?;
     let position = html! { details class="panel read-position" { summary { "Recorded read position" } dl {
         dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
         dt { "Index" } dd { (page.snapshot.read_position.index) }
@@ -282,7 +291,7 @@ fn paging_link(
             html! { a href=(url) rel=(if next {"next"}else{"prev"}) { (label) } }
         }
         Err(_) => {
-            html! { span class="view-state" { (label) ": " code { (crate::commands::cli_command(table, &call.request)?) } } }
+            html! { span class="view-state" { (label) ": " code { (cli_command(table, &call.request)?) } } }
         }
     })
 }

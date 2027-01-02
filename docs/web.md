@@ -47,6 +47,12 @@ without a second UI framework.
   polylogue_read {"arguments": {"selection": "repo:sinex since:7d", "steps": [{"verb": "read", "view": "dialogue"}]}}
   ```
 
+A copied CLI command includes `--corpus CHOOSE`. Replace that pair with
+`--corpus NAME` or `--archive PATH` for the archive you are viewing. The
+placeholder is an invalid corpus name so an unchanged paste stops before
+it can touch your default archive. The browser never needs the server’s
+local path. Use copied MCP calls on the same connection.
+
 ### Visual use
 
 The tokens, marks of meaning, value states and chips are `web-shell`'s. The operator's own messages and nested blocks sit on `--surface-sunk`; the accent `--accent-polylogue` marks links, the focus ring and primary buttons and never carries a state. An unknown value is shown as unknown, never as zero ([reading.md](reading.md)).

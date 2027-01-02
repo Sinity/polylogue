@@ -221,7 +221,7 @@ fn a_message_header_offers_its_page_its_neighbours_and_copies() {
             "<shell-copy data-copy=\"{&quot;label&quot;:&quot;Message&quot;,&quot;forms&quot;:[",
             "{&quot;label&quot;:&quot;text&quot;,&quot;text&quot;:&quot;first\\n\\nsecond&quot;},",
             "{&quot;label&quot;:&quot;reference&quot;,&quot;text&quot;:&quot;message:test:session:message&quot;},",
-            "{&quot;label&quot;:&quot;command&quot;,&quot;text&quot;:&quot;polylogue message:test:session:message read&quot;}]}\">",
+            "{&quot;label&quot;:&quot;command&quot;,&quot;text&quot;:&quot;polylogue --corpus CHOOSE message:test:session:message read&quot;}]}\">",
             "<button type=\"button\" data-copy-menu=\"\">Copy</button>",
             "<span data-copy-feedback=\"\" role=\"status\" aria-live=\"polite\"></span></shell-copy></nav>"
         )
@@ -343,7 +343,7 @@ fn a_saved_query_links_its_references_and_shows_a_resave_as_its_command() {
     );
     // A step that writes is a command to run, never a link a GET would refuse.
     assert!(
-        sections[2].contains("<code class=\"ready-call\">polylogue read"),
+        sections[2].contains("<code class=\"ready-call\">polylogue --corpus CHOOSE read"),
         "{}",
         sections[2]
     );

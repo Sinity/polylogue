@@ -306,6 +306,15 @@ Standalone, the annotation and alternate tables live in `archive/authored.db` an
 
 Performance rules: current, conflict and withdrawn state are read from `revision_standing`, which the writing transaction recomputes for the affected roots only, never by scanning all annotations per row; an annotation write never waits behind catch-up for more than one writer group; markup extraction costs a declared, measured share of parsing throughput; annotation reads meet the latency classes in [operations.md](operations.md#latency-classes).
 
+### Running undo elsewhere
+
+A printed undo command selects the original corpus by name or the archive
+by absolute path. You can run it from another directory. It withdraws the
+specific revisions the step wrote, even when a later step failed. Retrying
+the same request gives you the same undo. In MCP, run the returned tool
+call on the same connection. If the client cannot name the archive safely,
+it shows the request and asks you to choose the original archive.
+
 ## Alternates
 
 Alternates are read as [reading.md](reading.md#alternates) says; `note --as` refuses to write one. They follow the revision and withdrawal rules of [annotations.md](annotations.md#current-revisions), with `base` in place of `revises`.

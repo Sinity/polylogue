@@ -1,5 +1,6 @@
 mod annotation_edits;
 mod compare;
+mod discovery;
 mod fields;
 mod outside_tables;
 mod paging;
@@ -293,9 +294,10 @@ fn failing_step_stops_line_and_prints_undo() {
         .collect();
     assert_eq!(statuses, ["done", "failed", "not_run"]);
     assert_eq!(
-        steps[0]["outcome"]["undo"],
-        json!(["polylogue --request-id line-1-undo -- 'annotation:line-1@line-1' withdraw"])
+        steps[0]["outcome"]["undo"][0]["arguments"]["selection"],
+        json!("annotation:line-1@line-1")
     );
+    assert_eq!(steps[0]["outcome"]["undo"][0]["request_id"], "line-1-undo");
     assert_eq!(steps[1]["outcome"]["error"]["kind"], "bad_request");
     assert_eq!(steps[1]["request_id"], "line-2");
 }
@@ -913,10 +915,12 @@ fn stream_prefix_failure_keeps_undo_and_does_not_start_a_read() {
             ["done", "failed", "not_run"]
         );
         assert_eq!(
-            reports[0]["outcome"]["undo"],
-            json!([
-                "polylogue --request-id prefix-1-undo -- 'annotation:prefix-1@prefix-1' withdraw"
-            ])
+            reports[0]["outcome"]["undo"][0]["arguments"]["selection"],
+            json!("annotation:prefix-1@prefix-1")
+        );
+        assert_eq!(
+            reports[0]["outcome"]["undo"][0]["request_id"],
+            "prefix-1-undo"
         );
         assert_eq!(reports[0]["outcome"]["reply"]["reply"]["repeat"], retry);
         assert_eq!(count(&d, "annotations where kind:note"), 1);
@@ -1891,7 +1895,7 @@ fn a_save_retry_retains_original_child_revisions_and_undo_after_definition_chang
     }
     let undo = first[0]["outcome"]["undo"].as_array().unwrap();
     assert_eq!(undo.len(), 1);
-    let command = undo[0].as_str().unwrap();
+    let command = undo[0].to_string();
     assert!(
         command.contains("annotation:first-save-1.1@first-save-1.1"),
         "{command}"
@@ -1987,10 +1991,14 @@ fn unnamed_save_keeps_only_rows_and_named_only_options_explain_the_refusal() {
         }),
     ));
     assert_eq!(watch.code.as_deref(), Some("bad_request"));
-    let query = "sessions where 'a quoted question'";
-    let suggested =
-        crate::print::shell_line(&[query.into(), "save".into(), "NAME".into(), "--watch".into()]);
-    assert_eq!(watch.message, format!("a watch needs a name: {suggested}"));
+    assert!(watch.message.contains("same archive"));
+    assert!(
+        watch
+            .message
+            .ends_with(r"'sessions where '\''a quoted question'\''' save NAME --watch"),
+        "{}",
+        watch.message
+    );
     let figure = crate::test_answers::refusal(line(
         &d,
         "nameless-figure",

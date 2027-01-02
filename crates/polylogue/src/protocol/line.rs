@@ -90,7 +90,19 @@ impl Candidate {
             title: text("title"),
             first_prompt: text("first_prompt"),
             repository: text("repo"),
-            description: text("description"),
+            description: match (
+                reference,
+                cells.get("description"),
+                cells.get("last_active"),
+            ) {
+                (polylogue_model::Reference::Session(_), None, Some(Value::String(at))) => {
+                    format!("Last active {at}")
+                }
+                (polylogue_model::Reference::Session(_), None, Some(Value::Null)) => {
+                    "Last activity unknown".into()
+                }
+                _ => text("description"),
+            },
         }
     }
 
@@ -145,16 +157,35 @@ impl Rows {
 #[serde(tag = "kind", content = "reply", rename_all = "snake_case")]
 pub enum LineAnswer {
     Listing(Box<super::query::Answer>),
+    Discovery(Box<Discovery>),
     Steps(StepsAnswer),
     Explained(LineExplanation),
+}
+
+/// Extra routes to evidence alongside a plain text listing. Only content
+/// supplies rows, ordinals, cursors and the recorded query population.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Discovery {
+    pub titles: Vec<Match>,
+    pub authored: Vec<Match>,
+    pub more: Vec<String>,
+    pub missing: Vec<String>,
+    pub content: Option<Box<super::query::Answer>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Match {
+    pub reference: polylogue_model::Reference,
+    pub label: String,
+    pub about: Option<String>,
 }
 
 /// The rows a line resolved and what each step did with them.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StepsAnswer {
+pub struct StepsAnswer<U = command_surface::RunnableRequest> {
     pub resolved: Option<ResolvedRows>,
-    pub steps: Vec<StepReport>,
+    pub steps: Vec<command_surface::StepReport<StepAnswer, U>>,
 }
 
 /// The rows the line acted on, resolved once.
@@ -171,8 +202,8 @@ pub struct ResolvedRows {
 }
 
 /// One step's request and what came of it, in the shared step vocabulary.
-pub type StepReport = command_surface::StepReport<StepAnswer>;
-pub type StepOutcome = command_surface::StepOutcome<StepAnswer>;
+pub type StepReport = command_surface::StepReport<StepAnswer, command_surface::RunnableRequest>;
+pub type StepOutcome = command_surface::StepOutcome<StepAnswer, command_surface::RunnableRequest>;
 
 /// A finished step's reply.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -26,6 +26,29 @@ fn row(name: &str) -> Candidate {
     }
 }
 
+#[test]
+fn picker_shows_recorded_activity_for_untitled_sessions() {
+    let target = polylogue_model::Reference::parse("session:codex:activity").unwrap();
+    let candidate = |row: Value| Candidate::from_row(0, &target, None, row.as_object().unwrap());
+    let row = candidate(json!({"title":null,"last_active":"2026-10-07T10:00:00Z",
+                              "last_event_at":"2026-10-12T10:00:00Z"}));
+    assert_eq!(row.description, "Last active 2026-10-07T10:00:00Z");
+    assert_eq!(row.reference, "session:codex:activity");
+    assert_eq!(
+        candidate(json!({"last_active":null})).description,
+        "Last activity unknown"
+    );
+    assert_eq!(
+        candidate(json!({"last_active":null,"description":"my label"})).description,
+        "my label"
+    );
+    assert!(
+        candidate(json!({"last_event_at":"2026-10-12T10:00:00Z"}))
+            .description
+            .is_empty()
+    );
+}
+
 struct Fixture {
     case: String,
     events: Arc<Mutex<UnixStream>>,

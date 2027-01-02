@@ -289,7 +289,7 @@ pub fn body(
             (view.controls())
             @if look.is("strip", "shown") { (strip::draw(&view)) }
             @if view.statements.is_empty() {
-                p class="indicator" { "Nothing is written on this page yet. Add to it with " code { "polylogue page:" (address.page) " note 'TEXT'" } "." }
+                p class="indicator" { "Nothing is written on this page yet. Add to it with " code { "polylogue --corpus CHOOSE page:" (address.page) " note 'TEXT'" } "." }
             }
             (arrangement)
         }
@@ -401,11 +401,11 @@ impl<'a> View<'a> {
                         } }
                     }
                     @if changed.is_empty() {
-                        p class="meta" { "Every page opens this way unless its address says otherwise. " code { "polylogue set page.look" } " shows who chose it and when." }
+                        p class="meta" { "Every page opens this way unless its address says otherwise. " code { "polylogue --corpus CHOOSE set page.look" } " shows who chose it and when." }
                     } @else {
                         form class="usual-look" data-usual-look=(look) data-former-look=(self.address.usual) {
                             button { "Open every page this way" }
-                            " or run " code { "polylogue set page.look '" (look) "'" }
+                            " or run " code { "polylogue --corpus CHOOSE set page.look '" (look) "'" }
                             " · " a href=(self.address.url(self.address.usual, selected)) data-keeps-selection { "back to " (whose) }
                             output {}
                         }

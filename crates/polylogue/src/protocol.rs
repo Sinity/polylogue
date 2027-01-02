@@ -611,26 +611,29 @@ pub fn printing(
     request
 }
 
-/// An executable next step. Even a generated UUID can identify a retry.
 /// A line with no operands would select the local start screen.
-pub fn person_line(request: &command_surface::RunnableRequest) -> String {
-    let empty_line = request.operation == "rows"
+pub(crate) fn empty_line(request: &command_surface::RunnableRequest) -> bool {
+    request.operation == "rows"
         && request.arguments["selection"].is_null()
         && !["references", "steps"].iter().any(|key| {
             request.arguments[*key]
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
-        });
-    if !empty_line
+        })
+}
+
+/// An executable next step. Even a generated UUID can identify a retry.
+pub fn person_line(request: &command_surface::RunnableRequest) -> String {
+    if !empty_line(request)
         && let Ok(line) =
             polylogue_render::commands::cli_command(crate::commands::declarations(), request)
     {
         return line;
     }
-    polylogue_render::commands::in_this_archive(format!(
-        "polylogue --request {}",
-        polylogue_render::shell_quote(&serde_json::to_string(request).expect("request serializes"))
-    ))
+    polylogue_render::commands::shell_line([
+        "--request",
+        &serde_json::to_string(request).expect("request serializes"),
+    ])
 }
 
 /// A failure's suggestion as one line; the query tests compare it.

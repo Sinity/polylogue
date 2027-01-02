@@ -99,6 +99,6 @@ fn editing_several_rows_refuses_a_stale_row_alone_and_undoes_only_what_it_wrote(
     );
     // The undo names the one revision this write created.
     assert_eq!(undo.len(), 1);
-    assert!(undo[0].contains(&second), "{undo:?}");
-    assert!(!undo[0].contains(&moved), "{undo:?}");
+    assert!(undo[0].arguments.to_string().contains(&second), "{undo:?}");
+    assert!(!undo[0].arguments.to_string().contains(&moved), "{undo:?}");
 }

@@ -190,7 +190,12 @@ fn withdraw_saved_query_by_name_pins_the_family_and_undo_restores_its_watch() {
         if report.repeat && report.id == outcome.id && again == undo)
     );
     assert_eq!(request(&d, "withdraw-focus-1"), original);
-    command(&d, &undo[0]);
+    command(
+        &d,
+        &crate::commands::declarations()
+            .cli_command(&undo[0])
+            .unwrap(),
+    );
     assert_eq!(
         d.daemon
             .reads

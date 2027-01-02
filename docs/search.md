@@ -18,6 +18,29 @@ A [single word](interfaces.md#the-first-word) such as `polylogue chrono` searche
 
 Some words already name commands, verbs, units or saved queries. To search prose for the word *status*, pass `polylogue '"status"'`. The shell removes the outer single quotes. The inner double quotes reach Polylogue and make the word a phrase.
 
+## Finding a conversation or a decision
+
+Try `polylogue 'Date parsing'` on Morrow. The first page in the CLI,
+MCP text output and the browser reader offers both sessions with that exact
+title, followed by content matches and current annotations whose value contains
+the words. A quoted phrase also uses the words inside its quotes. Each title
+names a physical session. An annotation opens the exact revision shown, even if
+someone edits it later. If a session matched by title and content, its one
+entry keeps the content row number.
+
+Use a printed reference with `read` to open a hit, or use that reference
+with a verb to act on just that item. Row numbers, counts and continuations
+belong to the content query. For example, `polylogue 'Date parsing' --all tag
+later` applies to the matching content rows, even when neither title occurs
+in their text. Preview the operation with `--dry-run` before using `--all`.
+
+Discovery previews up to six hits from each additional query. If there are
+more, the answer gives the explicit query to page through them. A timeout
+leaves that part unknown and keeps completed hits available. Saved names,
+named units, scoped queries, pipelines, steps, explicit page sizes and fields,
+explanations, table exports, JSON and the HTTP API keep the exact population.
+Discovery adds no accepted targets and makes no model calls.
+
 ## Terms
 
 | To find | Use | Where Polylogue looks |

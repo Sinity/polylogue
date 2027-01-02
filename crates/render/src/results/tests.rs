@@ -483,7 +483,7 @@ fn both_table_modes_and_colored_wraps_keep_graphemes_whole() {
         "columns":[{"name":"x"},{"name":"y"}],
         "rows":[{"x":"👩‍💻","y":"1"},{"x":"界","y":"2"},{"x":"e\u{301}","y":"3"}]
     });
-    for labels in [RowLabels::References, RowLabels::Cli(Some(48))] {
+    for labels in [RowLabels::References, RowLabels::Cli(Some(48), &[])] {
         let mut bytes = Vec::new();
         render_table(
             &rows,
