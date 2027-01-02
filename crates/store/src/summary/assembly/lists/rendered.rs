@@ -57,7 +57,7 @@ impl Lists<'_> {
             )
         };
         let mut typed = HashSet::new();
-        for &parse in &self.histories {
+        for &(parse, _) in &self.histories {
             typed.extend(self.messages(parse)?.into_iter().map(|(pk, ..)| pk));
         }
         let mut history = Vec::new();

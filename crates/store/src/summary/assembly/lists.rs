@@ -4,10 +4,10 @@ mod rendered;
 mod streams;
 use super::super::duplicates::Mark;
 use super::Row;
+use crate::Result;
 use crate::cloud::{Parse, RetrievedRecord};
-use crate::{ConnExt as _, Result};
-use polylogue_model::cloud::{CLOUD_RECORD_EVENT, thread};
-use rusqlite::{Connection, params};
+use polylogue_model::cloud::{CLOUD_RECORD_EVENT, Snapshot, thread};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 
@@ -16,7 +16,7 @@ const DECODED: &str = "the call it stands for was decoded from what the history 
 /// Why another reading of such a call is shown.
 const DECODED_LATER: &str = "the reading of the same call from the latest history is shown";
 /// Why an entry that was still running is not shown beside itself.
-const ENDED: &str = "a later history holds the same entry after it ended";
+const ENDED: &str = "matched by position among simultaneous entries in the completed history";
 
 /// What a list holds: messages, and events between them, by their keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ pub(super) struct Lists<'a> {
     rows: &'a HashMap<Item, Row>,
     /// The earliest first.
     records: &'a [RetrievedRecord],
-    histories: Vec<Parse>,
+    histories: Vec<(Parse, Option<&'a Snapshot>)>,
     /// The files of calls decoded from entries of the histories.
     calls: Vec<Parse>,
     /// The events of the histories, each with the number of the last one
@@ -59,15 +59,21 @@ pub(super) struct Lists<'a> {
     last_event: HashMap<Item, usize>,
 }
 
-/// The entries of the histories that have no ID of their own.
+/// Unsupported history entries and their decoded calls.
 #[derive(Default)]
 pub(super) struct Entries {
-    /// An entry that was still running, and the same one after it ended.
-    ended: HashMap<i64, i64>,
+    /// Where an anonymous running slot is displayed after completion.
+    ended: HashMap<i64, Completion>,
     /// The call decoded from an entry, by the entry's last form.
     calls: HashMap<i64, Call>,
-    /// Other readings of such a call, each with the entry's last form.
-    other_calls: Vec<(Call, i64)>,
+    /// An unanswered request and the reading that supplies its answer.
+    other_calls: Vec<(i64, i64)>,
+}
+
+struct Completion {
+    slot: i64,
+    /// For simultaneous starts only this complete list defines the slots.
+    running_list: Option<Parse>,
 }
 
 /// A decoded call, and the message of its result.
@@ -95,17 +101,13 @@ impl Alone {
 }
 
 impl Entries {
-    fn last_form(&self, entry: i64) -> i64 {
-        self.ended.get(&entry).copied().unwrap_or(entry)
-    }
-
     pub(super) fn marks(&self, rows: &HashMap<Item, Row>) -> HashMap<i64, Mark> {
         let id = |pk: i64| rows[&Item::Message(pk)].id.clone();
         let mut marks = HashMap::new();
         for (&entry, call) in &self.calls {
             marks.insert(entry, (id(call.call), DECODED));
         }
-        for (&running, last) in &self.ended {
+        for (&running, Completion { slot: last, .. }) in &self.ended {
             marks.insert(
                 running,
                 match self.calls.get(last) {
@@ -114,13 +116,8 @@ impl Entries {
                 },
             );
         }
-        for (other, entry) in &self.other_calls {
-            let shown = &self.calls[entry];
-            marks.insert(other.call, (id(shown.call), DECODED_LATER));
-            if let Some(result) = other.result {
-                let shown = shown.result.unwrap_or(shown.call);
-                marks.insert(result, (id(shown), DECODED_LATER));
-            }
+        for &(other, shown) in &self.other_calls {
+            marks.insert(other, (id(shown), DECODED_LATER));
         }
         marks
     }
@@ -133,20 +130,27 @@ impl<'a> Lists<'a> {
         rows: &'a HashMap<Item, Row>,
         records: &'a [RetrievedRecord],
     ) -> Result<Self> {
-        let of = |schema| {
-            records
-                .iter()
-                .filter(move |record| record.schema() == Some(schema))
-                .flat_map(|record| record.parses.iter().copied())
-                .collect::<Vec<_>>()
-        };
+        let mut histories = Vec::new();
+        let mut calls = Vec::new();
+        for record in records {
+            match record.schema() {
+                Some(thread::HISTORY_SCHEMA) => histories.extend(
+                    record
+                        .parses
+                        .iter()
+                        .map(|&parse| (parse, record.description.as_ref())),
+                ),
+                Some(thread::CALLS_SCHEMA) => calls.extend_from_slice(&record.parses),
+                _ => {}
+            }
+        }
         let mut lists = Self {
             conn,
             session_pk,
             rows,
             records,
-            histories: of(thread::HISTORY_SCHEMA),
-            calls: of(thread::CALLS_SCHEMA),
+            histories,
+            calls,
             events: HashMap::new(),
             last_event: HashMap::new(),
         };
@@ -173,7 +177,7 @@ impl<'a> Lists<'a> {
         let mut rows = statement.query(params![self.session_pk, CLOUD_RECORD_EVENT])?;
         while let Some(row) = rows.next()? {
             let parse = (row.get(0)?, row.get(1)?);
-            let Some(n) = self.histories.iter().position(|it| *it == parse) else {
+            let Some(n) = self.histories.iter().position(|(it, _)| *it == parse) else {
                 continue;
             };
             let id: String = row.get(2)?;
@@ -199,7 +203,7 @@ impl<'a> Lists<'a> {
                     after: After::Everything,
                     place: (0, 0),
                 });
-                let n = self.histories.iter().position(|it| *it == parse);
+                let n = self.histories.iter().position(|(it, _)| *it == parse);
                 self.last_event.extend(n.map(|n| (event, n)));
             }
         }
@@ -262,14 +266,18 @@ impl<'a> Lists<'a> {
         let mut places = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let (input, chain, position) = <(i64, i64, i64)>::try_from(row)?;
-            if let Some(n) = self.histories.iter().position(|it| *it == (input, chain)) {
+            if let Some(n) = self
+                .histories
+                .iter()
+                .position(|(it, _)| *it == (input, chain))
+            {
                 places.insert(n, position);
             }
         }
         Ok(places)
     }
 
-    /// Finds what the entries without an ID are in other records.
+    /// Match each decoding to its own history before combining observations.
     pub(super) fn entries(&self) -> Result<Entries> {
         let mut entries = Entries {
             ended: self.ended()?,
@@ -284,40 +292,59 @@ impl<'a> Lists<'a> {
             }
             // Without the history it was made from a file's places say
             // nothing. Its calls wait for it at their own times.
-            let digest = record.description.as_ref().and_then(|it| it.base_digest);
-            let base = self.records.iter().find(|base| {
-                base.schema() == Some(thread::HISTORY_SCHEMA)
-                    && base.description.as_ref().map(|it| it.digest) == digest
-            });
-            let of = base.into_iter().flat_map(|base| &base.parses);
-            for &history in of {
-                let rank = self.histories.iter().position(|it| *it == history);
+            let Some(digest) = record.description.as_ref().and_then(|it| it.base_digest) else {
+                continue;
+            };
+            if let Some((rank, &(history, _))) = self
+                .histories
+                .iter()
+                .enumerate()
+                .rfind(|(_, (_, base))| base.is_some_and(|b| b.digest == digest))
+            {
                 decoded.push(((rank, n), history, record));
             }
         }
         decoded.sort_by_key(|(rank, ..)| Reverse(*rank));
         let mut seen = HashSet::new();
+        let mut content = crate::content::Reader::with_group_cache();
         for (_, history, record) in decoded {
             for &parse in &record.parses {
                 for call in self.calls(parse)? {
                     if seen.contains(&call.call) {
                         continue;
                     }
-                    let stamp = thread::stamp_of_call(self.name(call.call));
-                    let Some(entry) = self.at(history, call.entry)?.filter(|entry| {
-                        let left = thread::stamp_of_unsupported(self.name(*entry));
-                        left.is_some() && left == stamp
-                    }) else {
+                    let Some(stamp) = thread::stamp_of_call(self.name(call.call)) else {
                         continue;
                     };
+                    let Some(entry) = self.at(history, call.entry, stamp, &mut content)? else {
+                        continue;
+                    };
+                    let completion = entries.ended.get(&entry);
+                    if let Some(base) = completion.and_then(|c| c.running_list)
+                        && base != history
+                    {
+                        // A mixed list renumbers the survivors. Leave this
+                        // reading visible unless the full list places it.
+                        continue;
+                    }
                     seen.insert(call.call);
-                    let entry = entries.last_form(entry);
-                    match entries.calls.entry(entry) {
+                    let target = completion.map_or(entry, |c| c.slot);
+                    match entries.calls.entry(target) {
                         hash_map::Entry::Vacant(first) => {
                             first.insert(call);
                         }
-                        hash_map::Entry::Occupied(_) => {
-                            entries.other_calls.push((call, entry));
+                        hash_map::Entry::Occupied(shown) => {
+                            // A reused anonymous slot is not an identity. Only
+                            // supersede an unanswered request with its answer.
+                            let newer = shown.get();
+                            if (completion.is_some_and(|c| c.running_list.is_none())
+                                || thread::stamp_of_unsupported(self.name(entry)).is_none())
+                                && call.result.is_none()
+                                && newer.result.is_some()
+                                && self.same_request(call.call, newer.call)?
+                            {
+                                entries.other_calls.push((call.call, newer.call));
+                            }
                         }
                     }
                 }
@@ -355,62 +382,110 @@ impl<'a> Lists<'a> {
         Ok(calls)
     }
 
-    /// The message at a position of a parse's list.
-    fn at(&self, (input, chain): Parse, position: i64) -> Result<Option<i64>> {
-        let found: Option<Option<i64>> = self.conn.scalar_optional(
-            "SELECT p.message_pk FROM session_name n
-             CROSS JOIN message_parse p INDEXED BY message_parse_session
-               ON p.session_id = n.stated_id AND p.input_pk = ?2 AND p.chain = ?3 AND p.position = ?4
-             WHERE n.session_pk = ?1",
-            params![self.session_pk, input, chain, position],
-        )?;
-        let known = |pk: &i64| self.rows.contains_key(&Item::Message(*pk));
-        Ok(found.flatten().filter(known))
+    fn same_request(&self, left: i64, right: i64) -> Result<bool> {
+        use polylogue_model::Block::ToolCall;
+        let request = |pk| crate::ordered_blocks::of_message(self.conn, pk, false);
+        let (a, b) = (request(left)?, request(right)?);
+        Ok(matches!((a.as_slice(), b.as_slice()),
+            ([ToolCall { tool: x, input: u, .. }], [ToolCall { tool: y, input: v, .. }])
+                if x == y && u == v))
     }
 
-    /// Pairs the entries that were still running with the same ones after
-    /// they ended, which have another name since then: in order, among those
-    /// that began in one turn at one moment and that the last history with
-    /// the running entry does not have.
-    fn ended(&self) -> Result<HashMap<i64, i64>> {
+    /// Check the exact base parse, never the clocks of a newer statement.
+    fn at(
+        &self,
+        (input, chain): Parse,
+        position: i64,
+        stamp: &str,
+        reader: &mut crate::content::Reader,
+    ) -> Result<Option<i64>> {
+        let found = self.conn.prepare_cached(
+            "SELECT p.message_pk, p.content_group, p.content_start, p.content_length
+             FROM session_name n CROSS JOIN message_parse p INDEXED BY message_parse_session
+               ON p.session_id = n.stated_id AND p.input_pk = ?2 AND p.chain = ?3 AND p.position = ?4
+             CROSS JOIN message m ON m.pk = p.message_pk
+             WHERE n.session_pk = ?1 AND m.role = 'system'",
+        )?.query_row(params![self.session_pk, input, chain, position], |row| {
+            Ok((row.get::<_, i64>(0)?, crate::content::ContentRange {
+                group: row.get(1)?, start: row.get(2)?, length: row.get(3)?,
+            }))
+        }).optional()?;
+        let Some((pk, range)) = found else {
+            return Ok(None);
+        };
+        let Some(row) = self.rows.get(&Item::Message(pk)) else {
+            return Ok(None);
+        };
+        if let Some(left) = thread::stamp_of_unsupported(&row.id) {
+            return Ok((left == stamp).then_some(pk));
+        }
+        let (message, _) = crate::encoding::read_message_fields(reader.bytes(self.conn, range)?)?;
+        let base = message
+            .attrs
+            .get("unsupported_stamp")
+            .and_then(|v| v.as_str());
+        Ok((base == Some(stamp)).then_some(pk))
+    }
+
+    /// Anonymous ordinals restart for each completion stamp. A change from
+    /// two running entries to one can therefore reuse either entry's slot.
+    /// Align whole lists once for display. Only a singleton also gives
+    /// evidence for replacing a decoded request with its answer.
+    fn ended(&self) -> Result<HashMap<i64, Completion>> {
         let mut begun = BTreeMap::<&str, (Vec<i64>, Vec<i64>)>::new();
         for (item, row) in self.rows {
             let Item::Message(pk) = *item else { continue };
-            let stamp = thread::stamp_of_unsupported(&row.id).and_then(thread::begun);
-            if let Some((stamp, ended)) = stamp {
+            if let Some((stamp, ended)) =
+                thread::stamp_of_unsupported(&row.id).and_then(thread::begun)
+            {
                 let (running, over) = begun.entry(stamp).or_default();
                 if ended { over } else { running }.push(pk);
             }
         }
         let mut pairs = HashMap::new();
         for (running, over) in begun.into_values() {
-            if running.is_empty() || over.is_empty() {
+            let n = running.len();
+            if n == 0 || over.len() != n {
                 continue;
             }
-            let places = |entries: Vec<i64>| -> Result<Vec<(i64, BTreeMap<usize, i64>)>> {
-                entries
-                    .into_iter()
-                    .map(|pk| Ok((pk, self.places(pk)?)))
-                    .collect()
-            };
-            let (running, over) = (places(running)?, places(over)?);
-            for (entry, places) in &running {
-                let Some((last, place)) = places.last_key_value() else {
-                    continue;
-                };
-                let before = running
-                    .iter()
-                    .filter(|(_, other)| other.get(last).is_some_and(|other| other < place))
-                    .count();
-                let mut since: Vec<_> = over
-                    .iter()
-                    .filter(|(_, places)| !places.contains_key(last))
-                    .filter_map(|(pk, places)| Some((places.range(last..).next()?, *pk)))
-                    .collect();
-                since.sort_unstable();
-                if let Some((_, ended)) = since.get(before) {
-                    pairs.insert(*entry, *ended);
+            let mut snapshots = BTreeMap::<usize, Vec<(i64, i64, bool)>>::new();
+            for (calls, done) in [(running, false), (over, true)] {
+                for pk in calls {
+                    for (history, place) in self.places(pk)? {
+                        snapshots
+                            .entry(history)
+                            .or_default()
+                            .push((place, pk, done));
+                    }
                 }
+            }
+            // A gap, withdrawal or reversal cannot establish continuity.
+            if snapshots.values().any(|rows| rows.len() != n)
+                || !snapshots
+                    .values()
+                    .map(|rows| rows.iter().filter(|r| r.2).count())
+                    .is_sorted()
+            {
+                continue;
+            }
+            let (Some((first, mut before)), Some((last, mut after))) =
+                (snapshots.pop_first(), snapshots.pop_last())
+            else {
+                continue;
+            };
+            let time = |i: usize| self.histories[i].1.map(|d| d.retrieved_at);
+            if before.iter().any(|r| r.2)
+                || after.iter().any(|r| !r.2)
+                || !matches!((time(first), time(last)), (Some(a), Some(b)) if a < b)
+                || snapshots.len() + 2 != last - first + 1
+            {
+                continue;
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            let running_list = (n > 1).then_some(self.histories[first].0);
+            for ((_, entry, _), (_, slot, _)) in before.into_iter().zip(after) {
+                pairs.insert(entry, Completion { slot, running_list });
             }
         }
         Ok(pairs)
@@ -424,7 +499,7 @@ impl<'a> Lists<'a> {
     /// does what was sent to the session.
     pub(super) fn order(&self, entries: &Entries, submissions: &[i64]) -> Result<Vec<Item>> {
         let mut order = Order::default();
-        if let Some(&latest) = self.histories.last() {
+        if let Some(&(latest, _)) = self.histories.last() {
             for item in self.list(latest)? {
                 order.insert(order.last, item);
             }
@@ -437,7 +512,7 @@ impl<'a> Lists<'a> {
             });
         }
         for n in lacking.into_iter().rev() {
-            let list = self.list(self.histories[n])?;
+            let list = self.list(self.histories[n].0)?;
             let own: HashSet<Item> = list.iter().copied().collect();
             let mut before = None;
             for item in list {

@@ -64,7 +64,7 @@
     "6f7b6076f7c64c2e3728e017d2b6adea4d97e7e1ffba47be16d7f2a39ae74706"
   ],
   "cloud-snapshot": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-snapshot=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-snapshot=2",
     "485425569bdd9f880e6bb191aeb53ebb693af77f3ea9482133024829860b522d"
   ],
   "codex": [

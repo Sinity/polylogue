@@ -294,8 +294,8 @@ impl History {
             return Ok(RecordOutcome::unreadable("an entry without an item type"));
         };
         let left = match (kind, item.text("id")) {
-            ("unsupported", _) => {
-                self.unsupported(&entry, value.text("unsupported_category"), sink, state)?
+            ("unsupported", id) => {
+                self.unsupported(&entry, id, value.text("unsupported_category"), sink, state)?
             }
             (_, None) => return Ok(RecordOutcome::unreadable("an item without an ID")),
             ("user", Some(id)) => Some(entry.user(id, sink)?),
@@ -324,6 +324,7 @@ impl History {
     fn unsupported(
         &self,
         entry: &Entry<'_>,
+        id: Option<&str>,
         category: Option<&str>,
         sink: &mut Sink<'_>,
         state: &mut dyn ExportState,
@@ -340,7 +341,12 @@ impl History {
                 Some(started) => thread::stamp(entry.turn, Some(started.unix_ms()), None),
                 None => stamp,
             };
-            let equal = earlier(state, &format!("{stamp}/compaction"))?;
+            let name = if let Some(id) = id {
+                format!("item/{}/{id}", entry.turn.unwrap_or("-"))
+            } else {
+                let equal = earlier(state, &format!("{stamp}/compaction"))?;
+                format!("{stamp}:{equal}")
+            };
             let boundary = serde_json::to_value(CompactionBoundary::default())
                 .map_err(|error| error.to_string())?;
             let event = Event {
@@ -353,14 +359,25 @@ impl History {
                 )
             };
             sink.push_event_row(EventRow {
-                id: Some(self.event_name("compaction", &format!("{stamp}:{equal}"))),
+                id: Some(self.event_name("compaction", &name)),
                 ..event.into()
             });
             return Ok(None);
         }
-        let equal = earlier(state, &thread::unsupported(&stamp, 0))?;
-        let name = scoped(&self.session, &thread::unsupported(&stamp, equal))?;
-        let mut message = entry.message_named(name, Role::System);
+        let mut message = if let Some(id) = id {
+            // The ID survives completion. The decoding must still match the
+            // clocks of the particular history it came from.
+            let mut message = entry.message(id, Role::System)?;
+            message.attrs.insert(
+                "unsupported_stamp".into(),
+                scoped(&self.session, &stamp)?.to_string().into(),
+            );
+            message
+        } else {
+            let equal = earlier(state, &thread::unsupported(&stamp, 0))?;
+            let name = scoped(&self.session, &thread::unsupported(&stamp, equal))?;
+            entry.message_named(name, Role::System)
+        };
         message.blocks.push(match category {
             Some("mcp") => Block::omitted("MCP tool call", "its content was not supplied"),
             _ => Block::omitted("item", "the provider's client does not know its kind"),

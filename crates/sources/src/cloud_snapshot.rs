@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 pub const ORIGIN: &str = "cloud-snapshot";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("cloud-snapshot", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("cloud-snapshot", 2);
 
 /// Where the retrieving program writes: a setting of Polylogue's own, by
 /// default below its state directory.

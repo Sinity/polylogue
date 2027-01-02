@@ -1,0 +1,88 @@
+about = "Two calls decoded together retain both results when one of two simultaneous anonymous entries finishes first"
+
+# H1 repeats the second decoding in running slot zero. It must not
+# steal the first call’s place in the complete list.
+
+[[file]]
+name = "H0"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080011Z-000000000001.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"InProgress","started_at":1772611200,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Read both issues."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "H0 description"
+describes = { record = "H0", retrieved_at = "2026-03-04T08:00:11Z", with = { running = true } }
+
+[[file]]
+name = "calls"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080012Z-000000000002.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","status":"inferred_fields",
+ "items":[
+  {"ordinal":1,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-1","arguments":{"issue":41},"content":[{"type":"text","text":"partial 41"}],"structured":null},
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-2","arguments":{"issue":42},"content":[{"type":"text","text":"partial 42"}],"structured":null}]}'''
+
+[[file]]
+name = "calls description"
+describes = { record = "calls", retrieved_at = "2026-03-04T08:00:12Z", base = "H0" }
+
+[[file]]
+name = "H1"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080015Z-000000000003.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"InProgress","started_at":1772611200,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Read both issues."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611213000,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "H1 description"
+describes = { record = "H1", retrieved_at = "2026-03-04T08:00:15Z", with = { running = true } }
+
+[[file]]
+name = "H2"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080031Z-000000000004.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611230,"duration_ms":30000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Read both issues."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611213000,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611218000,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "H2 description"
+describes = { record = "H2", retrieved_at = "2026-03-04T08:00:31Z", with = { running = false } }
+
+[[file]]
+name = "survivor"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080016Z-000000000007.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"read","tool_label":"tracker.read","candidate_id":"call-2","arguments":{"issue":42},"content":[{"type":"text","text":"partial 42"}],"structured":null}]}'''
+
+[[file]]
+name = "survivor description"
+describes = { record = "survivor", retrieved_at = "2026-03-04T08:00:16Z", base = "H1" }
+
+[[way]]
+name = "reparse the preserved snapshots"
+steps = [
+  { write = { file = "H0" } }, { write = { file = "H0 description" } },
+  { write = { file = "calls" } }, { write = { file = "calls description" } }, "store",
+  { write = { file = "H1" } }, { write = { file = "H1 description" } }, "store",
+  { write = { file = "H2" } }, { write = { file = "H2 description" } }, "store",
+  { write = { file = "survivor" } }, { write = { file = "survivor description" } }, "store",
+  "older_parser", "restart", "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a4"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a4"
+holds = [
+  "user: Read both issues.",
+  'call mcp__tracker__read: {"issue":41}',
+  "result: partial 41",
+  'call mcp__tracker__read: {"issue":42}',
+  "result: partial 42",
+]

@@ -31,24 +31,17 @@ pub fn stamp(turn: Option<&str>, started: Option<i64>, completed: Option<i64>) -
 }
 
 /// What a stamp says of the entry's turn and start, which do not change once
-/// it has begun, and whether it has ended. `None` for one without a start.
+/// it has begun, and whether it has ended. `None` without a turn or start.
 pub fn begun(stamp: &str) -> Option<(&str, bool)> {
     let (begun, completed) = stamp.rsplit_once(':')?;
-    let (_, started) = begun.rsplit_once('/')?;
-    (started != UNKNOWN).then_some((begun, completed != UNKNOWN))
+    let (turn, started) = begun.rsplit_once('/')?;
+    (started != UNKNOWN && turn != UNKNOWN && !turn.ends_with("#-"))
+        .then_some((begun, completed != UNKNOWN))
 }
 
 /// The name of the `n`th entry with this stamp whose kind nobody supplied.
 pub fn unsupported(stamp: &str, n: u64) -> String {
     format!("{stamp}{UNSUPPORTED}{n}")
-}
-
-/// The IDs of all [`unsupported`] entries with one stamp, as text sorts.
-pub fn unsupported_with(stamp: &str) -> std::ops::Range<String> {
-    let entries = format!("{stamp}{UNSUPPORTED}");
-    // The character after the colon that the names go on from.
-    let end = format!("{};", entries.trim_end_matches(':'));
-    entries..end
 }
 
 /// The name of a call decoded from an entry with this stamp: `content`
