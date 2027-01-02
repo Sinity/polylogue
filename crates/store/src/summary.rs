@@ -826,7 +826,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let tx = read.unchecked_transaction()?;
-            let _open = crate::timing::OpenRead::begin();
+            let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
             if Token::read(&tx, job.pk)?.map(|(token, _)| token) != Some(job.token) {
                 continue;
             }
@@ -979,7 +979,7 @@ impl Prepared {
         end_states: Option<&std::sync::Mutex<ordered::EndStates>>,
     ) -> Result<Option<(SessionWrite, u64)>> {
         let tx = read.unchecked_transaction()?;
-        let _open = crate::timing::OpenRead::begin();
+        let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
         let snapshot = &tx;
         let Self {
             pk,
