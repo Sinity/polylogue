@@ -45,7 +45,13 @@ fn a_shipped_saved_name_is_its_saved_query() {
     // Both words are also fields, which the query language refuses bare.
     for word in ["running", "waiting"] {
         let answer = typed(&[word]).answer(&d.daemon);
-        crate::test_answers::empty(answer);
+        let text = crate::test_answers::empty(answer);
+        let machine = crate::test_answers::empty(typed(&["--json", word]).answer(&d.daemon));
+        assert_eq!(text["reply"]["emptied_by"], machine["reply"]["emptied_by"]);
+        assert!(
+            text["reply"]["notes"].as_array().is_none_or(Vec::is_empty),
+            "{text}"
+        );
     }
 }
 

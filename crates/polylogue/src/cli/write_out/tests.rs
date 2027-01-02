@@ -85,7 +85,7 @@ fn deliver(
         crate::protocol::stream::event(&mut bytes, "steps", &answer).unwrap();
         crate::protocol::stream::event(&mut bytes, "answer", &answer).unwrap();
     }
-    write_read_stream(
+    Publication::default().receive(
         &startup.client,
         &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
@@ -260,7 +260,7 @@ fn observe_stream_line(
     for (event, data) in events {
         crate::protocol::stream::event(&mut bytes, event, data).unwrap();
     }
-    write_read_stream(
+    Publication::default().receive(
         &startup.client,
         &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
@@ -550,7 +550,7 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
             let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let until = std::time::Instant::now() + remaining;
             let call = parsed.sent().unwrap();
-            let result = write_read_stream(
+            let result = Publication::default().receive(
                 &startup.client,
                 &Delivery::words(&call, &parsed.request.arguments, &parsed),
                 &mut Default::default(),
@@ -745,4 +745,123 @@ fn document_encoding_and_destination_bind_delivery_before_sending() {
             }
         }
     }
+}
+
+#[test]
+fn rejected_frames_never_reach_json_or_publish_a_file() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("reading.jsonl");
+    let empty = json!(command_surface::Answer::ok(json!({
+        "kind":"steps","reply":{"resolved":null,"steps":[]}
+    })));
+    for (started, event, data) in [
+        (false, "record", json!({"kind":"presentation","parts":[]})),
+        (false, "complete", json!(ReadFooter::default())),
+        (false, "unknown", json!({})),
+        (true, "begin", begin()),
+        (true, "steps", empty.clone()),
+        (true, "candidate", json!({})),
+        (false, "steps", empty),
+    ] {
+        let mut frames = Vec::new();
+        if started {
+            frames.push(("begin", begin()));
+        }
+        frames.push((event, data));
+        let mut output = Vec::new();
+        let result = observe_stream_line(
+            root.path(),
+            &[
+                "sessions",
+                "read",
+                "--to",
+                destination.to_str().unwrap(),
+                "--json",
+            ],
+            &frames,
+            &mut output,
+            |_| {},
+        );
+        assert!(result.is_err(), "{event}");
+        assert_eq!(
+            output.iter().filter(|&&byte| byte == 10).count(),
+            usize::from(started),
+            "{event}"
+        );
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
+fn reconnect_after_publication_keeps_the_file_and_its_degraded_exit() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reading.jsonl");
+    let engine = polylogue_engine::Config::new(
+        polylogue_engine::Roots::new(root.path().to_owned()),
+        "synthetic-machine".into(),
+        "synthetic-host".into(),
+        1,
+        polylogue_model::WallClock::fixed("2026-01-01T00:00:00Z".parse().unwrap()),
+    )
+    .unwrap();
+    let startup = crate::config::Startup::for_test(engine, &root.path().join("archive"));
+    let words = [
+        "session:codex:synthetic",
+        "note",
+        "accepted",
+        "read",
+        "--to",
+        path.to_str().unwrap(),
+    ]
+    .map(str::to_owned);
+    let mut parsed = super::super::line::parse(&words, true).unwrap();
+    // Only the confirmed suffix of a durable picker (or its prefix)
+    // is eligible for reconnect. A plain read must keep the disconnect.
+    parsed.request.arguments.picked = Some(crate::protocol::line::Picked {
+        line: "pick".into(),
+        ordinals: vec![1],
+    });
+    let request = parsed.sent().unwrap();
+    let delivery = Delivery::words(&request, &parsed.request.arguments, &parsed);
+    assert!(delivery.reconnect());
+    let mut publication = Publication::default();
+    let mut state = Default::default();
+    let mut header = begin();
+    header["snapshot"]["incomplete"] = json!(["missing index"]);
+    let footer = ReadFooter::default();
+    let mut bytes = Vec::new();
+    let prior = command_surface::Answer::ok(
+        json!({"kind":"steps","reply":{"resolved":null,"steps":[
+            {"verb":"note","request_id":"line-1","outcome":{"status":"done","reply":{"kind":"wrote","reply":{"id":"n1","repeat":false}}}}
+        ]}}),
+    );
+    crate::protocol::stream::event(&mut bytes, "steps", &prior).unwrap();
+    crate::protocol::stream::event(&mut bytes, "begin", &header).unwrap();
+    crate::protocol::stream::event(&mut bytes, "complete", &footer).unwrap();
+    let mut receive = |mut wire: &[u8]| {
+        publication.receive(
+            &startup.client,
+            &delivery,
+            &mut state,
+            &mut Vec::new(),
+            |callback| crate::client::receive(&mut wire, None, callback),
+        )
+    };
+    assert!(matches!(receive(&bytes), Err(Stop::Refused(_))));
+    assert!(path.exists());
+    std::fs::write(&path, "already delivered").unwrap();
+    let steps = command_surface::Answer::ok(
+        json!({"kind":"steps","reply":{"resolved":null,"steps":[
+            {"verb":"read","request_id":"line-2","outcome":{"status":"done","reply":{"kind":"streamed","reply":footer}}}
+        ]}}),
+    );
+    crate::protocol::stream::event(&mut bytes, "steps", &steps).unwrap();
+    let end =
+        command_surface::Answer::ok(json!({"kind":"steps","reply":{"resolved":null,"steps":[]}}));
+    crate::protocol::stream::event(&mut bytes, "answer", &end).unwrap();
+    assert_eq!(receive(&bytes).unwrap(), 5);
+    assert_eq!(state.offset, 2);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "already delivered");
 }

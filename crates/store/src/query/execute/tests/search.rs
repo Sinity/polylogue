@@ -2734,6 +2734,49 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
     let mut opts = options_for_search();
     opts.fields = vec!["command".into()];
     opts.page_size = Some(2);
+    // Reordering a complete set of defaults neither changes the count
+    // nor forces the joined fallback. Lifting visibility does change it.
+    use crate::query::compile::{Methods, lower_bound, lower_with_methods};
+    let plan = polylogue_query::compile(r#"tool_calls where command:"git status""#, &opts).unwrap();
+    let mut bound = plan.bound(&opts).unwrap();
+    let direct = lower_bound(&plan, Some(&bound), &opts).unwrap();
+    let count = direct.statements.count(false);
+    let mut defaults = bound.selection.as_ref().unwrap().defaults.plain.clone();
+    for _ in 0..defaults.len() {
+        defaults.rotate_left(1);
+        bound
+            .selection
+            .as_mut()
+            .unwrap()
+            .defaults
+            .plain
+            .clone_from(&defaults);
+        let reordered = lower_bound(&plan, Some(&bound), &opts).unwrap();
+        assert_eq!(reordered.statements.count(false), count);
+        assert_eq!(r.query_count(&reordered).unwrap(), Some((6, 0)));
+    }
+    bound
+        .selection
+        .as_mut()
+        .unwrap()
+        .defaults
+        .plain
+        .retain(|id| *id != polylogue_query::defaults::DefaultId::Visible);
+    let all = lower_bound(&plan, Some(&bound), &opts).unwrap();
+    assert_eq!(r.query_count(&all).unwrap(), Some((10, 0)));
+    assert_eq!(r.query_keys(&all).unwrap().len(), 10);
+    let restricted = lower_with_methods(
+        &plan,
+        None,
+        &opts,
+        &plan.bindings().saved_results,
+        Methods::Condition("cwd:/missing"),
+    )
+    .unwrap();
+    assert_eq!(r.query_count(&restricted).unwrap(), Some((0, 0)));
+    assert!(r.query_keys(&restricted).unwrap().is_empty());
+    assert!(pages(&r, &restricted).is_empty());
+
     // More alternatives than SQLite allows compound SELECTs or nested
     // SQL expressions. Both matching terms hit every visible call.
     let mut alternatives = (0..1200).map(|i| format!("missing{i}")).collect::<Vec<_>>();
@@ -2752,6 +2795,19 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
         ("command:(git|it)", 6),
         ("path:(short|missing)", 0),
         (r#"command:"git status" session:claude-code:marked"#, 2),
+        (r#"session:claude-code:marked command:"git status""#, 2),
+        (
+            r#"command:"git status" | where session:claude-code:marked"#,
+            2,
+        ),
+        (
+            r#"session:claude-code:marked | limit 1 | where command:"git status""#,
+            1,
+        ),
+        (r#"command:"git status" path:demo"#, 6),
+        (r#"path:demo command:"git status""#, 6),
+        (r#"command:"git status" path:short"#, 0),
+        (r#"command:"demo""#, 0),
         (r#"command:"git status" command:short"#, 4),
         (r#"command:"status --short""#, 4),
         (r#"command:"git status" idx >= 0"#, 6),
@@ -2764,7 +2820,15 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
             Some((expected, 0)),
             "{condition}"
         );
-        assert_eq!(pages(&r, &program).len() as u64, expected, "{condition}");
+        let mut shown: Vec<_> = pages(&r, &program)
+            .iter()
+            .map(|row| row["_pk"].as_i64().unwrap())
+            .collect();
+        assert_eq!(shown.len() as u64, expected, "{condition}");
+        let mut members = r.query_keys(&program).unwrap();
+        members.sort_unstable();
+        shown.sort_unstable();
+        assert_eq!(members, shown, "{condition}");
         assert_eq!(
             group_rows(&r, &format!("{query} | count"))[0]["count"],
             expected,

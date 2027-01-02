@@ -472,6 +472,45 @@ fn whole(records: &[Record]) -> Json {
     summaries(&w)
 }
 
+/// Check each publication before the next append can hide a stale answer.
+/// A script triggers timing replay, its result reaches back across a stop
+/// and a late prompt changes the earlier order.
+#[test]
+fn every_published_cut_matches_a_cold_fold() {
+    let records = [
+        Record::Prompt { back: 0 },
+        Record::Code,
+        Record::Call {
+            command: 0,
+            script: true,
+        },
+        Record::Hook {
+            kind: 2,
+            late: true,
+        },
+        Record::Result { failed: true },
+        Record::Result { failed: false },
+        Record::Prompt { back: 5 },
+        Record::Reply {
+            model: 1,
+            thinking: false,
+        },
+    ];
+    let mut w = WriterArchive::new();
+    let mut stored = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        if i == 4 {
+            w.restart();
+        }
+        write(&mut w, &records, i..i + 1, &mut stored);
+        assert_eq!(
+            summaries(&w),
+            whole(&records[..=i]),
+            "after {i}: {record:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 32,

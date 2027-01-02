@@ -3,7 +3,9 @@
 //! terminal, `<mark>` in HTML), then notes and the `--why` breakdown of an
 //! empty result. The count and the calls that page on are the answer's.
 
+pub mod conversation;
 use crate::{Format, html::escape};
+use conversation::Conversation;
 use polylogue_model::price::UNPRICED_BESIDE;
 use serde_json::Value;
 use std::io::{self, Write};
@@ -181,6 +183,26 @@ fn render_table(
     let references = data["references"]
         .as_array()
         .filter(|refs| refs.len() == rows.len());
+    // A group or an explicit projection remains a table. Only ordinary
+    // session pages with their own native targets have this presentation.
+    let conversations = data["unit"] == "sessions"
+        && !rows.is_empty()
+        && columns
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != "rank" && !(format == Format::Html && *name == "messages"))
+            .eq([
+                "id",
+                "origin",
+                "kind",
+                "title",
+                "started",
+                "last_active",
+                "cwd",
+                "repo",
+            ])
+        && references.is_some_and(|refs| refs.iter().all(|r| session_id(r).is_some()))
+        && rows.iter().all(|row| row.is_object());
     let row_cells = |(n, &r): (usize, &&Value)| {
         let mut cells: Vec<String> = described
             .iter()
@@ -225,7 +247,14 @@ fn render_table(
     let cell_rows = || rows.iter().enumerate().map(row_cells);
     if format == Format::Html {
         if !rows.is_empty() {
-            html(data, &columns, &cell_rows().collect::<Vec<_>>(), &rows, out)?;
+            html(
+                data,
+                &columns,
+                &cell_rows().collect::<Vec<_>>(),
+                &rows,
+                conversations,
+                out,
+            )?;
         }
     } else if let RowLabels::Cli(width, order) = labels {
         let starts: Option<Vec<String>> = match width {
@@ -239,6 +268,38 @@ fn render_table(
             None => references
                 .and_then(|refs| refs.iter().map(|r| r.as_str().map(str::to_owned)).collect()),
         };
+        if conversations && let Some(keys) = &starts {
+            for (row, key) in rows.iter().zip(keys) {
+                let conversation = Conversation::from_row(row.as_object().expect("session row"));
+                let key = crate::terminal::inline(key);
+                if let Some(width) = width {
+                    let room = width.saturating_sub(display_width(&key) + 2);
+                    writeln!(out, "{key}  {}", conversation.compact(room))?;
+                } else {
+                    writeln!(
+                        out,
+                        "{key}  {}",
+                        crate::terminal::inline(conversation.title)
+                    )?;
+                    writeln!(
+                        out,
+                        "  {}  {}",
+                        crate::terminal::inline(conversation.activity.unwrap_or("undated")),
+                        crate::terminal::inline(&conversation.context())
+                    )?;
+                }
+                if let Some(snippet) = marked(&row["snippet"], "", "", crate::terminal::inline) {
+                    for line in wrap_text(
+                        &snippet,
+                        width.map_or(usize::MAX, |w| w.saturating_sub(4).max(1)),
+                    ) {
+                        writeln!(out, "    {line}")?;
+                    }
+                }
+                attached(row, out, "    ")?;
+            }
+            return footer(data, format, out, counted, shown_notes, labels);
+        }
         let tools = data["unit"] == "tool_calls";
         let mut widths: Vec<_> = columns
             .iter()
@@ -475,6 +536,7 @@ fn cell(v: &Value) -> String {
     match v {
         Value::Null => "–".into(),
         Value::String(s) => one_line(s),
+        Value::Array(items) if items.len() == 1 => "[1 row]".into(),
         Value::Array(items) => format!("[{} rows]", items.len()),
         Value::Number(n) => match n.as_f64() {
             Some(f) if n.is_f64() => {
@@ -660,6 +722,7 @@ fn html(
     columns: &[String],
     cells: &[Vec<String>],
     rows: &[&Value],
+    conversations: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let descriptors: Vec<_> = data["columns"]
@@ -668,8 +731,8 @@ fn html(
         .flatten()
         .filter(|column| column["name"].is_string())
         .collect();
-    if has_snippets(rows) {
-        return hits(data, columns, &descriptors, cells, rows, out);
+    if conversations || has_snippets(rows) {
+        return hits(data, columns, &descriptors, cells, rows, conversations, out);
     }
     writeln!(out, "<div class=\"table-scroll\"><table class=\"results\">")?;
     write!(out, "<thead><tr>")?;
@@ -752,7 +815,11 @@ pub(crate) fn minute(time: &str) -> &str {
         && stamp[7] == b'-'
         && stamp[10] == b'T'
         && stamp[13] == b':';
-    if dated { &time[..16] } else { time }
+    if dated {
+        time.get(..16).unwrap_or(time)
+    } else {
+        time
+    }
 }
 
 /// Rows found by their text, each as a hit: its title linked to its page
@@ -764,6 +831,7 @@ fn hits(
     descriptors: &[&Value],
     cells: &[Vec<String>],
     rows: &[&Value],
+    conversations: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let named = |name: &str| columns.iter().position(|column| column == name);
@@ -781,9 +849,16 @@ fn hits(
         let own = target.as_ref().and_then(|(_, href)| {
             (0..columns.len()).find(|&at| url(at, row).as_ref() == Some(href))
         });
-        let heading = title
-            .filter(|&at| !row[columns[at].as_str()].is_null())
-            .map(|at| r[at].as_str());
+        let conversation =
+            conversations.then(|| Conversation::from_row(row.as_object().expect("session row")));
+        let heading = conversation
+            .as_ref()
+            .map(|session| session.title)
+            .or_else(|| {
+                title
+                    .filter(|&at| !row[columns[at].as_str()].is_null())
+                    .map(|at| r[at].as_str())
+            });
         if let Some((reference, href)) = &target {
             let text = heading
                 .or_else(|| own.map(|at| r[at].as_str()))
@@ -798,66 +873,94 @@ fn hits(
             write!(out, "<span class=\"hit-title\">{}</span> ", escape(text))?;
         }
         write!(out, "<span class=\"hit-facts\">")?;
-        // One time first, then the row's reference, then the rest. The
-        // title is the heading and the order of the list is the rank; a
-        // row's origin is the start of its reference, and its page gives
-        // when it was last active and that it is a main session.
-        let time = descriptors
-            .iter()
-            .position(|column| column["kind"] == "time");
-        let shown = |at: &usize| {
-            let (name, value) = (columns[*at].as_str(), &row[columns[*at].as_str()]);
-            !(value.is_null()
-                || Some(*at) == title
-                || matches!(name, "rank" | "origin" | "last_active")
-                || (name == "kind" && value == "main")
-                || (descriptors[*at]["kind"] == "time" && Some(*at) != time))
-        };
-        let order = time
-            .into_iter()
-            .chain(own)
-            .chain((0..r.len()).filter(|at| Some(*at) != time && Some(*at) != own));
-        let mut first = true;
-        for at in order.filter(shown) {
-            let text = &r[at];
-            if !first {
-                write!(out, " · ")?;
+        if let Some(session) = conversation {
+            if let Some(time) = session.activity {
+                write!(
+                    out,
+                    "<time title=\"Last active {}\" datetime=\"{}\">{}</time>",
+                    escape(time),
+                    escape(time),
+                    escape(&minute(time).replace('T', " "))
+                )?;
+            } else {
+                write!(out, "Last activity unknown")?;
             }
-            first = false;
-            let name = escape(&columns[at]);
-            // The title already links the row's own page.
-            let link = url(at, row).filter(|_| Some(at) != own);
-            match (descriptors[at]["kind"].as_str(), link) {
-                (_, Some(href)) => write!(
+            let context = session.context();
+            if !context.is_empty() {
+                write!(out, " · {}", escape(&context))?;
+            }
+            if let Some(messages) = row["messages"].as_u64() {
+                write!(
                     out,
-                    "<a title=\"{name}\" href=\"{}\">{}</a>",
-                    escape(&href),
-                    escape(text)
-                )?,
-                (Some("time"), None) => write!(
-                    out,
-                    "<time title=\"{name} {}\" datetime=\"{}\">{}</time>",
-                    escape(text),
-                    escape(text),
-                    escape(&minute(text).replace('T', " "))
-                )?,
-                // A count reads with what it counts: `18 messages`.
-                (Some("number"), None) => {
-                    write!(out, "<span title=\"{name}\">{} {name}</span>", escape(text))?
+                    " · {messages} {}",
+                    if messages == 1 { "message" } else { "messages" }
+                )?;
+            }
+            if let Some(kind) = row["kind"].as_str().filter(|kind| *kind != "main") {
+                write!(out, " · {}", escape(kind))?;
+            }
+        } else {
+            // One time first, then the row's reference, then the rest. The
+            // title is the heading and the order of the list is the rank; a
+            // row's origin is the start of its reference, and its page gives
+            // when it was last active and that it is a main session.
+            let time = descriptors
+                .iter()
+                .position(|column| column["kind"] == "time");
+            let shown = |at: &usize| {
+                let (name, value) = (columns[*at].as_str(), &row[columns[*at].as_str()]);
+                !(value.is_null()
+                    || Some(*at) == title
+                    || matches!(name, "rank" | "origin" | "last_active")
+                    || (name == "kind" && value == "main")
+                    || (descriptors[*at]["kind"] == "time" && Some(*at) != time))
+            };
+            let order = time
+                .into_iter()
+                .chain(own)
+                .chain((0..r.len()).filter(|at| Some(*at) != time && Some(*at) != own));
+            let mut first = true;
+            for at in order.filter(shown) {
+                let text = &r[at];
+                if !first {
+                    write!(out, " · ")?;
                 }
-                // A reference shown short says its column and whole value.
-                (_, None) => match row[columns[at].as_str()]
-                    .as_str()
-                    .filter(|whole| *whole != text.as_str())
-                {
-                    Some(whole) => write!(
+                first = false;
+                let name = escape(&columns[at]);
+                // The title already links the row's own page.
+                let link = url(at, row).filter(|_| Some(at) != own);
+                match (descriptors[at]["kind"].as_str(), link) {
+                    (_, Some(href)) => write!(
                         out,
-                        "<span title=\"{name} {}\">{}</span>",
-                        escape(whole),
+                        "<a title=\"{name}\" href=\"{}\">{}</a>",
+                        escape(&href),
                         escape(text)
                     )?,
-                    None => write!(out, "<span title=\"{name}\">{}</span>", escape(text))?,
-                },
+                    (Some("time"), None) => write!(
+                        out,
+                        "<time title=\"{name} {}\" datetime=\"{}\">{}</time>",
+                        escape(text),
+                        escape(text),
+                        escape(&minute(text).replace('T', " "))
+                    )?,
+                    // A count reads with what it counts: `18 messages`.
+                    (Some("number"), None) => {
+                        write!(out, "<span title=\"{name}\">{} {name}</span>", escape(text))?
+                    }
+                    // A reference shown short says its column and whole value.
+                    (_, None) => match row[columns[at].as_str()]
+                        .as_str()
+                        .filter(|whole| *whole != text.as_str())
+                    {
+                        Some(whole) => write!(
+                            out,
+                            "<span title=\"{name} {}\">{}</span>",
+                            escape(whole),
+                            escape(text)
+                        )?,
+                        None => write!(out, "<span title=\"{name}\">{}</span>", escape(text))?,
+                    },
+                }
             }
         }
         write!(out, "</span></div>")?;
@@ -867,11 +970,12 @@ fn hits(
             let hit = data["hits"][n.to_string()]
                 .as_str()
                 .and_then(|source| polylogue_model::Reference::parse(source).ok())
-                .and_then(|source| match source {
+                .and_then(|source| match &source {
                     polylogue_model::Reference::Message(id)
                     | polylogue_model::Reference::Block { message: id, .. } => Some(format!(
-                        "/m/{}?around=3",
-                        web_shell::encode_url_component(&id.to_string())
+                        "/m/{}?around=3#focus={}",
+                        web_shell::encode_url_component(&id.to_string()),
+                        web_shell::encode_url_component(&source.to_string())
                     )),
                     _ => None,
                 })
@@ -899,6 +1003,21 @@ fn hits(
                 }
             }
             write!(out, "</p>")?;
+        }
+        if conversations && let Some((reference, _)) = &target {
+            write!(
+                out,
+                "<details class=\"meta\"><summary>Session details</summary><code>{}</code>",
+                escape(reference)
+            )?;
+            for (key, value) in columns.iter().zip(r) {
+                if !row[key.as_str()].is_null()
+                    && matches!(key.as_str(), "started" | "cwd" | "rank")
+                {
+                    write!(out, " · {} {}", escape(key), escape(value))?;
+                }
+            }
+            write!(out, "</details>")?;
         }
         writeln!(out, "</li>")?;
     }

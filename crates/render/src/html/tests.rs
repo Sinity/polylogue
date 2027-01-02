@@ -223,7 +223,10 @@ fn a_message_header_offers_its_page_its_neighbours_and_copies() {
             "{&quot;label&quot;:&quot;reference&quot;,&quot;text&quot;:&quot;message:test:session:message&quot;},",
             "{&quot;label&quot;:&quot;command&quot;,&quot;text&quot;:&quot;polylogue --corpus CHOOSE message:test:session:message read&quot;}]}\">",
             "<button type=\"button\" data-copy-menu=\"\">Copy</button>",
-            "<span data-copy-feedback=\"\" role=\"status\" aria-live=\"polite\"></span></shell-copy></nav>"
+            "<span data-copy-feedback=\"\" role=\"status\" aria-live=\"polite\"></span></shell-copy>",
+            "<details><summary>Add note</summary><p>Replace <code>--corpus CHOOSE</code> with this archive's corpus or <code>--archive PATH</code>.</p>",
+            "<code class=\"ready-call\">polylogue --corpus CHOOSE message:test:session:message note -</code>",
+            "<p>Type your note in the terminal, then press Ctrl-D on a new line. Find it under Notes.</p></details></nav>"
         )
     );
     // A header with no text on the page offers no text to copy.
@@ -264,10 +267,17 @@ fn an_authored_record_reads_as_its_note_with_its_target_and_revisions_linked() {
             "<div class=\"archived-text\"><p>Keep the <em>old</em> parser.\nIt reads every export.</p>\n</div>",
             "<ul class=\"note-links\"><li>about <a href=\"/s/test%3Asession\">session:test:session</a></li></ul>",
             "<p class=\"meta\"><a href=\"/search?q=annotations%20where%20root%3An1\">Revisions of this note</a></p>",
-            "</article><details><summary>Stored record</summary><pre>{"
+            "<details><summary>Withdraw this revision</summary>"
         )),
         "{section}"
     );
+    assert!(section.contains("polylogue --corpus CHOOSE annotation:n1@n1 withdraw"));
+    let mut stale = record.clone();
+    if let ItemKind::Other { data, .. } = &mut stale.kind {
+        data["selection"]["selected"] = json!("annotation:n1@n2");
+    }
+    assert!(!reader(vec![stale])[0].contains(" withdraw"));
+    assert!(!export(&record).contains(" withdraw"));
     // A record that holds no annotation stays the record.
     let other = ReadItem {
         source: Source::record("request:d1"),

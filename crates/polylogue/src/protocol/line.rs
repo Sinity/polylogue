@@ -95,11 +95,18 @@ impl Candidate {
                 cells.get("description"),
                 cells.get("last_active"),
             ) {
-                (polylogue_model::Reference::Session(_), None, Some(Value::String(at))) => {
-                    format!("Last active {at}")
-                }
-                (polylogue_model::Reference::Session(_), None, Some(Value::Null)) => {
-                    "Last activity unknown".into()
+                (polylogue_model::Reference::Session(_), None, Some(_)) => {
+                    let session =
+                        polylogue_render::results::conversation::Conversation::from_row(cells);
+                    let context = session.context();
+                    match (session.activity, context.is_empty()) {
+                        (Some(at), true) => format!("Last active {at}"),
+                        (None, true) => "Last activity unknown".into(),
+                        (activity, false) => format!(
+                            "{} · {context}",
+                            activity.and_then(|at| at.get(..10)).unwrap_or("undated")
+                        ),
+                    }
                 }
                 _ => text("description"),
             },

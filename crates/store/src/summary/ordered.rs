@@ -143,29 +143,37 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
         Some(Arc::clone(&prefix)),
         Key::start(),
     );
-    assert!(cache.message_prefix(pk, Some(7), &later_key).is_none());
-    assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
+    let pending = cache.prior(pk, Some(7), &later_key, &Key::start(), true);
+    assert!(pending.rows.prefix.is_none());
+    assert_eq!(pending.timing.size(), 0);
     cache.retry(pk, candidate, 7, 0, false);
-    assert!(cache.process_bound(pk, Some(7)).is_none());
-    assert!(Arc::ptr_eq(
-        &cache.message_prefix(pk, Some(7), &later_key).unwrap(),
-        &prefix
-    ));
     for dirty in [
         Key::start(),
         Key::message(&order(2), "earlier"),
         Key::message(&prefix.through, "tie"),
     ] {
-        assert!(cache.message_prefix(pk, Some(7), &dirty).is_none());
+        let inputs = cache.prior(pk, Some(7), &dirty, &Key::start(), false);
+        assert!(inputs.rows.prefix.is_none());
     }
     for commit in [None, Some(8)] {
-        assert!(cache.message_prefix(pk, commit, &later_key).is_none());
+        let stale = cache.prior(pk, commit, &later_key, &Key::start(), true);
+        assert!(stale.rows.prefix.is_none());
+        assert_eq!(stale.timing.size(), 0);
     }
     assert!(cache.published(pk, Some(7)).is_none());
-    assert_eq!(cache.take_timing(pk, Some(8)).size(), 0);
-    assert_eq!(cache.take_timing(pk, None).size(), 0);
-    assert_eq!(cache.take_timing(pk, Some(7)).size(), size);
-    assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
+    let retry = cache.prior(pk, Some(7), &later_key, &Key::start(), true);
+    assert!(matches!(retry.rows.processes, PriorProcesses::Unknown));
+    assert!(retry.span.is_none() && retry.rows.last_message.is_none() && !retry.appended);
+    assert!(Arc::ptr_eq(&retry.rows.prefix.unwrap(), &prefix));
+    assert_eq!(retry.timing.size(), size);
+    assert_eq!(cache.bytes, cache.states[&pk].size());
+    assert_eq!(
+        cache
+            .prior(pk, Some(7), &later_key, &Key::start(), true)
+            .timing
+            .size(),
+        0
+    );
     // A delayed completion cannot validate the next candidate.
     let later = cache.put(
         pk,
@@ -188,11 +196,29 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
         None,
         bound.clone(),
     );
-    assert!(cache.process_bound(pk, Some(8)).is_none());
+    let processes = |cache: &mut EndStates, commit, after: &Key| {
+        cache
+            .prior(pk, Some(commit), &Key::past_every_row(), after, false)
+            .rows
+            .processes
+    };
+    assert!(matches!(
+        processes(&mut cache, 8, &bound),
+        PriorProcesses::Unknown
+    ));
     cache.retry(pk, next, 8, 0, true);
-    assert_eq!(cache.process_bound(pk, Some(8)), Some(&bound));
+    assert!(
+        matches!(processes(&mut cache, 8, &bound), PriorProcesses::Through(key) if key == bound)
+    );
+    assert!(matches!(
+        processes(&mut cache, 8, &Key::start()),
+        PriorProcesses::Unknown
+    ));
     assert!(cache.published(pk, Some(8)).is_none());
-    assert!(cache.process_bound(pk, Some(9)).is_none());
+    assert!(matches!(
+        processes(&mut cache, 9, &bound),
+        PriorProcesses::Unknown
+    ));
 }
 
 #[test]
@@ -342,10 +368,32 @@ enum EndStateVersion {
     },
 }
 
-impl EndStateVersion {
-    fn covers_inputs(&self, commit: Option<i64>) -> bool {
-        matches!(self, Self::Published(n) | Self::Retry { commit: n, .. } if Some(*n) == commit)
-    }
+/// Evidence for a single fold, cut at its first dirty key. No lock is
+/// needed while ending the folds, even if another run evicts the entry.
+#[derive(Default)]
+struct Prior {
+    rows: PriorRows,
+    appended: bool,
+    span: Option<Arc<crate::measure::time::Timing>>,
+    timing: ReplayData,
+}
+
+/// What remains applicable after the folds consume the timing inputs.
+#[derive(Default)]
+struct PriorRows {
+    last_message: Option<Vec<u8>>,
+    prefix: Option<Arc<MessagePrefix>>,
+    processes: PriorProcesses,
+}
+
+#[derive(Default)]
+enum PriorProcesses {
+    #[default]
+    Unknown,
+    /// No process rows after the checkpoint. Keep the tighter bound.
+    Through(Key),
+    /// The checkpoint precedes unchanged lines already published.
+    Replayed,
 }
 
 impl EndStates {
@@ -357,53 +405,57 @@ impl EndStates {
         Some(saved)
     }
 
-    // A rejected fold never changed the process rows. If none followed
-    // its restart key, the candidate bound still covers the old rows:
-    // any new line could only have advanced that bound. Otherwise the
-    // candidate may have withdrawn a later opening or ending.
-    fn process_bound(&self, pk: i64, commit: Option<i64>) -> Option<&Key> {
-        let saved = self.states.get(&pk)?;
-        match saved.version {
-            EndStateVersion::Published(n)
-            | EndStateVersion::Retry {
-                commit: n,
-                processes_intact: true,
-                ..
-            } if Some(n) == commit => Some(&saved.process_bound),
-            _ => None,
-        }
-    }
-
-    // A rejected fold cannot attest to any published output. Its command
-    // and price groups depend only on message inputs through their cut.
-    // The pending mark still covers every later edit, including on retry.
-    fn message_prefix(
-        &self,
+    /// Decide what this publication proves before moving any timing inputs.
+    /// A retry can supply verified inputs, never the rejected fold's totals.
+    fn prior(
+        &mut self,
         pk: i64,
         commit: Option<i64>,
         from: &Key,
-    ) -> Option<Arc<MessagePrefix>> {
-        let saved = self.states.get(&pk)?;
-        let prefix = saved.prefix.as_ref()?;
-        (saved.version.covers_inputs(commit) && prefix.precedes(from.order()))
-            .then(|| Arc::clone(prefix))
-    }
-
-    // Move the previous bytes into the replay. A competing fold or a
-    // cancelled replay can only lose reuse, never change the answer.
-    fn take_timing(&mut self, session_pk: i64, commit: Option<i64>) -> ReplayData {
-        let Some(saved) = self.states.get_mut(&session_pk) else {
-            return ReplayData::default();
+        after: &Key,
+        take_timing: bool,
+    ) -> Prior {
+        let Some(saved) = self.states.get_mut(&pk) else {
+            return Prior::default();
         };
-        if !saved.version.covers_inputs(commit) {
-            return ReplayData::default();
+        let retry = match saved.version {
+            EndStateVersion::Published(n) if Some(n) == commit => None,
+            EndStateVersion::Retry {
+                commit: n,
+                unchanged,
+                processes_intact,
+            } if Some(n) == commit => Some((unchanged, processes_intact)),
+            _ => return Prior::default(),
+        };
+        let mut prior = Prior::default();
+        if retry.is_none() {
+            prior.rows.last_message = saved.messages_before(from).map(<[u8]>::to_vec);
+            prior.appended = saved.states.last().is_some_and(|end| &end.after == after);
+            prior.span = saved.timing.span();
         }
-        self.bytes -= saved.timing.size();
-        let mut timing = std::mem::take(&mut saved.timing);
-        if let EndStateVersion::Retry { unchanged, .. } = saved.version {
-            timing.keep_verified(unchanged);
+        // A rejected write leaves the old process rows in place. Its
+        // bound still covers them only if no old lines could be withdrawn.
+        let bound = &saved.process_bound;
+        if bound <= after && retry.is_none_or(|(_, intact)| intact) {
+            prior.rows.processes = PriorProcesses::Through(bound.clone());
+        } else if retry.is_none() && bound < from {
+            prior.rows.processes = PriorProcesses::Replayed;
         }
-        timing
+        // Command and price groups depend only on message inputs through
+        // their strict cut, also on retry. Ties belong to the dirty suffix.
+        prior.rows.prefix = saved
+            .prefix
+            .as_ref()
+            .filter(|p| p.precedes(from.order()))
+            .cloned();
+        if take_timing {
+            self.bytes -= saved.timing.size();
+            prior.timing = std::mem::take(&mut saved.timing);
+            if let Some((unchanged, _)) = retry {
+                prior.timing.keep_verified(unchanged);
+            }
+        }
+        prior
     }
 
     /// Candidates share the cache bound with published states. Other folds
@@ -1189,35 +1241,27 @@ impl OrderedSummaryDriver<'_> {
                 // As with stored states: intervals written whole replace
                 // those of the states before the row that asked for it.
                 let whole_from = states.span.whole_from();
-                {
-                    let mut cache = polylogue_model::LockExt::locked(end_states);
-                    // A retry can reuse immutable inputs, never the totals
-                    // its rejected write proposed. Take this before moving
-                    // the replay data out of the published end.
-                    let published = cache.published(session_pk, resume_at);
-                    output.previous_span = published.and_then(|s| s.timing.span());
-                    if whole_from.is_some() {
-                        // A stored checkpoint cannot prove membership. A
-                        // matching publication proves it only through the
-                        // chosen state. Replace everything that followed it.
-                        let messages_intact =
-                            published.and_then(|s| s.messages_before(from)).is_some();
-                        let appended = published
-                            .and_then(|saved| saved.states.last())
-                            .is_some_and(|end| end.after == after);
-                        let mut timing = cache.take_timing(session_pk, resume_at);
-                        // An untimed tail can force the same rewind on every
-                        // append. Rows revisited before the dirty key cannot
-                        // change the published timing. Check both cuts for
-                        // messages and clocks, including withdrawn ones.
-                        cx.timing_unchanged = !timing_changed
-                            && (appended || (messages_intact && timing.clocks_before(from)));
-                        if !appended && !messages_intact {
-                            timing.messages.before(from);
-                        }
-                        timing.resume(&after, clocks);
-                        *cx.timing.borrow_mut() = Some(timing);
+                let prior = polylogue_model::LockExt::locked(end_states).prior(
+                    session_pk,
+                    resume_at,
+                    from,
+                    &after,
+                    whole_from.is_some(),
+                );
+                output.previous_span = prior.span;
+                if whole_from.is_some() {
+                    let mut timing = prior.timing;
+                    // Revisited rows before the dirty key cannot change
+                    // published timing. Check both kinds of membership,
+                    // including clocks removed by this change.
+                    let messages_intact = prior.rows.last_message.is_some();
+                    cx.timing_unchanged = !timing_changed
+                        && (prior.appended || (messages_intact && timing.clocks_before(from)));
+                    if !prior.appended && !messages_intact {
+                        timing.messages.before(from);
                     }
+                    timing.resume(&after, clocks);
+                    *cx.timing.get_mut() = Some(timing);
                 }
                 let candidates = open
                     .into_iter()
@@ -1230,14 +1274,19 @@ impl OrderedSummaryDriver<'_> {
                     }])
                     .filter(|state| whole_from.is_none_or(|from| state.after >= *from))
                     .collect();
-                end = Some((end_states, candidates));
+                end = Some((end_states, candidates, prior.rows));
             }
         }
         states.each(&mut End {
             cx: &cx,
             out: &mut output,
         })?;
-        let (end, messages, processes_intact) = if let Some((cache, candidates)) = end {
+        let (end, messages, processes_intact) = if let Some((cache, candidates, rows)) = end {
+            let PriorRows {
+                last_message: prior,
+                mut prefix,
+                processes,
+            } = rows;
             // Changes to a message, including withdrawal or a duplicate
             // mark, reach its old key. Only a strictly later change can
             // leave the entire published prefix alone. The bound belongs
@@ -1250,24 +1299,12 @@ impl OrderedSummaryDriver<'_> {
                 )?
                 .query_row([session_pk], |row| row.get::<_, Vec<u8>>(0))
                 .optional()?;
-            let locked = polylogue_model::LockExt::locked(cache);
-            let saved = locked.published(session_pk, resume_at);
-            let prior = saved.and_then(|saved| saved.messages_before(from));
-            let bound = locked.process_bound(session_pk, resume_at);
-            // The chosen checkpoint can precede unchanged process events.
-            // Only a publication certifies that these lines were applied.
-            // A retry can carry an upper bound but not that guarantee.
-            let replayed = saved.is_some() && bound.is_some_and(|key| &after < key && key < from);
-            let processes_intact = replayed || bound.is_some_and(|key| key <= &after);
-            // Keep a tighter upper bound across successive rewinds that
-            // emit no process lines. A new line is necessarily after it.
-            let process_bound = output
-                .live
-                .process_bound(bound.map_or(&after, |key| std::cmp::min(key, &after)));
-            let mut prefix = locked.message_prefix(session_pk, resume_at, from);
-            let prior = prior.map(<[u8]>::to_vec);
-            drop(locked);
-            if replayed {
+            let process_bound = output.live.process_bound(match &processes {
+                PriorProcesses::Through(bound) => bound,
+                _ => &after,
+            });
+            let processes_intact = !matches!(processes, PriorProcesses::Unknown);
+            if matches!(processes, PriorProcesses::Replayed) {
                 output.live.skip_published_processes(from);
             }
             let messages = match (prior, last_message.as_ref()) {

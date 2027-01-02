@@ -151,6 +151,21 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 - **Pager:** on a terminal, output longer than the screen goes to `$PAGER` (default `less -FRX`). The first page is written as soon as it arrives, later pages are requested only as the pager consumes earlier ones, and quitting the pager stops the reading.
 - **Archived text:** C0 and C1 control characters other than tab and newline, and bidirectional overrides, are shown escaped (`\x1b` for a control, `\u{202e}` for a bidirectional override) in every terminal output, the picker preview included. This protects the terminal and alters no stored text.
 
+### Conversation results
+
+Home, the picker and session listings use the conversation title, last
+recorded message date and repository or provider. Search adds the matching
+passage. On a terminal the original `@N` still selects the same result after a
+priority change. A pipe carries the full reference. Use `--json` for exact
+timestamps, scores and projected cells, or `--fields` for a custom table.
+
+In the reader the title opens the session. A passage opens its recorded
+message with context and focuses the matching block or message. Back returns
+to the originating results. Session details holds the exact reference,
+start time, directory and score when available. Timing and provenance remain
+expandable in the reading. An empty built-in waiting or running queue needs
+no broader search. Use `--why` for its condition counts.
+
 ## Help
 
 For a step, `polylogue read --help`, `polylogue --help read` and `polylogue help read` agree. A literal argument such as `note -- --help` stays text. For a command, `polylogue status --help` and `polylogue help status` show the same local topic, including examples. For a nested command use `polylogue dev schema infer -h` or `polylogue help "dev schema infer"`.

@@ -34,6 +34,10 @@ fn picker_shows_recorded_activity_for_untitled_sessions() {
                               "last_event_at":"2026-10-12T10:00:00Z"}));
     assert_eq!(row.description, "Last active 2026-10-07T10:00:00Z");
     assert_eq!(row.reference, "session:codex:activity");
+    let named =
+        candidate(json!({"repo":"morrow","origin":"codex","last_active":"2026-10-07T10:00:00Z"}));
+    assert_eq!(named.description, "2026-10-07 · morrow · codex");
+    assert_eq!(named.repository, "morrow");
     assert_eq!(
         candidate(json!({"last_active":null})).description,
         "Last activity unknown"

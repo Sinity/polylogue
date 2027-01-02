@@ -92,8 +92,8 @@ struct SelectionSql<'s> {
     /// built once the rows are complete.
     similar: Option<(SemanticMatch, Unit)>,
     ranking: Option<Ranking>,
-    /// The ranked prose hits alone are the selected messages.
-    counted_by_hits: bool,
+    /// A complete count from prose hits or verified call candidates.
+    counted_by_hits: Option<String>,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
 }
@@ -111,44 +111,33 @@ struct Population {
 /// A plain command or path count needs no message body or session
 /// columns. Only a marked session can hide the message owning the call.
 /// Stream a single trigram cursor: each rowid occurs at most once.
-fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option<String> {
-    use polylogue_query::fields::FieldId;
+fn count_call_matches(
+    t: &str,
+    applied: &[(units::DefaultId, String)],
+    conjuncts: &[&Filter],
+    postings: &[String],
+    matches: &str,
+) -> Option<String> {
+    use polylogue_query::fields::FieldId::{ToolCallsCommand, ToolCallsPath};
     use units::DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
-    if selection.unit != Unit::ToolCalls || parts.measured {
+    // Even a second conjunct without postings can need other joins.
+    let ([Filter::Field(field)], [named]) = (conjuncts, postings) else {
+        return None;
+    };
+    if !matches!(field.field, ToolCallsCommand | ToolCallsPath) {
         return None;
     }
-    let Access::Calls(postings) = &parts.access else {
+    // The branch shortcut proves exactly the two message defaults. Keep
+    // lifted or additional defaults on the ordinary joined relation.
+    let required = [NotDuplicate, OnActivePath, CountedCalls, Visible];
+    if applied.len() != required.len()
+        || !required
+            .iter()
+            .all(|id| applied.iter().any(|(key, _)| key == id))
+    {
         return None;
-    };
-    let [named] = postings.as_slice() else {
-        return None;
-    };
-    let filters = selection.conjuncts();
-    let [
-        Filter::Field(FieldTest {
-            field: FieldId::ToolCallsCommand | FieldId::ToolCallsPath,
-            test: Test::Special(_),
-            ..
-        }),
-    ] = filters.as_slice()
-    else {
-        return None;
-    };
-    let [
-        (NotDuplicate, _),
-        (OnActivePath, _),
-        (CountedCalls, action),
-        (Visible, _),
-    ] = parts.applied.as_slice()
-    else {
-        return None;
-    };
-    // A method restriction, a selection within another set or any
-    // further condition needs its own joins.
-    let [_, _, _, _, matches] = parts.where_sql.as_slice() else {
-        return None;
-    };
-    let t = &parts.scope.a.t;
+    }
+    let (_, action) = applied.iter().find(|(id, _)| *id == CountedCalls)?;
     let session = format!("{t}.session_pk");
     let visible = fields::visible_session_key(&session);
     let unmarked = crate::session_sql::unmarked(&session);
@@ -224,7 +213,7 @@ impl<'a> Compiler<'a> {
             use polylogue_model::Reference;
             let scope = &parts.scope;
             let a = &scope.a;
-            parts.counted_by_hits = false;
+            parts.counted_by_hits = None;
             match (scope.unit, seed) {
                 (Unit::Sessions, Reference::Session(id)) => {
                     let id = self.bind(SqlValue::Text(id.to_string()));
@@ -362,15 +351,14 @@ impl<'a> Compiler<'a> {
                 (id, sql)
             })
             .collect();
-        let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
-        if let Methods::Condition(target) = self.methods {
-            where_sql.push(custom_fields::method_scope(self, &scope, target)?);
-        }
-        let defaults_only = where_sql.clone();
-        if let Some(input) = &purpose.within {
+        let method = match self.methods {
+            Methods::Condition(target) => Some(custom_fields::method_scope(self, &scope, target)?),
+            _ => None,
+        };
+        let within = purpose.within.as_ref().map(|input| {
             let key = scope.a.expand(units::spec(scope.unit).key);
-            where_sql.push(format!("{key} IN (SELECT _pk FROM ({input}))"));
-        }
+            format!("{key} IN (SELECT _pk FROM ({input}))")
+        });
         let top_level = ranking::TopLevel {
             index: selection.search.rank,
             plans: purpose.answer && !measured && similar.is_none(),
@@ -393,9 +381,10 @@ impl<'a> Compiler<'a> {
                 && conjuncts.iter().all(|other| matches!(other, Filter::Field(f)
                     if f.field == field.field && f.test == field.test)))
         });
-        if let Some(filter) = origin.or(selection.filter.as_ref()) {
-            where_sql.push(self.lower(filter, &scope, cx)?);
-        }
+        let predicate = origin
+            .or(selection.filter.as_ref())
+            .map(|filter| self.lower(filter, &scope, cx))
+            .transpose()?;
         let grouped_calls = self.grouped_calls(selection, measured)?;
         self.snippet_terms.extend(selection.search.terms.clone());
         if self.explains {
@@ -418,19 +407,36 @@ impl<'a> Compiler<'a> {
         }
         let postings = top_level.call_postings.into_inner();
         let mut ranking = top_level.ranking.into_inner();
+        // A hit-only plan must account for the entire selection. The
+        // lowered predicate below is also the one tested by rows and members.
+        let unscoped = method.is_none() && within.is_none();
         let counted_by_hits = match &mut ranking {
-            Some(text) if alternates.is_none() => {
-                let only_these = where_sql.len() == applied.len() + 1;
-                self.narrow_prose(
+            Some(text) if alternates.is_none() => self
+                .narrow_prose(
                     selection,
                     text,
                     &applied,
-                    only_these,
+                    unscoped && predicate.is_some(),
                     LoweringContext::plain(measured),
                 )?
+                .then(|| {
+                    format!(
+                        "SELECT count(DISTINCT message), 0 FROM ({})",
+                        text.leg.hits(&text.leg.shown, false, None)
+                    )
+                }),
+            None if scope.unit == Unit::ToolCalls && !measured && unscoped => {
+                predicate.as_deref().and_then(|exact| {
+                    count_call_matches(&scope.a.t, &applied, &conjuncts, &postings, exact)
+                })
             }
-            _ => false,
+            _ => None,
         };
+        let mut defaults_only: Vec<_> = applied.iter().map(|(_, sql)| sql.clone()).collect();
+        defaults_only.extend(method);
+        let mut where_sql = defaults_only.clone();
+        where_sql.extend(within);
+        where_sql.extend(predicate);
         let ranking = ranking.map(Ranking::Text);
         Ok(SelectionSql {
             origin_only: origin.is_some(),
@@ -671,7 +677,6 @@ impl<'a> Compiler<'a> {
             }
             None => None,
         };
-        let scope = &parts.scope;
         let count_relation = rows_answer.then(|| {
             let ctes = &self.ctes[..population_ctes];
             let ctes = match &parts.ranking {
@@ -685,23 +690,21 @@ impl<'a> Compiler<'a> {
             };
             Population {
                 ctes,
-                from: self.grouped_from(scope, None, &parts.grouped_calls),
+                from: self.grouped_from(&parts.scope, None, &parts.grouped_calls),
                 condition: if parts.ranking.is_none() && similarity.is_none() {
                     parts.whole_condition()
                 } else {
                     and_all(&parts.where_sql)
                 },
-                counted_by_hits: match &parts.ranking {
-                    Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
-                        "SELECT count(DISTINCT message), 0 FROM ({})",
-                        text.leg.hits(&text.leg.shown, false, None)
-                    )),
-                    None if similarity.is_none() => count_call_matches(selection, parts),
-                    _ => None,
+                counted_by_hits: if similarity.is_none() {
+                    parts.counted_by_hits.take()
+                } else {
+                    None
                 },
                 similarity: similarity.as_ref().map(|near| near.member_score.clone()),
             }
         });
+        let scope = &parts.scope;
         parts.ranking = match (parts.ranking.take(), similarity) {
             (Some(text), Some(similarity)) => Some(self.fuse_text_and_near(
                 scope,

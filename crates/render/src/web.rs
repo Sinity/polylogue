@@ -93,7 +93,14 @@ impl Page {
         frame.inspector = self.inspector.clone();
         crate::terminal::escape(
             &frame
-                .render(&self.body, &|body: &Markup| html! { (body) details { summary { "Run locally" } "Replace " code { "--corpus CHOOSE" } " with " code { "--corpus NAME" } " or " code { "--archive PATH" } " for this archive. Use the same connection for MCP." } script type="module" src="/assets/reader.js" {} })
+                .render(&self.body, &|body: &Markup| html! {
+                    nav aria-label="Saved work" {
+                        a href="/search?q=saved" { "Saved searches" } " · "
+                        a href="/search?q=results" { "Snapshots" } " · "
+                        a href="/search?q=annotations" { "Notes" } " · "
+                        a href="/search?q=pages" { "Pages" }
+                    }
+                    (body) details { summary { "Run locally" } "Replace " code { "--corpus CHOOSE" } " with " code { "--corpus NAME" } " or " code { "--archive PATH" } " for this archive. Use the same connection for MCP." } script type="module" src="/assets/reader.js" {} })
                 .into_string(),
         )
     }

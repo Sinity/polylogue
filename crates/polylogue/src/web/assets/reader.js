@@ -1,3 +1,19 @@
+// Fragment navigation leaves the originating search and its exact page in
+// browser history. Match recorded identities only, never archived text.
+function focusPassage() {
+  const identity = new URLSearchParams(location.hash.slice(1)).get("focus");
+  document.querySelector(".read-item[data-match]")?.removeAttribute("data-match");
+  if (!identity) return;
+  const items = document.querySelectorAll(".read-item[data-reference]");
+  const matched = [...items].find(item => item.dataset.reference === identity);
+  if (!matched) return;
+  matched.setAttribute("data-match", "");
+  matched.focus({preventScroll:true});
+  matched.scrollIntoView({block:"center"});
+}
+focusPassage();
+window.addEventListener("hashchange", focusPassage);
+
 // Only the daemon renders archive data. A sign-in redirect or JSON response
 // must never replace a panel with an unrelated page.
 async function fragment(name) {
