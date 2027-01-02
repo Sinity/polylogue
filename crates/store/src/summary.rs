@@ -1259,25 +1259,35 @@ impl Applied {
         &self,
         write: Write,
     ) -> Option<impl FnOnce(&mut ordered::EndStates) + use<>> {
+        use ordered::EndStateVersion::{Candidate, Published, Retry};
         let states: Vec<_> = write
             .sessions
             .into_iter()
             .zip(&self.accepted)
             .filter_map(|(session, &accepted)| {
-                let folded = session.folded?;
-                let candidate = folded.end?;
-                let (commit, retry) = if accepted {
-                    (self.commit?, None)
+                let Some(folded) = session.folded else {
+                    // A final write with no ordered work proved the rows unchanged.
+                    // The new commit fences stale writers, but the same published
+                    // end still describes those rows. Never advance a normalization
+                    // step, a deleted session or an unpublished candidate.
+                    if !accepted || !write.finish || session.token.changed.is_none() {
+                        return None;
+                    }
+                    return Some((
+                        session.pk,
+                        Published(session.token.summary?),
+                        Published(self.commit?),
+                    ));
+                };
+                let expected = Candidate(folded.end?);
+                let next = if accepted {
+                    Published(self.commit?)
                 } else {
-                    // The claim covers the commit. Rejection leaves the
-                    // pending key no later than every intervening change
-                    // (including when keep_before_recent advances it).
-                    // A new summary commit ends this proof.
-                    // A replay compared this prefix with stored rows.
-                    // keep_before_recent may still write streaming rows
-                    // or resolve earlier links. Never carry their pages.
+                    // A rejected fold can reuse inputs through the still-pending
+                    // change. Streaming rows or resolved links may have changed
+                    // even the pages compared with stored intervals.
                     let out = &session.output;
-                    let verified = match &out.whole_intervals {
+                    let unchanged = match &out.whole_intervals {
                         Some((_, first, _))
                             if out.intervals.is_empty() && out.check_links.is_empty() =>
                         {
@@ -1285,24 +1295,21 @@ impl Applied {
                         }
                         _ => 0,
                     };
-                    (
-                        session.token.summary?,
-                        Some((verified, !folded.replace_processes)),
-                    )
+                    Retry {
+                        commit: session.token.summary?,
+                        unchanged,
+                        processes_intact: !folded.replace_processes,
+                    }
                 };
-                Some((session.pk, candidate, commit, retry))
+                Some((session.pk, expected, next))
             })
             .collect();
         if states.is_empty() {
             return None;
         }
         Some(move |cache: &mut ordered::EndStates| {
-            for (pk, candidate, commit, retry) in states {
-                if let Some((verified, intact)) = retry {
-                    cache.retry(pk, candidate, commit, verified, intact);
-                } else {
-                    cache.publish(pk, candidate, commit);
-                }
+            for (pk, expected, next) in states {
+                cache.settle(pk, expected, next);
             }
         })
     }
