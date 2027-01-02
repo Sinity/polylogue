@@ -58,7 +58,17 @@ fn words(text: &str) -> Option<String> {
     let mut pending = vec![&condition];
     while let Some(term) = pending.pop() {
         match &term.kind {
-            ConditionKind::And { conditions } => pending.extend(conditions),
+            ConditionKind::And { conditions } => {
+                // Implicit adjacent terms and explicit AND have the same AST.
+                // Only whitespace between the parser's terms is a plain search.
+                if conditions.windows(2).any(|pair| {
+                    text.get(pair[0].span.end..pair[1].span.start)
+                        .is_none_or(|between| !between.trim().is_empty())
+                }) {
+                    return None;
+                }
+                pending.extend(conditions);
+            }
             ConditionKind::Text {
                 mode: TextMode::Word,
                 ..
@@ -105,10 +115,16 @@ pub(super) fn find(
                 },
             )
         };
-        // Leave most of the request for content, even on an archive where
-        // a selective annotation or title lookup has to scan its relation.
-        let found = match limit.remaining() {
-            Some(left) => limit.until(Instant::now() + left / 8, read)?,
+        // Each preview gets at most a third of the remaining first-page
+        // budget. Under a caller deadline reserve most of it for content.
+        let now = Instant::now();
+        let budget = limit
+            .optional_until()
+            .map(|end| end.saturating_duration_since(now) / 3);
+        let deadline = limit.remaining().map(|left| left / 8);
+        let found = match budget.into_iter().chain(deadline).min() {
+            Some(left) if left.is_zero() => None,
+            Some(left) => limit.until(now + left, read)?,
             None => Some(read()?),
         };
         let Some(found) = found else {

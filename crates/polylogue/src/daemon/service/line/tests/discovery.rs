@@ -54,6 +54,7 @@ fn discovery_opens_each_morrow_title_without_changing_content_rows() {
     for selection in [
         "sessions where title:\"Date parsing\"",
         "Date parsing | count",
+        "Date AND parsing",
         "sessions",
         "recent",
     ] {
@@ -177,5 +178,49 @@ fn discovery_distinguishes_decisions_and_never_targets_them_by_search() {
     .unwrap();
     assert!(
         matches!(answer.outcome,command_surface::Outcome::Degraded{value:LineAnswer::Discovery(ref found),..} if found.authored.len()==2 && found.content.is_none())
+    );
+}
+
+#[test]
+fn discovery_promotes_only_the_display_and_keeps_content_without_previews() {
+    let d = two_sessions();
+    let plain = "first prompt";
+    let answer = cli(&d, &[plain]);
+    let LineAnswer::Discovery(found) = crate::cli::run_line::decoded(&answer).unwrap() else {
+        panic!("{answer:?}");
+    };
+    let shown = crate::print::discovery(
+        &found,
+        crate::print::DiscoveryView::Cli {
+            width: Some(80),
+            style: command_surface::TextStyle::Plain,
+        },
+    );
+    assert_eq!(shown.matches("@1").count(), 1, "{shown}");
+    assert_eq!(
+        shown.matches("Exact title and content").count(),
+        1,
+        "{shown}"
+    );
+    let expected = json!(["session:claude-code:s1"]);
+    assert_eq!(
+        answer.value().unwrap()["reply"]["content"]["references"],
+        expected
+    );
+
+    let limit = ReadLimit::new(
+        crate::daemon::execution::default_read_deadline(),
+        Default::default(),
+    )
+    .with_optional_until(std::time::Instant::now());
+    let partial = Call::new("rows", json!({"selection":plain}))
+        .within(&limit)
+        .channel(Via::Cli)
+        .answer(&d.daemon);
+    let shown = &partial.value().unwrap()["reply"];
+    assert_eq!(shown["content"]["references"], expected);
+    assert_eq!(
+        shown["missing"],
+        json!(["titles timed out", "annotations timed out"])
     );
 }
