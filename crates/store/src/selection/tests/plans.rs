@@ -574,6 +574,7 @@ fn pending_outcome_matches_open_live_call() {
         let reader = pool.reader().unwrap();
         for query in [
             "tool_calls | group by tool | count",
+            "tool_calls | group by outcome | count",
             "tool_calls where outcome:error | group by tool | count",
             "tool_calls where tool:Bash since:1d | count",
         ] {

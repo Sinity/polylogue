@@ -243,22 +243,38 @@ impl Compiler<'_> {
         };
         // A live call changes unknown to pending. Neither is an error, and
         // both count once toward the tool. Only outcome keys need that split.
-        let (live, closed, outcome) = if counting.groups_outcomes {
+        // A hook opening a call also sets last_at in the same live fold.
+        // Seek that ID once per live session. Duplicate IDs make the whole
+        // session ineligible, without multiplying its rows in the fallback.
+        let (pending, closed, live, outcome) = if counting.groups_outcomes {
+            let aliases = fields::Aliases::plain();
             (
-                format!(", {s}.live_facts"),
-                format!(" AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL"),
-                fields::Aliases::plain().expand(fields::CALL_OUTCOME_VALUE),
+                format!(
+                    "pending AS MATERIALIZED (
+                    SELECT s.pk FROM session s CROSS JOIN tool_call t ON t.session_pk=s.pk
+                    WHERE s.live_last_at IS NOT NULL AND {}
+                ),",
+                    aliases.expand(fields::OPEN_CALL)
+                ),
+                format!(" AND {s}.pk NOT IN (SELECT pk FROM pending)"),
+                "CROSS JOIN session live ON live.pk=s._session",
+                fields::Aliases {
+                    s: "live".into(),
+                    ..aliases
+                }
+                .expand(fields::CALL_OUTCOME_VALUE),
             )
         } else {
             (
                 String::new(),
                 String::new(),
+                "",
                 "nullif(t.outcome,'unknown')".into(),
             )
         };
         let sql = format!(
-            "WITH shown AS MATERIALIZED (
-                SELECT {s}.pk AS _session, {s}.tool_counts AS counts{live},
+            "WITH {pending} shown AS MATERIALIZED (
+                SELECT {s}.pk AS _session, {s}.tool_counts AS counts,
                        ({current}{closed}) AS ready,
                        {ended} AS ended
                 FROM session {s} WHERE {where_shown}
@@ -272,7 +288,7 @@ impl Compiler<'_> {
              ), {coverage} calls AS (
                 {totals}
                 SELECT s._session, t.tool, {outcome} AS outcome, 1 AS _count
-                FROM shown s CROSS JOIN tool_call t ON t.session_pk=s._session
+                FROM shown s {live} CROSS JOIN tool_call t ON t.session_pk=s._session
                 CROSS JOIN block b ON b.pk=t.call_block_pk CROSS JOIN message m ON m.pk=b.message_pk
                 WHERE ({individual}) AND {tool} AND {time} AND {own} AND {counted}
              ) SELECT * FROM calls{restrict}",
