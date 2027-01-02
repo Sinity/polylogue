@@ -582,6 +582,10 @@ fn pending_outcome_matches_open_live_call() {
             let steps = plan(&reader, &program.statements.selected);
             if query.contains("by outcome") {
                 assert!(
+                    steps.iter().any(|d| d.contains("session_open_call")),
+                    "{steps:#?}"
+                );
+                assert!(
                     steps
                         .iter()
                         .any(|d| d.contains("tool_call_pairing") && d.contains("call_id=")),
@@ -663,9 +667,14 @@ fn pending_outcome_matches_open_live_call() {
     options.page_size = Some(10);
     options.fields.clear();
     let groups = crate::query::compile("tool_calls | group by outcome | count", &options).unwrap();
-    for (open, expected) in [("test:open-call", 2), ("test:done-call", 0), ("missing", 0)] {
+    for (open, expected) in [
+        (Some("test:open-call"), 2),
+        (Some("test:done-call"), 0),
+        (Some("missing"), 0),
+        (None, 0),
+    ] {
         db.execute(
-            "UPDATE session SET live_facts=json_set(live_facts,'$.open_call.call_id',?1)",
+            "UPDATE session SET live_last_at=NULL, live_facts=json_set(live_facts,'$.open_call.call_id',?1)",
             [open],
         )
         .unwrap();
