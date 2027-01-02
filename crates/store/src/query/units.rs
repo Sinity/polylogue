@@ -603,6 +603,17 @@ fn maybe_session_visible(a: &Aliases) -> String {
     format!("({s}.pk IS NULL OR NOT {})", fields::hidden(&a.s), s = a.s)
 }
 
+/// Both grouped counts and direct posting counts require the default
+/// message and action predicates. Only grouped counts also handle hidden sessions.
+pub(super) fn call_visibility(defaults: &[DefaultId]) -> Option<bool> {
+    use DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
+    let visible = defaults.contains(&Visible);
+    let required = [NotDuplicate, OnActivePath, CountedCalls];
+    (defaults.len() == required.len() + usize::from(visible)
+        && required.iter().all(|id| defaults.contains(id)))
+    .then_some(visible)
+}
+
 fn counts_as_action(a: &Aliases) -> String {
     fields::counts_as_action(&a.t)
 }

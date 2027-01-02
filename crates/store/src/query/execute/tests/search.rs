@@ -2732,11 +2732,17 @@ fn command_counts_obey_message_marks_hidden_sessions_and_scopes() {
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let mut opts = options_for_search();
-    opts.fields = vec!["command".into()];
-    opts.page_size = Some(2);
     // Reordering a complete set of defaults neither changes the count
     // nor forces the joined fallback. Lifting visibility does change it.
     use crate::query::compile::{Methods, lower_bound, lower_with_methods};
+    let aggregate = polylogue_query::compile("tool_calls | count", &opts).unwrap();
+    let mut group = aggregate.bound(&opts).unwrap();
+    let original = lower_bound(&aggregate, Some(&group), &opts).unwrap();
+    group.selection.as_mut().unwrap().defaults.plain.reverse();
+    let reversed = lower_bound(&aggregate, Some(&group), &opts).unwrap();
+    assert_eq!(original.statements.selected, reversed.statements.selected);
+    opts.fields = vec!["command".into()];
+    opts.page_size = Some(2);
     let plan = polylogue_query::compile(r#"tool_calls where command:"git status""#, &opts).unwrap();
     let mut bound = plan.bound(&opts).unwrap();
     let direct = lower_bound(&plan, Some(&bound), &opts).unwrap();

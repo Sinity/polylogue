@@ -113,13 +113,12 @@ struct Population {
 /// Stream a single trigram cursor: each rowid occurs at most once.
 fn count_call_matches(
     t: &str,
-    applied: &[(units::DefaultId, String)],
+    defaults: &[units::DefaultId],
     conjuncts: &[&Filter],
     postings: &[String],
     matches: &str,
 ) -> Option<String> {
     use polylogue_query::fields::FieldId::{ToolCallsCommand, ToolCallsPath};
-    use units::DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
     // Even a second conjunct without postings can need other joins.
     let ([Filter::Field(field)], [named]) = (conjuncts, postings) else {
         return None;
@@ -129,15 +128,10 @@ fn count_call_matches(
     }
     // The branch shortcut proves exactly the two message defaults. Keep
     // lifted or additional defaults on the ordinary joined relation.
-    let required = [NotDuplicate, OnActivePath, CountedCalls, Visible];
-    if applied.len() != required.len()
-        || !required
-            .iter()
-            .all(|id| applied.iter().any(|(key, _)| key == id))
-    {
+    if !units::call_visibility(defaults)? {
         return None;
     }
-    let (_, action) = applied.iter().find(|(id, _)| *id == CountedCalls)?;
+    let action = fields::counts_as_action(t);
     let session = format!("{t}.session_pk");
     let visible = fields::visible_session_key(&session);
     let unmarked = crate::session_sql::unmarked(&session);
@@ -427,7 +421,13 @@ impl<'a> Compiler<'a> {
                 }),
             None if scope.unit == Unit::ToolCalls && !measured && unscoped => {
                 predicate.as_deref().and_then(|exact| {
-                    count_call_matches(&scope.a.t, &applied, &conjuncts, &postings, exact)
+                    count_call_matches(
+                        &scope.a.t,
+                        &selection.defaults.plain,
+                        &conjuncts,
+                        &postings,
+                        exact,
+                    )
                 })
             }
             _ => None,
