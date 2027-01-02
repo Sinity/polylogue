@@ -5,8 +5,8 @@
 //! already selected by a full timing replay, or group them here at the end.
 use super::ordered::{Context, MessageChange, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
+use crate::Result;
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
-use crate::{OptionExt as _, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -98,10 +98,13 @@ impl OrderedSummary for Counts {
 pub(super) const TOOL_COUNTS: Summary = Summary {
     name: "tool_counts",
     version: Version::Rules(1),
-    kind: Kind::AfterOrdered(|conn, pk, out, messages| {
+    kind: Kind::Messages(|conn, pk, out, messages| {
         // Pairing a result marks the call's message, even when the result
         // came from a background event. A new rule always requests Replay.
-        let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
+        let Some(counts) = out.counts.as_mut() else {
+            out.counts = Some(refresh_tools(conn, pk)?);
+            return Ok(());
+        };
         if matches!(messages, MessageChange::Unchanged) {
             counts.tool_counts = Calls::Keep;
             return Ok(());

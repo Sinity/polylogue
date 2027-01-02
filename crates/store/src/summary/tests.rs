@@ -76,7 +76,6 @@ fn one_write_refreshes_both_families_once_and_only_for_accepted_children() {
                 lineage: Some(lineage("new")),
                 ..Default::default()
             },
-            restart: None,
             folded: None,
             transcript: None,
         });
@@ -623,7 +622,7 @@ fn upgrade_tool_counts(unrelated: u32) -> u64 {
     let prepared = super::Prepared::at(&index, 1, super::Allowance::Shared(16), &versions)
         .unwrap()
         .unwrap();
-    assert!(prepared.tools_only);
+    assert!(!prepared.ordered);
     assert_eq!(prepared.kib, 1, "charge the one call, not the transcript");
     for invalidate in [
         "DELETE FROM transcript_state",
@@ -634,7 +633,7 @@ fn upgrade_tool_counts(unrelated: u32) -> u64 {
         let partial = super::Prepared::read(&index, 1, super::Allowance::Shared(16), &versions)
             .unwrap()
             .unwrap();
-        assert!(!partial.tools_only, "{invalidate}");
+        assert!(partial.ordered, "{invalidate}");
         index
             .execute_batch("ROLLBACK TO partial; RELEASE partial")
             .unwrap();
@@ -660,6 +659,71 @@ fn adding_tool_counts_skips_the_ordered_fold_and_reads_calls_until_publication()
         "tool-only upgrade, one call with 0 and 1,200 unrelated messages: {short} and {long} SQLite steps"
     );
     assert!(long <= short * 2, "{short} -> {long}");
+}
+
+#[test]
+fn message_rules_rebuild_missing_results_without_replaying_the_session() {
+    let mut w = WriterArchive::new();
+    let mut messages = bash("a", 1, 1000, "cargo test", false, "failed");
+    messages[0].usage.input = Some(41);
+    messages[0].usage.output = Some(7);
+    w.write("a", messages);
+    w.writer.stop();
+    let mut db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // Independently damage each *outdated* result. No ordered checkpoint
+    // remains from which the worker could recover it.
+    db.execute_batch(
+        "DELETE FROM summary_resume;
+         DELETE FROM session_tokens;
+         DELETE FROM session_triage;
+         UPDATE session SET tool_counts=NULL, error_count=0;
+         DELETE FROM summary_state WHERE name IN ('tool_counts','triage','tokens');
+         UPDATE meta SET value=json_remove(value,'$.tokens','$.triage','$.tool_counts')
+           WHERE key='summary_versions';",
+    )
+    .unwrap();
+    let before = super::rows_summarized();
+    assert_eq!(super::run(&mut db).unwrap(), 1);
+    assert_eq!(super::rows_summarized(), before);
+    assert_eq!(
+        one(&w, "SELECT input, output FROM session_tokens"),
+        json!({"input":41,"output":7})
+    );
+    assert_eq!(
+        one(
+            &w,
+            "SELECT failure_streak, unrecovered_failures FROM session_triage"
+        ),
+        json!({"failure_streak":1,"unrecovered_failures":1})
+    );
+    assert_eq!(
+        one(&w, "SELECT error_count, tool_counts FROM session"),
+        json!({"error_count":1,"tool_counts":"[[\"Bash\",\"error\",1]]"})
+    );
+    assert_eq!(super::run(&mut db).unwrap(), 0);
+}
+
+#[test]
+fn ancestry_alone_needs_no_transcript_but_a_concurrent_edit_does() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1000, "one"));
+    w.writer.stop();
+    let mut db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute_batch("DELETE FROM summary_resume; DELETE FROM session_lineage;")
+        .unwrap();
+    crate::lineage::mark_pending(&db, "claude-code:a").unwrap();
+    let before = super::rows_summarized();
+    assert_eq!(super::run(&mut db).unwrap(), 1);
+    assert_eq!(super::rows_summarized(), before);
+    assert_eq!(
+        one(&w, "SELECT root,depth FROM session_lineage"),
+        json!({"root":"claude-code:a","depth":0})
+    );
+    // A real mark without a row key can be mixed with a lineage change.
+    crate::lineage::mark_pending(&db, "claude-code:a").unwrap();
+    super::mark(&db, 1, &super::Key::past_every_row(), None).unwrap();
+    assert_eq!(super::run(&mut db).unwrap(), 1);
+    assert_eq!(super::rows_summarized(), before + 1);
 }
 
 /// A stale grouped-call result cannot clear an edit or expose the old
@@ -715,7 +779,7 @@ fn a_tool_counts_refresh_loses_to_a_concurrent_change() {
         .unwrap()
         .unwrap();
     assert_eq!(prepared.token.marked, 0);
-    assert!(!prepared.tools_only);
+    assert!(prepared.ordered);
     assert_eq!(super::run(&mut index).unwrap(), 1);
     assert!(current());
 }
@@ -2870,7 +2934,7 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
     let measure = |messages: &MessageChange, out: &mut super::Output| {
         crate::fixture::steps(&db, |_| {
             for rule in [counts::TOOL_COUNTS, triage::SUMMARY] {
-                let Kind::AfterOrdered(compute) = rule.kind else {
+                let Kind::Messages(compute) = rule.kind else {
                     unreachable!()
                 };
                 compute(&db, pk, out, messages).unwrap();
@@ -2968,7 +3032,7 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         let measure = |change| {
             let mut out = driver.resume(pk, &Key::start(), None, None).unwrap().output;
             let steps = |rule: super::Summary, out: &mut super::Output| {
-                let Kind::AfterOrdered(compute) = rule.kind else {
+                let Kind::Messages(compute) = rule.kind else {
                     unreachable!()
                 };
                 crate::fixture::steps(&db, |_| compute(&db, pk, out, &change).unwrap()).1

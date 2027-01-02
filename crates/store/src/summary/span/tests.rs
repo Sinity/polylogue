@@ -398,7 +398,7 @@ fn compare_call_groups(
         counts: Some(projection),
         ..Output::default()
     };
-    let Kind::AfterOrdered(compute) = counts::TOOL_COUNTS.kind else {
+    let Kind::Messages(compute) = counts::TOOL_COUNTS.kind else {
         unreachable!()
     };
     let (_, reused) = crate::fixture::steps(db, |_| {

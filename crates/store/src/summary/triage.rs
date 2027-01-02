@@ -55,7 +55,7 @@ impl Append {
 pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
-    kind: Kind::AfterOrdered(|conn, pk, out, messages| {
+    kind: Kind::Messages(|conn, pk, out, messages| {
         if out.triage.is_none() {
             out.triage = match messages {
                 MessageChange::Unchanged => None,

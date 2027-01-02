@@ -8,10 +8,7 @@ use rusqlite::{Connection, params};
 pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
     version: super::Version::Rules(2),
-    kind: Kind::Row(|conn, pk, out| {
-        out.command_norm = normalize(conn, pk)?;
-        Ok(())
-    }),
+    kind: Kind::Row,
 };
 
 /// A session's shell calls. The unary `+` keeps the planner off
@@ -21,7 +18,7 @@ pub(super) const SHELL_CALLS: &str =
     "SELECT pk, command, command_norm FROM tool_call WHERE session_pk = ?1 AND +action = 'shell'";
 
 /// Shell calls whose stored normalized command changes under the rule.
-fn normalize(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
+pub(super) fn normalize(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
     let mut statement = conn.prepare_cached(SHELL_CALLS)?;
     let calls = statement.query_map([session_pk], |row| {
         <(i64, Option<String>, Option<String>)>::try_from(row)
