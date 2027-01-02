@@ -67,8 +67,8 @@ pub(crate) struct ReplayData {
     #[serde(skip)]
     span_bytes: usize,
     // Final rows from a publication or compared with that publication.
-    #[serde(skip)]
-    intervals: Vec<blake3::Hash>,
+    #[serde(default)]
+    intervals: Vec<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -80,13 +80,13 @@ enum Reuse {
 }
 
 impl ReplayData {
-    /// Only timing inputs travel across a clean restart. Incomplete message
+    /// Save inputs and proofs of published interval pages. Incomplete message
     /// pages and every publication are recomputed by the ordered fold.
     pub(crate) fn restart_bytes(&self) -> usize {
         if self.pieces.pages.is_empty() && self.messages.page_bytes() == 0 {
             return 0;
         }
-        self.events_size() + self.messages.page_bytes()
+        self.events_size() + self.messages.page_bytes() + self.interval_bytes()
     }
 
     pub(crate) fn restored(&mut self) {
@@ -101,10 +101,11 @@ impl ReplayData {
     }
 
     pub(crate) fn size(&self) -> usize {
-        self.events_size()
-            + self.span_bytes
-            + self.messages.size()
-            + self.intervals.capacity() * size_of::<blake3::Hash>()
+        self.events_size() + self.span_bytes + self.messages.size() + self.interval_bytes()
+    }
+
+    fn interval_bytes(&self) -> usize {
+        self.intervals.capacity() * size_of::<[u8; 32]>()
     }
 
     pub(crate) fn span(&self) -> Option<std::sync::Arc<Timing>> {
@@ -692,7 +693,7 @@ pub(crate) fn changed_suffix(
         {
             bytes.clear();
             serde_json::to_writer(&mut bytes, page.as_slice())?;
-            let digest = blake3::hash(&bytes);
+            let digest = *blake3::hash(&bytes).as_bytes();
             if matched == i * PAGE && data.intervals.get(i) == Some(&digest) {
                 matched += PAGE;
             }

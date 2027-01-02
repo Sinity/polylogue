@@ -89,6 +89,15 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
         "{restart_bytes} vs {full_bytes}"
     );
 
+    let compare = |facts, saved| {
+        crate::fixture::steps(&db, |_| changed_suffix(&db, pk, facts, saved).unwrap())
+    };
+    let (expected, cold_steps) = compare(full.1.clone(), None);
+    let (actual, steps) = compare(again.1.clone(), Some(&mut inputs));
+    assert_eq!(actual, expected);
+    assert!(steps < cold_steps / 2, "{steps} vs {cold_steps}");
+    eprintln!("interval comparison after restart {cold_steps} -> {steps} VM steps");
+
     let id = ends.put(pk, Vec::new(), inputs, None, None, Key::start());
     ends.save(&db, &path);
     assert!(!file.exists(), "candidate before commit");
@@ -99,6 +108,16 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
         "timing restart {} packed bytes, save {:?}, load {restore:?}, full {full_bytes} bytes {cold:?} (events alone {event_bytes}), resumed incl load {restart_bytes} bytes {warm:?}",
         bytes.len(),
         begin.elapsed()
+    );
+
+    let mut restored = EndStates::restore(&db, &path).take_timing(pk, Some(commit));
+    let mut edit = again.1;
+    edit[17].censored = !edit[17].censored;
+    let expected = changed_suffix(&db, pk, edit.clone(), None).unwrap();
+    assert_eq!(expected.0, 17);
+    assert_eq!(
+        changed_suffix(&db, pk, edit, Some(&mut restored)).unwrap(),
+        expected
     );
 
     let mut broken = bytes.clone();
