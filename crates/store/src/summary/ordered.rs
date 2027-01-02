@@ -1535,67 +1535,76 @@ impl Rows {
                 })?
                 .collect::<rusqlite::Result<_>>()?;
         }
-        self.fold_fields(conn, &mut message)?;
-        Ok(Some(Box::new(message)))
-    }
-
-    fn fold_fields(&self, conn: &Connection, m: &mut MessageRow) -> Result<()> {
-        // Every tool-call row belongs to a tool-call block. The block scan
-        // has already told us which messages can have calls.
-        if m.blocks.iter().any(|block| block.kind == "tool_call") {
-            // A message has one block per position, and a block has at
-            // most one call. The result ID is unique across messages.
-            m.calls = conn
-                .prepare_cached(&format!(
-                    "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
-                            t.run_by_script, coalesce(t.at, ?2), t.outcome,
-                            rm.session_order, rm.id,
-                            CASE WHEN {} THEN CASE WHEN t.background THEN t.result_at ELSE coalesce(t.result_at, CASE WHEN rm.at_precision IS NULL OR rm.at_precision IN ('instant','second') THEN rm.at END) END END,
-                            (t.result_message_id IS NOT NULL OR (t.background AND t.result_at IS NOT NULL))
-                              AND t.outcome_reason IS NOT 'running_in_background', t.directory, t.path, {}, rm.on_active_path IS 0,
-                            b.position,t.call_id,t.result_at,t.background,t.poll,t.result_message_id IS NULL
-                     FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
-                     LEFT JOIN message rm ON rm.id = t.result_message_id
-                     WHERE b.message_pk = ?1 AND t.session_pk = ?3
-                     ORDER BY b.position",
-                    crate::session_sql::own_messages("rm", None),
-                    crate::session_sql::counts_joined_action("t", "?4", "rm"),
-                ))?
-                .query_map(params![m.pk, m.at, self.session_pk, m.order], |r| {
-                    let order: Option<Vec<u8>> = r.get(9)?;
-                    Ok(CallRow {
-                        pk: r.get(0)?,
-                        block_pk: r.get(1)?,
-                        position:r.get(17)?,
-                        call_id:r.get(18)?,
-                        result_at:r.get(19)?,
-                        background:r.get(20)?,
-                        poll:r.get(21)?,
-                        tool: r.get(2)?,
-                        action: r.get(3)?,
-                        directory: r.get(13)?,
-                        path: r.get(14)?,
-                        command: r.get::<_,Option<String>>(4)?.map(Into::into),
-                        command_norm: r.get(5)?,
-                        run_by_script: r.get(6)?,
-                        at: r.get(7)?,
-                        outcome: r.get(8)?,
-                        paired: r.get(12)?,
-                        missing_result_message: r.get(22)?,
-                        counted: r.get(15)?,
-                        result: match order {
-                            Some(order) => Some(ResultRow {
-                                inactive: r.get(16)?,
-                                order,
-                                id: r.get(10)?,
-                                own_at: r.get(11)?,
-                            }),
-                            None => None,
-                        },
-                    })
-                })?
+        if message.blocks.iter().any(|block| block.kind == "tool_call") {
+            message.calls = conn
+                .prepare_cached(&CALLS)?
+                .query_map(
+                    params![message.pk, message.at, self.session_pk, message.order],
+                    CallRow::read,
+                )?
                 .collect::<rusqlite::Result<_>>()?;
         }
-        Ok(())
+        Ok(Some(Box::new(message)))
+    }
+}
+
+// One call per block and one message per result ID. Both the ordered
+// fold and timing replay bind the same query for every calling message.
+static CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
+                t.run_by_script, coalesce(t.at, ?2), t.outcome,
+                rm.session_order, rm.id,
+                CASE WHEN {} THEN
+                  CASE WHEN t.background THEN t.result_at
+                       ELSE coalesce(t.result_at, CASE WHEN rm.at_precision IS NULL
+                            OR rm.at_precision IN ('instant','second') THEN rm.at END)
+                  END
+                END,
+                (t.result_message_id IS NOT NULL OR (t.background AND t.result_at IS NOT NULL))
+                  AND t.outcome_reason IS NOT 'running_in_background', t.directory, t.path, {}, rm.on_active_path IS 0,
+                b.position,t.call_id,t.result_at,t.background,t.poll,t.result_message_id IS NULL
+         FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
+         LEFT JOIN message rm ON rm.id = t.result_message_id
+         WHERE b.message_pk = ?1 AND t.session_pk = ?3
+         ORDER BY b.position",
+        crate::session_sql::own_messages("rm", None),
+        crate::session_sql::counts_joined_action("t", "?4", "rm"),
+    )
+});
+
+impl CallRow {
+    fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let order: Option<Vec<u8>> = r.get(9)?;
+        Ok(CallRow {
+            pk: r.get(0)?,
+            block_pk: r.get(1)?,
+            position: r.get(17)?,
+            call_id: r.get(18)?,
+            result_at: r.get(19)?,
+            background: r.get(20)?,
+            poll: r.get(21)?,
+            tool: r.get(2)?,
+            action: r.get(3)?,
+            directory: r.get(13)?,
+            path: r.get(14)?,
+            command: r.get::<_, Option<String>>(4)?.map(Into::into),
+            command_norm: r.get(5)?,
+            run_by_script: r.get(6)?,
+            at: r.get(7)?,
+            outcome: r.get(8)?,
+            paired: r.get(12)?,
+            missing_result_message: r.get(22)?,
+            counted: r.get(15)?,
+            result: match order {
+                Some(order) => Some(ResultRow {
+                    inactive: r.get(16)?,
+                    order,
+                    id: r.get(10)?,
+                    own_at: r.get(11)?,
+                }),
+                None => None,
+            },
+        })
     }
 }
