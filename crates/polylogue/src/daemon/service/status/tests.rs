@@ -141,7 +141,7 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
     assert!(made > 0);
     let compose_from = |commits_read| {
         let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
-        let mut reply = compose(
+        let reply = compose(
             d,
             crate::protocol::status::FiguresFrom::Snapshot {
                 read_at: snapshot.read_at,
@@ -154,7 +154,6 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
                 changes: 0,
             },
         );
-        headline::set(&mut reply, d.clock.now_ms());
         let value = reply.value().unwrap();
         (
             value.caught_up,
@@ -489,8 +488,10 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
         status.pending_writes.last_error = Some("synthetic retry pending".into());
         status
     });
-    let value = crate::protocol::into_value(status).unwrap();
-    status = command_surface::Answer::degraded(value, vec!["awaiting source confirmation".into()]);
+    let mut value = crate::protocol::into_value(status).unwrap();
+    let pending = vec!["awaiting source confirmation".into()];
+    value.headline = headline::of(&value, pending.clone(), daemon.daemon.clock.now_ms());
+    status = command_surface::Answer::degraded(value, pending);
     status.envelope.notes.push("synthetic runtime note".into());
     let checked = crate::daemon::verify::run(&daemon.daemon, None);
     let found = crate::protocol::into_value(checked).unwrap();
@@ -1084,6 +1085,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
         .collect());
     *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
+        s.last_report.unreadable_roots = vec!["/home/op/root".into()];
         s.last_report.errors = vec![polylogue_model::Failure::stated(
             "source root /home/op/root",
             polylogue_model::Cause::Environment,
@@ -1103,6 +1105,8 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             "notices: synthetic notices read failed"
         ]
     );
+    assert_eq!(value.headline.problems, missing);
+    assert_eq!(value.loop_status.last_report.unreadable_roots.len(), 1);
     let crate::protocol::status::SourceWalks::Observed { machines: roots } =
         value.sources.unwrap().walks
     else {

@@ -187,7 +187,7 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     }];
     let note = "Drive declined to serve 2 AI Studio prompt revisions".to_owned();
     let denied = "/home/op/.codex: permission denied".to_owned();
-    let headline = of(&status, [note.clone(), denied.clone()], 0);
+    let headline = of(&status, [note.clone()], 0);
     assert_eq!(headline.state, HeadlineState::Problem);
     assert_eq!(
         headline.words,
@@ -196,12 +196,76 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
         )
     );
     status.store.as_mut().unwrap().index_start = None;
-    assert_eq!(of(&status, [note.clone(), denied.clone()], 0).words, note);
+    assert_eq!(of(&status, [note.clone()], 0).words, note);
     // With nothing left to do no fill is running, whatever an older
     // snapshot of the index still records.
     status.store.as_mut().unwrap().index_start = Some(IndexStart::TablesChanged);
     status.work = Vec::new();
-    assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
+    assert_eq!(of(&status, [note.clone()], 0).words, note);
+}
+
+#[test]
+fn report_identity_and_cause_choose_the_lead_before_diagnostics_are_rendered() {
+    use polylogue_model::Code;
+    let daemon = crate::test_daemon::start("synthetic source");
+    let mut status = rebuilding(status_of(&daemon), 87_913, 16_384_335);
+    let subject = "source root /sample";
+    for cause in [Cause::Environment, Cause::StoredData] {
+        let transient = Failure::stated(subject, Cause::Transient, Code::Io, "retry later");
+        let fault = Failure::stated(subject, cause, Code::Io, "changed wording");
+        let again = Failure::stated(subject, cause, Code::Io, "different counters");
+        for first in [true, false] {
+            status.loop_status.last_report.errors = if first {
+                vec![fault.clone(), transient.clone(), again.clone()]
+            } else {
+                vec![transient.clone(), fault.clone(), again.clone()]
+            };
+            status.loop_status.last_report.unreadable_roots =
+                vec!["/sample".into(), "/sample/other".into()];
+            let headline = of(&status, ["file count".into()], 0);
+            assert_eq!(headline.state, HeadlineState::Problem);
+            assert!(
+                headline
+                    .words
+                    .starts_with("source root /sample: changed wording · rebuilding")
+            );
+            assert_eq!(headline.problems[0], fault.to_string());
+            assert!(headline.problems.contains(&transient.to_string()));
+            assert!(
+                headline
+                    .problems
+                    .contains(&"/sample/other: cannot be read".to_string())
+            );
+            assert_eq!(headline.problems.len(), 4);
+            let before = headline.words.clone();
+            status.headline = headline;
+            verified(&mut status, &["verification failed".into()], 0);
+            assert_eq!(status.headline.words, before);
+            assert!(status.headline.line.contains("(+4 more)"));
+        }
+    }
+    // A transient diagnostic alone must not hide an unreadable root.
+    status
+        .loop_status
+        .last_report
+        .errors
+        .retain(|failure| failure.cause == Cause::Transient);
+    let headline = of(&status, [], 0);
+    assert_eq!(headline.problems[0], "/sample: cannot be read");
+}
+
+#[test]
+fn a_diagnostic_with_the_same_words_as_pending_figures_is_still_an_issue() {
+    use crate::protocol::status::{FiguresFrom, NotReadSince};
+    let daemon = crate::test_daemon::start("synthetic source");
+    let mut status = status_of(&daemon);
+    status.figures_from = FiguresFrom::NotReadYet {
+        since: NotReadSince::Start,
+    };
+    let diagnostic = status.figures_from.words().unwrap().to_string();
+    let headline = of(&status, [diagnostic.clone()], 0);
+    assert_eq!(headline.state, HeadlineState::NotReadYet);
+    assert_eq!(headline.problems, vec![diagnostic]);
 }
 
 /// While the full index is built beside the serving one, the headline says

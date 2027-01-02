@@ -97,28 +97,15 @@ impl ComposedSession {
     }
 
     /// The cards between consecutive visible entries, including hidden calls.
-    pub(super) fn cards_through(
+    pub(super) fn cards_in(
         &self,
-        previous: Option<(usize, usize)>,
-        current: (usize, usize),
+        spans: impl Iterator<Item = (usize, usize, usize)>,
     ) -> Vec<(usize, &CardAfterEntry)> {
         let mut cards = Vec::new();
-        for part in previous.map_or(0, |p| p.0)..=current.0 {
-            let bounds = &self.parts[part];
-            let mut start = bounds.start;
-            if let Some((i, seq)) = previous
-                && i == part
-            {
-                start = start.max(seq + 1);
-            }
-            let end = if part == current.0 {
-                bounds.end.min(current.1 + 1)
-            } else {
-                bounds.end
-            };
+        for (part, start, end) in spans {
             if start < end {
                 cards.extend(
-                    self.slots_in(bounds, start, end)
+                    self.slots_in(&self.parts[part], start, end)
                         .iter()
                         .map(|card| (part, card)),
                 );

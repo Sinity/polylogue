@@ -310,7 +310,7 @@ fn query_selection_write_needs_all() {
     assert_eq!(refused.code.as_deref(), Some("needs_all"));
     assert_eq!(
         refused.message,
-        "2 sessions of \"sessions\" match; a write or act on all of them needs all (`all: true`, `--all` on the command line)"
+        "2 sessions of \"sessions\" match. Choose one reference below as your selection. To act on every match, use all (`all: true`, `--all` on the command line)"
     );
     assert_eq!(refused.candidates().len(), 2);
     // The refusal carries the same line with `all` set, ready to run.

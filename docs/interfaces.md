@@ -102,7 +102,7 @@ polylogue session:claude-code:example resume --in codex
 
 The CLI decides from its own tables (local class) whether the first argument is nothing, `-`, a command, a verb or row numbers, since those are words of the command line. Every other first argument is the line's selection and goes to the daemon as typed. The daemon reads the selection by rules 5 to 9, so the same text is the same rows in a `selection` over MCP, in the web's query field and on the command line. The first matching rule wins:
 
-1. **Nothing**: the `status` block ([terminal.md](terminal.md#the-start-screen)).
+1. **Nothing** opens the [start screen](terminal.md#the-start-screen) on a terminal. Pipes and line options keep the `status` block.
 2. **`-`**: references read from standard input, one per line.
 3. **A command name** (the fourteen [commands](#commands) and `internal`): that command. `--help` and `-h` are `help`.
 4. **A verb name**: `read` and `resume` act on their default selection through the picker, and `brief` gives the brief for this directory ([A verb with no selection](#a-verb-with-no-selection)); any other verb is refused with the forms that work, exit 2.
@@ -146,7 +146,7 @@ Each verb takes a fixed number of words after it, then its options; only `save`'
 | `interrupt` | 0 | — |
 | `resume` | 0 | `--in HARNESS`, and with it `--at`, `--cwd`, `--stop-source`; with no selection `--cwd`, `--for`, `--page-size`, `--cursor`; `--fork` |
 
-Line options on every line: `--json`, `--deadline MS|none`, `--request-id ID`, `--dry-run`, `--explain`, `--wait D`, `--all`. Listing options, before the first verb: `--page-size N`, `--fields a,b`, `--why`, `--to`, `--cursor`, `--budget`. The same concept has the same option name on every verb and command that has it ([Option names](#option-names)). Boolean line and listing flags accept explicit values, such as `--all=false` and `--why=true`. `--deadline` takes milliseconds or `none` on every surface; a value written as a duration (`--deadline 40s`) is refused with the milliseconds it is and, on a line, the line with that value.
+Options on a selection and its steps (commands have their own options): `--json`, `--deadline MS|none`, `--request-id ID`, `--dry-run`, `--explain`, `--wait D`, `--all`. Listing options, before the first verb: `--page-size N`, `--fields a,b`, `--why`, `--to`, `--cursor`, `--budget`. The same concept has the same option name on every verb and command that has it ([Option names](#option-names)). Boolean line and listing flags accept explicit values, such as `--all=false` and `--why=true`. `--deadline` takes milliseconds or `none` on every surface; a value written as a duration (`--deadline 40s`) is refused with the milliseconds it is and, on a line, the line with that value.
 
 ## Steps
 
@@ -240,8 +240,8 @@ One name per concept, on every verb and command that has the concept.
 | continue a page | `--cursor C` | every paged reply |
 | how long to wait | `--deadline MS\|none` | every line |
 | act on every row of a query | `--all` | lines with a write or act |
-| show what would happen | `--dry-run` | every line; `install` |
-| how a line is read | `--explain` | every line and command |
+| show what would happen | `--dry-run` | a selection and its steps, or `install` |
+| how a line is read | `--explain` | a selection and its steps |
 | where the CLI writes | `--to stdout\|pager\|FILE\|DIR` | the listing, `read`, `brief` |
 | document encoding | `--format F` | `read` |
 | the reply as JSON | `--json` | everything |

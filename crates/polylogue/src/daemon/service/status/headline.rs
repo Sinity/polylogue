@@ -3,9 +3,12 @@
 //! start screen, `status --line`, the web's Home and the service manager's
 //! status line say the same thing and none composes its own.
 use crate::protocol::status::{Answer, Headline, HeadlineState};
+#[cfg(test)]
 use command_surface::Outcome;
 use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
+use polylogue_model::{Cause, Failure};
 use polylogue_store::activity::Stage;
+use std::path::Path;
 
 const NO_TIME: &str = "not enough yet to say how long";
 
@@ -19,7 +22,7 @@ fn longest<'a>(mut rows: impl Iterator<Item = &'a Stage>) -> Option<[u64; 2]> {
     })
 }
 
-/// The headline of a reply before its reasons are known; [`set`] replaces
+/// The headline of a reply before its reasons are known; [`resolve`] replaces
 /// it before the reply leaves.
 pub(super) fn unset() -> Headline {
     Headline {
@@ -30,31 +33,99 @@ pub(super) fn unset() -> Headline {
     }
 }
 
-/// Gives the finished reply its headline: its problems are the degraded
-/// reasons and nothing else, so that a problem shown and exit status 5 are
-/// the same statement. A note is none.
-pub(super) fn set(answer: &mut command_surface::Answer<Answer>, now_ms: i64) {
-    let (status, reasons) = match &mut answer.outcome {
-        Outcome::Ok(status) | Outcome::Empty(status) => (status, Vec::new()),
-        Outcome::Degraded { value, missing } => (value, missing.clone()),
-        Outcome::Error(_) | Outcome::ErrorAfter { .. } => return,
-    };
-    status.headline = of(status, reasons, now_ms);
+/// Keep the observation until its place in the verdict is known. A report
+/// already owns the failure's subject, cause, code and diagnostic.
+enum Problem<'a> {
+    Diagnostic(String),
+    Reported(&'a Failure),
+    Unreadable(&'a Path),
 }
 
-/// The headline of `status`, whose degraded reasons are `reasons`. A reply without figures says so itself; what is left is what
-/// needs attention.
-pub(crate) fn of(
+impl Problem<'_> {
+    fn blocks_rebuild(&self) -> bool {
+        match self {
+            Self::Reported(failure) => {
+                matches!(failure.cause, Cause::Environment | Cause::StoredData)
+            }
+            Self::Unreadable(_) => true,
+            Self::Diagnostic(_) => false,
+        }
+    }
+
+    fn words(self) -> String {
+        match self {
+            Self::Diagnostic(words) => words,
+            Self::Reported(failure) => failure.to_string(),
+            Self::Unreadable(path) => format!("{}: cannot be read", path.display()),
+        }
+    }
+}
+
+/// File counts normally lead the runtime faults, followed by diagnostics
+/// from the rest of the snapshot. Only actionable failures lead a rebuild.
+pub(super) fn resolve(
     status: &Answer,
-    reasons: impl IntoIterator<Item = String>,
+    first: Vec<String>,
+    other: Vec<String>,
     now_ms: i64,
 ) -> Headline {
-    let figures = status.figures_from.words();
-    let mut problems: Vec<String> = reasons
+    let report = &status.loop_status.last_report;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut blocked = std::collections::BTreeSet::new();
+    let mut issues = first
         .into_iter()
-        .filter(|problem| Some(problem.as_str()) != figures)
-        .collect();
-    let (state, mut words) = state(status, &mut problems);
+        .map(Problem::Diagnostic)
+        .collect::<Vec<_>>();
+    for failure in &report.errors {
+        if keys.insert(failure.key()) {
+            let issue = Problem::Reported(failure);
+            if issue.blocks_rebuild() {
+                blocked.insert(failure.subject.as_str());
+            }
+            issues.push(issue);
+        }
+    }
+    for path in &report.unreadable_roots {
+        // A named fault already explains this root. Never infer that a
+        // different descendant or an undecodable path is the same subject.
+        if let Some(name) = path.to_str()
+            && (blocked.contains(name)
+                || blocked.contains(polylogue_engine::source_root_subject(path).as_str()))
+        {
+            continue;
+        }
+        issues.push(Problem::Unreadable(path));
+    }
+    issues.extend(other.into_iter().map(Problem::Diagnostic));
+    let rebuilding = match (&status.figures_from, &status.loop_status.capture_stalled) {
+        (crate::protocol::status::FiguresFrom::Snapshot { .. }, None) => rebuilding_words(status),
+        _ => None,
+    };
+    let blocker = rebuilding
+        .as_ref()
+        .and_then(|_| issues.iter().position(Problem::blocks_rebuild));
+    if let Some(at) = blocker {
+        issues[..=at].rotate_right(1);
+    }
+    let problems = status
+        .loop_status
+        .capture_stalled
+        .as_ref()
+        .map(|stall| capture_stalled(stall, now_ms))
+        .into_iter()
+        .chain(issues.into_iter().map(Problem::words))
+        .collect::<Vec<_>>();
+    project(status, problems, rebuilding, blocker.is_some(), now_ms)
+}
+
+fn project(
+    status: &Answer,
+    problems: Vec<String>,
+    rebuilding: Option<String>,
+    blocker: bool,
+    now_ms: i64,
+) -> Headline {
+    let (state, mut words) = state(status, &problems, rebuilding, blocker);
     // Beside whatever else is said, on every client.
     if status.writes_held.is_some() {
         words.push_str(" · authored writes held");
@@ -69,8 +140,39 @@ pub(crate) fn of(
     headline
 }
 
+/// Verification runs after status. Its findings follow the existing
+/// verdict, without reconstructing the earlier observations from prose.
+pub(super) fn verified(status: &mut Answer, additional: &[String], now_ms: i64) {
+    if additional.is_empty() {
+        return;
+    }
+    if status.headline.state == HeadlineState::Problem
+        || status.headline.state == HeadlineState::NotReadYet
+    {
+        status.headline.problems.extend_from_slice(additional);
+        status.headline.line = line(status, status.headline.in_a_line(), now_ms);
+    } else {
+        status.headline = project(
+            status,
+            additional.to_vec(),
+            rebuilding_words(status),
+            false,
+            now_ms,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn of(
+    status: &Answer,
+    first: impl IntoIterator<Item = String>,
+    now_ms: i64,
+) -> Headline {
+    resolve(status, first.into_iter().collect(), Vec::new(), now_ms)
+}
+
 /// Capture that stands still, with how long it has.
-pub(super) fn capture_stalled(stall: &polylogue_engine::CaptureStall, now_ms: i64) -> String {
+fn capture_stalled(stall: &polylogue_engine::CaptureStall, now_ms: i64) -> String {
     use polylogue_model::missing::{minutes, thousands};
     let waited = now_ms.saturating_sub(stall.since.unix_ms()).max(0) as u64 / 1000;
     let files = if stall.files == 1 {
@@ -86,7 +188,12 @@ pub(super) fn capture_stalled(stall: &polylogue_engine::CaptureStall, now_ms: i6
     )
 }
 
-fn state(status: &Answer, problems: &mut [String]) -> (HeadlineState, String) {
+fn state(
+    status: &Answer,
+    problems: &[String],
+    rebuilding: Option<String>,
+    blocker: bool,
+) -> (HeadlineState, String) {
     // Every other figure is older than the stall: it is said before them.
     if status.loop_status.capture_stalled.is_some()
         && let Some(first) = problems.first()
@@ -98,18 +205,9 @@ fn state(status: &Answer, problems: &mut [String]) -> (HeadlineState, String) {
     }
     // A rebuild leads, then the first problem; a problem that stands
     // until someone changes the machine or the stored data leads both.
-    if let Some(rebuilding) = rebuilding_words(status) {
-        let hands = needs_hands(status);
-        // Keep the advertised first problem first even when a later
-        // machine fault takes precedence during a rebuild.
-        if let Some(at) = problems.iter().position(|problem| hands.contains(problem)) {
-            problems[..=at].rotate_right(1);
-            return (
-                HeadlineState::Problem,
-                format!("{} · {rebuilding}", problems[0]),
-            );
-        }
+    if let Some(rebuilding) = rebuilding {
         return match problems.first() {
+            Some(first) if blocker => (HeadlineState::Problem, format!("{first} · {rebuilding}")),
             Some(first) => (HeadlineState::Problem, format!("{rebuilding} · {first}")),
             None => (HeadlineState::Working, rebuilding),
         };
@@ -144,26 +242,6 @@ fn state(status: &Answer, problems: &mut [String]) -> (HeadlineState, String) {
         );
     }
     (HeadlineState::UpToDate, "up to date".into())
-}
-
-/// The problems, as `status` words them, that stand until someone changes
-/// the machine (permissions, a full disk, an unreadable folder) or the
-/// stored data: these lead even a rebuild.
-fn needs_hands(status: &Answer) -> Vec<String> {
-    use polylogue_model::Cause;
-    let report = &status.loop_status.last_report;
-    report
-        .errors
-        .iter()
-        .filter(|failure| matches!(failure.cause, Cause::Environment | Cause::StoredData))
-        .map(ToString::to_string)
-        .chain(
-            report
-                .unreadable_roots
-                .iter()
-                .map(|path| format!("{}: cannot be read", path.display())),
-        )
-        .collect()
 }
 
 /// While the index is being filled from empty (a new archive, or one this

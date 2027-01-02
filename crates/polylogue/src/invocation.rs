@@ -410,7 +410,10 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
                 socket,
             })
         }
-        None => shape(&words, &leading),
+        None => {
+            normalize_help(&mut words);
+            shape(&words, &leading)
+        }
     };
     Invocation {
         overrides,
@@ -418,6 +421,48 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
         json,
         shape,
         problem,
+    }
+}
+
+/// Only a complete command name or a single declared step before -h
+/// is a topic. Never search the remaining words of a line for a switch.
+fn normalize_help(words: &mut Vec<String>) {
+    let (args, json) = match words.as_slice() {
+        [first, rest @ ..] if first == "--json" => (rest, true),
+        [rest @ .., last] if last == "--json" => (rest, true),
+        args => (args, false),
+    };
+    if words.first().is_some_and(|word| word == "--json")
+        && args
+            .first()
+            .is_some_and(|word| matches!(word.as_str(), "-h" | "--help"))
+    {
+        words.swap(0, 1);
+        return;
+    }
+    let [name @ .., flag] = args else { return };
+    if !matches!(flag.as_str(), "-h" | "--help")
+        || name.is_empty()
+        || name.len() > 3
+        || name
+            .iter()
+            .any(|word| word.starts_with('-') || word.contains(' '))
+    {
+        return;
+    }
+    let topic = name.join(" ");
+    if crate::commands::command(&topic).is_none()
+        && !crate::protocol::verbs::declarations()
+            .verbs()
+            .iter()
+            .any(|verb| verb.verb() == topic)
+        && topic != "search"
+    {
+        return;
+    }
+    *words = vec!["help".into(), topic];
+    if json {
+        words.push("--json".into());
     }
 }
 

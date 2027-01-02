@@ -601,7 +601,7 @@ fn a_reply_without_figures_and_stages_to_come() {
     opening.children = vec![done, to_come];
     status.work = vec![opening];
     assert_eq!(
-        plain(&status, &["figures not read yet since the daemon started"]),
+        plain(&status, &[]),
         "\
 polylogue  ◐ figures not read yet since the daemon started
            daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices synthetic prices · /home/op/archive
@@ -1221,4 +1221,94 @@ fn unavailable_measurements_have_one_owner() {
             assert_eq!(text.matches(reason).count(), 1, "{text}");
         }
     }
+}
+
+#[test]
+fn terminal_home_keeps_actions_and_problem_states_distinct() {
+    use crate::cli::home::render;
+    use crate::protocol::status::{DriveRevisions, SourceCoverage, SourceWalks};
+    use crate::test_daemon::{self, Call};
+    use serde_json::json;
+    let daemon = test_daemon::start("Review the parser");
+    let result = Call::new("rows", json!({"selection":"sessions"})).answer(&daemon.daemon);
+    let crate::protocol::line::LineAnswer::Listing(list) =
+        crate::cli::run_line::decoded(&result).unwrap()
+    else {
+        panic!("expected sessions")
+    };
+    let mut rows = list.into_rows().unwrap();
+    rows.rows[0].insert("title".into(), json!("Review parser\n\u{1b}hidden"));
+    let mut status = answer();
+    status.sources = Some(SourceCoverage {
+        watching: false,
+        walks: SourceWalks::NotObserved,
+        drive_authorization_needed: false,
+        drive_revisions: DriveRevisions::NotObserved,
+    });
+    for width in [40, 80, 120] {
+        let home = render(&status, Ok(&rows), width, NOW);
+        assert!(
+            home.contains("Live capture off")
+                && home.contains("Review")
+                && home.contains("@1 read"),
+            "{home}"
+        );
+        assert!(!home.contains('\u{1b}'));
+        assert!(
+            home.lines().count() <= 20
+                && home
+                    .lines()
+                    .all(|l| polylogue_render::cut(l, width, false) == l),
+            "{home}"
+        );
+    }
+    rows.rows.clear();
+    let empty = render(&status, Ok(&rows), 80, NOW);
+    assert!(
+        empty.contains("No visible conversations")
+            && empty.contains("help import")
+            && !empty.contains("@1 read"),
+        "{empty}"
+    );
+    status.caught_up = false;
+    status.headline = crate::daemon::service::headline_of(&status, [], NOW);
+    let filling = render(&status, Ok(&rows), 80, NOW);
+    assert!(
+        filling.contains("indexing") && !filling.contains("help import"),
+        "{filling}"
+    );
+    let sources = status.sources.as_mut().unwrap();
+    sources.watching = true;
+    sources.walks=serde_json::from_value(json!({
+        "state":"observed","machines":[{"machine":"example","observed_at":"2026-03-01T10:00:00Z",
+            "roots":[{"path":"/broken","status":"unavailable","collected":0,"ignored":0,"declined":0,"unrecognized":0,"unreadable":0}]}]
+    })).unwrap();
+    status.writes_held = Some("check archive".into());
+    status.running = Some(RunningSessions::Measured {
+        waiting: 1,
+        sessions: vec![polylogue_store::RunningSession {
+            session: "codex:decision".into(),
+            state: polylogue_model::live::LiveState::Waiting,
+            since: Some(NOW - MINUTE),
+            waiting_on: Some(polylogue_model::live::WaitingOn::Permission),
+            stall: None,
+            open_tool: None,
+            task: None,
+            edited_files: None,
+            cwd: None,
+        }],
+    });
+    let home = render(&status, Err("deadline"), 80, NOW);
+    for text in [
+        "Source unavailable · /broken",
+        "Write restriction · check archive",
+        "help accept-writes",
+        "Needs permission",
+        "waiting pick read",
+        "unavailable · deadline",
+        "status --details",
+    ] {
+        assert!(home.contains(text), "{text}: {home}");
+    }
+    assert!(!home.contains("No visible conversations") && !home.contains("@1 read"));
 }

@@ -105,6 +105,11 @@ A view chooses content. A view exists only where its output is not a list of row
 
 ## Show and hide
 
+Dialogue shows the conversation without the session statistics or delegation
+cards. Use `read --view dialogue --show spawns:card` to include linked
+agents, or `--show spawns:full` for their turns. The transcript keeps cards
+by default. The JSON header retains the session figures.
+
 Message windows look up spawn cards by call position, including hidden calls in that window. When spawn cards are requested, a missing spawning call is a lineage
 issue. A request shape distinguishes an empty list of tool definitions
 from absent or unreadable definitions.
@@ -118,7 +123,7 @@ One closed table of item kinds serves `--show` and `--hide`, the MCP `show` and 
 | `harness[:line\|full]` | `line` | harness-written messages (compaction summaries, injected context) as one line, or whole |
 | `inherited` | hidden | the parent's copied prefix ([transcripts.md](transcripts.md#composed-transcripts)) |
 | `branches` | hidden | abandoned versions under their split point |
-| `spawns[:card\|N\|full]` | `card` | delegation cards at spawning calls; `full` reads each spawned session inline after its card, and `N` does so for N levels of nested spawns, deeper ones staying cards |
+| `spawns[:card\|N\|full]` | hidden in dialogue, otherwise `card` | delegation cards at spawning calls; `full` reads each spawned session inline after its card, and `N` does so for N levels of nested spawns, deeper ones staying cards |
 | `annotations` | shown | notes, tags, highlights and judgments on each message, listed under it |
 | `turns` | hidden | a divider before each prompt with the turn's number and call count |
 | `context` | hidden | the context meter on model message headers: the provider-reported input, `≈` an estimate since the last boundary, or unknown |

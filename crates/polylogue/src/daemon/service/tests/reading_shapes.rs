@@ -576,6 +576,16 @@ fn a_spawn_cut_keeps_its_header() {
                 {"type": "tool_result", "tool_use_id": "call-s", "content": "checked"}]},
             "toolUseResult": {"agentId": "y1"}
         })),
+        line(json!({
+            "type": "assistant", "uuid": "s4", "parentUuid": "s3", "sessionId": "spawner",
+            "timestamp": "2026-03-01T10:00:03Z",
+            "message": {"id": "msg_s4", "role": "assistant", "content": "check completed"}
+        })),
+        line(json!({
+            "type": "user", "uuid": "s5", "parentUuid": "s4", "sessionId": "spawner",
+            "timestamp": "2026-03-01T10:00:04Z",
+            "message": {"role": "user", "content": "what next?"}
+        })),
     ]
     .concat();
     std::fs::write(dir.join("spawner.jsonl"), root).unwrap();
@@ -609,6 +619,7 @@ fn a_spawn_cut_keeps_its_header() {
                 .iter()
                 .any(|text| text == "do the subtask")
     });
+    check_spawn_windows(&d);
     let page = read(&d, "session:claude-code:spawner", inline());
     let place = |wanted: &dyn Fn(&ItemKind) -> bool| {
         page.document
@@ -641,6 +652,71 @@ fn a_spawn_cut_keeps_its_header() {
             .count(),
         1
     );
+}
+
+/// The hidden call belongs to the second message. It can move before
+/// the text of that message, but never out of an omitted prefix or gap.
+fn check_spawn_windows(d: &test_daemon::TestDaemon) {
+    use crate::test_daemon::Call;
+    use polylogue_model::read::ReadBudget;
+    use polylogue_testkit::read::Items;
+    let target = "session:claude-code:spawner";
+    let dialogue = read(
+        d,
+        target,
+        ReadOptions {
+            view: View::Dialogue,
+            ..ReadOptions::default()
+        },
+    );
+    assert!(
+        !cards(&dialogue)
+            .iter()
+            .any(|card| matches!(card, Card::Delegation { .. }))
+    );
+    assert!(texts(&dialogue).iter().any(|text| text == "what next?"));
+    for (first, last, expected) in [(None, 2, 0), (Some(1), 2, 0), (Some(2), 1, 1)] {
+        let options = ReadOptions {
+            view: View::Dialogue,
+            show: vec!["spawns:card".into()],
+            first,
+            last: Some(last),
+            ..ReadOptions::default()
+        };
+        let whole = read(d, target, options.clone());
+        assert_eq!(
+            cards(&whole)
+                .iter()
+                .filter(|card| matches!(card, Card::Delegation { .. }))
+                .count(),
+            expected,
+            "{first:?} + {last}"
+        );
+        assert!(texts(&whole).iter().any(|text| text == "what next?"));
+        let mut request = polylogue_reading::ReadRequest::new(target, options);
+        request.budget = ReadBudget::Tokens(32);
+        let page = |call: Call| crate::test_answers::read(call.answer(&d.daemon));
+        let mut current = page(crate::test_daemon::read_call(request));
+        let mut forward = Items::default();
+        loop {
+            forward.extend(&current.document.items);
+            let Some(next) = current.document.footer.next.as_ref() else {
+                break;
+            };
+            current = page(Call::from_request(&next.request));
+        }
+        assert_eq!(forward.finish(), whole.document.items);
+        let mut pages = vec![current];
+        while let Some(previous) = &pages.last().unwrap().document.footer.previous {
+            pages.push(page(Call::from_request(&previous.request)));
+        }
+        assert!(pages.len() > 1);
+        let mut reverse = Items::default();
+        for page in pages.iter().rev() {
+            reverse.extend(&page.document.items);
+        }
+        assert_eq!(reverse.finish(), whole.document.items);
+    }
 }
 
 #[test]

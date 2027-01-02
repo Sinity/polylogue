@@ -267,15 +267,19 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if let HeaderKind::Query { query } = &header.kind {
                     encoder.line(&format!("query: {query}"))?;
                 }
-                match session_figure_lines(header) {
-                    Some(lines) => {
-                        for line in lines {
-                            encoder.line(&line)?;
+                // Dialogue is for the turns. Keep their source, clock and
+                // lineage above, with the full figures in the typed header.
+                if header.view != View::Dialogue {
+                    match session_figure_lines(header) {
+                        Some(lines) => {
+                            for line in lines {
+                                encoder.line(&line)?;
+                            }
                         }
-                    }
-                    None => {
-                        for figure in &header.figures {
-                            encoder.line(&figure_line(figure))?;
+                        None => {
+                            for figure in &header.figures {
+                                encoder.line(&figure_line(figure))?;
+                            }
                         }
                     }
                 }

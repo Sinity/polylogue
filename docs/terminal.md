@@ -4,11 +4,15 @@ Run `polylogue` to see the current archive, then type a word to search. In a ter
 
 For a script, keep the [reference](references.md) from the result. Row numbers require a terminal on both input and output. Use `--json` for machine values, especially when a command or reference wraps on screen.
 
-See [the picker](#the-picker) for interactive selection, [output](#output) for pipes and files, and [refusals](#refusals) when a command needs correction. The [Morrow tour](../README.md#a-tour-on-the-morrow-archive) gives you an isolated archive to try these features. Proposed changes to the start screen are in [unbuilt designs](unbuilt.md#terminal-interface).
+See [the picker](#the-picker) for interactive selection, [output](#output) for pipes and files, and [refusals](#refusals) when a command needs correction. The [Morrow tour](../README.md#a-tour-on-the-morrow-archive) gives you an isolated archive to try these features.
 
 ## The start screen
 
-Bare `polylogue` prints the `status` block ([operations.md](operations.md#status)), on a terminal and off it, with the line options the line carried (`--json`, `--deadline`, `--request-id`, `--wait`). The rows of `waiting`, `running` and `recent` are one word away ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
+With standard input and output on a terminal, `polylogue` shows the archive headline, work waiting for you, capture problems and up to four recent conversations. It exits immediately after printing. Use the displayed `@1 read` command to open the first conversation on that terminal, or `polylogue sessions pick read` to choose another. Only numbered conversations make up this list. The [waiting and running views](saved-queries.md#built-in-saved-queries) are separate.
+
+The conversations are the first page of `sessions` in recorded activity order. That listing uses the time left in the status deadline and replaces the terminal’s previous row numbers. If unavailable, the screen says why and clears those numbers. `polylogue status` shows the full status view and `polylogue status --details` includes the source inventory.
+
+With a pipe or line options (`--json`, `--deadline`, `--request-id`, `--wait`), bare `polylogue` still requests only [status](operations.md#status). Archive and corpus selectors alone keep the terminal start screen.
 
 ## The picker
 
@@ -149,7 +153,7 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 
 ## Help
 
-For a command, `polylogue status --help` and `polylogue help status` show the same local topic, including examples. For a nested command use `polylogue dev schema infer -h` or `polylogue help "dev schema infer"`.
+For a step, `polylogue read --help`, `polylogue --help read` and `polylogue help read` agree. A literal argument such as `note -- --help` stays text. For a command, `polylogue status --help` and `polylogue help status` show the same local topic, including examples. For a nested command use `polylogue dev schema infer -h` or `polylogue help "dev schema infer"`.
 
 `polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 80 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon. A verb is shown as it is typed, with the words it takes (`note TEXT`, `edit [TEXT]`); its options are in `help VERB`.
 
@@ -160,6 +164,7 @@ in order in the same terminal. The first lists recent sessions and the second
 reads the dialogue from the first row.
 
 - **`polylogue help VERB`** shows the signature, options and one to four examples. When the same word also starts a command, as `set` does, the command follows the verb. Try the examples on the [Morrow archive](../README.md#a-tour-on-the-morrow-archive). Define the field before using `set`, `sheet` or `fill`. The edit and withdrawal use the note from `import-lines`. Judgment needs a finding by another author. The examples for acting on a session and starting a watch use `--dry-run`. A preview can explain why a recorded session cannot receive an action.
+- **Search examples** in `help rows` (also `help search`) distinguish title and message matches, missing titles, saved names and literal words. The same topic shows how to preview a note, retrieve annotations and export a read. MCP callers can ask `polylogue_read` for `{"operation":"help","arguments":{"topic":"rows"}}`.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` list annotation kinds, picker keys and built-in queries. `help origins`, `help settings`, `help channels` and `help derived` show source locations, setting defaults, harness actions and derived products from their declarations. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
 - **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
@@ -173,7 +178,7 @@ and `hold-writes` with the target daemon stopped. Once it starts, use
 
 ## Explain
 
-`--explain` on any line prints how it is read and what it would do, and runs nothing:
+Use `--explain` on a selection to see how it resolves and what the steps would do without running them. Use `--help` for a command like `status`.
 
 ```console
 $ polylogue 'rate limit' tag needs-tests --explain
@@ -183,7 +188,7 @@ step 1:     tag --name needs-tests
 ```
 
 - It names the rule that read the first word ([interfaces.md](interfaces.md#the-first-word)), then the selection and each step with its words and options as the line parser read them.
-- The daemon adds what each step would do, with its `access` (`read`, `write` or `act`), which names the smallest MCP tool that can run the step, and the query's plan as JSON.
+- The daemon adds what each step would do, with its `access` (`read`, `write` or `act`), which names the smallest MCP tool that can run the step, and summarizes matching, order and active defaults. For generated SQL and the complete plan use `polylogue --json --explain chrono` or MCP `rows` with `explain: true` in the arguments and `format: "json"` on the request. When a write matches multiple rows, select a single reference or explicitly confirm all of them.
 - For each session the line names by reference or by an explicit session ID in a query (even a search whose text is still waiting), the daemon adds how far each step has it, with the positions compared: the length of its file now, what is stored, how far the parser looked and how far whole records reach, whether its summary waits, how many of its texts a search cannot find yet, and which session of its family decides its place in a listing by activity. `waits for` names the steps that are behind (`stored`, `parsed`, `summary`, `search_text`, `place`). A file is compared with its length now only when it is on this machine and stored byte for byte: not a database, a compressed file or an import. No other read does this work.
 - For the two optional words it says which reading the line got: `polylogue page:flaky-ci edit read --explain` prints `step 1:     edit` and `step 2:     read`, and `polylogue annotation:01JB7Q2M edit 'read.' --explain` prints `step 1:     edit --text read.`.
 - A line that does not parse is refused as usual, with its `did you mean:` line.

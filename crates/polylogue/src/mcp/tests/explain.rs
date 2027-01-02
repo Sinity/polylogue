@@ -33,9 +33,25 @@ fn help_pages_declarations_and_lines_explain_queries() {
         args(json!({"selection": "tool_calls where outcome:error", "explain":true})),
     )
     .unwrap();
-    let (_, plan) = query.split_once("plan:\n").unwrap();
-    let plan: serde_json::Value = serde_json::from_str(plan).unwrap();
-    assert_eq!(plan["explanation"]["program"]["unit"], "tool_calls");
+    assert!(
+        query.contains("tool_calls") && query.contains("order:") && query.contains("format"),
+        "{query}"
+    );
+    assert!(!query.contains("SELECT ") && query.len() < 1500, "{query}");
+    let answer = structured_call_as(
+        &archive,
+        "rows",
+        args(json!({"selection":"tool_calls where outcome:error","explain":true})),
+        "explain-structured",
+    );
+    let program = &answer.value().unwrap()["reply"]["plan"]["explanation"]["program"];
+    assert_eq!(program["unit"], "tool_calls");
+    assert!(program["statements"].is_object());
+    let rows = call(&archive, "help", args(json!({"topic":"rows"}))).unwrap();
+    assert!(
+        rows.contains("polylogue_read") && rows.contains("title:unknown"),
+        "{rows}"
+    );
     let error = call(
         &archive,
         "rows",

@@ -164,6 +164,16 @@ fn shapes_of_commands_help_and_lines() {
     assert_eq!(shape(&["polylogue", "help", "read"]), "Help");
     assert_eq!(shape(&["polylogue"]), "Line");
     assert_eq!(shape(&["polylogue", "find", "mcp"]), "Line");
+    for literal in [
+        &["polylogue", "--", "read", "--help"][..],
+        &["polylogue", "latest", "note", "--", "--help"],
+        &["polylogue", "latest", "note", "read --help"],
+        &["polylogue", "read --help"],
+    ] {
+        let invocation = scanned(literal);
+        assert!(matches!(invocation.shape, Shape::Line));
+        assert_eq!(invocation.words, &literal[1..]);
+    }
     // `--` makes the next argument a literal selection, even a command's
     // name or a deployment option's.
     assert_eq!(shape(&["polylogue", "--", "mcp"]), "Line");

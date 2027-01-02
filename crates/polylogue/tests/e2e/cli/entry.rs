@@ -226,3 +226,44 @@ fn command_help_uses_the_topic_with_examples_offline() {
             && checked.contains(&"set")
     );
 }
+
+#[test]
+fn help_and_refusals_use_the_declared_topic_and_machine_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    for topic in ["read", "rows", "search", "status"] {
+        let expected = super::cli(&env, &["help", topic]);
+        assert!(expected.status.success(), "{expected:?}");
+        for args in [[topic, "--help"], [topic, "-h"], ["--help", topic]] {
+            let out = super::cli(&env, &args);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.stdout, "{args:?}");
+        }
+        let output = super::cli(&env, &["--json", topic, "--help"]);
+        assert!(
+            output.status.success() && super::json(&output).is_object(),
+            "{output:?}"
+        );
+    }
+    let syntax = super::cli(&env, &["help", "query"]);
+    let text = std::str::from_utf8(&syntax.stdout).unwrap();
+    assert!(
+        text.contains("NOT title:unknown")
+            && text.contains("query:recent")
+            && !text.contains("keywords"),
+        "{text}"
+    );
+    let machine = super::cli(&env, &["--json", "help", "query"]);
+    assert!(super::json(&machine)["entries"][0]["keywords"].is_array());
+    for args in [
+        ["--json", "status", "--misspelt"],
+        ["status", "--misspelt", "--json"],
+        ["--json", "help", "raed"],
+    ] {
+        let output = super::cli(&env, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let failure = super::json(&output);
+        assert_eq!(failure["outcome"], "error", "{failure}");
+        assert!(failure["error"]["kind"].is_string());
+    }
+}

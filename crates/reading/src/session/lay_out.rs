@@ -1031,7 +1031,7 @@ fn place_cards(
         Some(place) => Some(place),
         None => shown.last_before(entry.place())?.map(|entry| entry.place()),
     };
-    for (part, card_slot) in composed.cards_through(previous, entry.place()) {
+    for (part, card_slot) in composed.cards_in(shown.selected_through(previous, entry.place())) {
         let place = (part, card_slot.seq);
         // A spawned session's card shows its spawning call's objective.
         let call = if card_slot.kind == "spawn" {

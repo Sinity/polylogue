@@ -137,6 +137,15 @@ pub(crate) fn explain(parsed: &Line) -> String {
 pub(crate) fn terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
+
+pub(super) fn terminal_width() -> usize {
+    rustix::termios::tcgetwinsize(io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|&width| width > 0)
+        .unwrap_or(80)
+}
+
 /// `--program FILE` of an outside table: the daemon gets the file's name and
 /// the hash of its content, never the file.
 pub(crate) fn name_programs(parsed: &mut Line) -> io::Result<()> {
@@ -191,7 +200,7 @@ pub(crate) fn read_stdin(parsed: &mut Line, input: &mut impl Read) -> io::Result
 pub(crate) fn refusal(error: Refusal, client: &crate::config::Client, json: bool) -> ExitCode {
     super::fail_with(client.output, json, &error.failure(), &[])
 }
-fn call(
+pub(super) fn call(
     daemon: &crate::client::Address,
     request: &RunnableRequest,
 ) -> Result<Answer<Value>, command_surface::Failure> {
@@ -924,13 +933,7 @@ pub(crate) fn output(
             if eligible {
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
             }
-            let width = eligible.then(|| {
-                rustix::termios::tcgetwinsize(io::stdout())
-                    .ok()
-                    .map(|size| usize::from(size.ws_col))
-                    .filter(|&width| width > 0)
-                    .unwrap_or(80)
-            });
+            let width = eligible.then(terminal_width);
             let text = match line {
                 LineAnswer::Discovery(found) => crate::print::discovery(
                     found,
@@ -969,7 +972,7 @@ pub(crate) fn output(
         LineAnswer::Explained(explanation) => {
             print!(
                 "{}",
-                crate::print::explained(explanation, super::style(client.output))
+                crate::print::explained(explanation, command_surface::Via::Cli)
             );
         }
         LineAnswer::Steps(steps) => {
@@ -1105,7 +1108,10 @@ pub(crate) fn output(
         }
     }
     super::notes(
-        &crate::protocol::notes(answer).cloned().collect::<Vec<_>>(),
+        &crate::protocol::notes(answer)
+            .filter(|note| !crate::print::shows_note(line, note))
+            .cloned()
+            .collect::<Vec<_>>(),
         client.output,
     );
     state.exit_code()
@@ -1147,7 +1153,11 @@ fn text_output(
     .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))
 }
 
-fn remember(client: &crate::config::Client, selection: &str, rows: &crate::protocol::query::Rows) {
+pub(super) fn remember(
+    client: &crate::config::Client,
+    selection: &str,
+    rows: &crate::protocol::query::Rows,
+) {
     let shown = crate::row_numbers::ShownRows {
         selection: selection.into(),
         shown_at: client.clock.now().as_millisecond(),

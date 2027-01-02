@@ -213,7 +213,7 @@ pub(crate) fn line_at(
     let steps = match answer {
         LineAnswer::Listing(found) => return query_for(found, style, via),
         LineAnswer::Discovery(found) => return discovery(found, DiscoveryView::References),
-        LineAnswer::Explained(explanation) => return explained(explanation, style),
+        LineAnswer::Explained(explanation) => return explained(explanation, via),
         LineAnswer::Steps(steps) => &steps.steps,
     };
     let mut out = String::new();
@@ -259,18 +259,67 @@ pub(crate) fn line_at(
 /// selection's plan.
 pub(crate) fn explained(
     explained: &crate::protocol::line::LineExplanation,
-    style: TextStyle,
+    via: command_surface::Via,
 ) -> String {
-    let mut text = String::new();
+    let mut text = format!("scope:      {} (preview only)\n", explained.form.as_str());
     if let Some(name) = &explained.saved_query {
         text.push_str(&format!(
             "read as:    saved query {}, rule 5\n",
             polylogue_render::terminal::escape(name)
         ));
     }
+    if let Some(plan) = &explained.plan {
+        let selection = &plan["explanation"];
+        let program = &selection["program"];
+        if let Some(read_as) = program["read_as"].as_str() {
+            writeln!(
+                text,
+                "matches:    {}",
+                polylogue_render::terminal::escape(read_as)
+            )
+            .unwrap();
+        }
+        let order = &selection["order"];
+        let sort = match order.as_str().or_else(|| order["ranked"].as_str()) {
+            Some("relevance") => "text relevance",
+            Some("similarity") => "semantic similarity",
+            Some("fused") => "combined text and similarity ranks",
+            Some("sorted") => "set by the query transforms",
+            Some("default") => "unit default",
+            _ => "saved result order",
+        };
+        writeln!(text, "order:      {sort}").unwrap();
+        for condition in selection["why"]["defaults"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(clause) = condition["clause"].as_str() {
+                writeln!(
+                    text,
+                    "default:    {}",
+                    polylogue_render::terminal::escape(clause)
+                )
+                .unwrap();
+            }
+        }
+        for issue in program["incomplete"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            writeln!(
+                text,
+                "incomplete: {}",
+                polylogue_render::terminal::escape(issue)
+            )
+            .unwrap();
+        }
+    }
     for (index, step) in explained.steps.iter().enumerate() {
         text.push_str(&format!(
-            "step {}:     would {} ({})\n",
+            "step {}:     {} ({})\n",
             index + 1,
             polylogue_render::terminal::escape(&step.would),
             step.access.as_str()
@@ -279,8 +328,12 @@ pub(crate) fn explained(
     for session in &explained.sessions {
         text.push_str(&session_steps(session));
     }
-    if let Some(plan) = &explained.plan {
-        text.push_str(&format!("plan:\n{}\n", json(plan, style)));
+    if explained.plan.is_some() {
+        text.push_str(if via == command_surface::Via::Mcp {
+            "Full plan and SQL: repeat with format set to json.\n"
+        } else {
+            "Full plan and SQL: repeat with --json --explain.\n"
+        });
     }
     text
 }
@@ -893,6 +946,25 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
     out
 }
 
+/// The table owns row notes and incomplete parts. The envelope also
+/// carries coverage gaps that were never in the table.
+pub(crate) fn shows_note(line: &protocol::line::LineAnswer, note: &str) -> bool {
+    use protocol::line::LineAnswer;
+    let listing = match line {
+        LineAnswer::Listing(listing) => Some(listing.as_ref()),
+        LineAnswer::Discovery(found) => {
+            if found.missing.iter().any(|gap| gap == note) {
+                return true;
+            }
+            found.content.as_deref()
+        }
+        LineAnswer::Steps(_) | LineAnswer::Explained(_) => None,
+    };
+    matches!(listing, Some(protocol::query::Answer::Rows(rows))
+        if rows.incomplete.iter().chain(&rows.notes).any(|shown|shown==note)
+        && (matches!(line,LineAnswer::Listing(_)) || !rows.rows.is_empty() || !rows.incomplete.is_empty()))
+}
+
 /// An answer's failure line and the shared footer (position, hint,
 /// correction, candidates, missing coverage, left out, notes and next calls)
 /// for `via`. An agent's failure line is the shared `failure_line`, which
@@ -907,6 +979,7 @@ pub(crate) fn answer_diagnostics(
     answer: &command_surface::Answer<Value>,
     via: command_surface::Via,
     style: DiagnosticStyle,
+    rendered: Option<&protocol::line::LineAnswer>,
 ) -> String {
     use polylogue_render::terminal::escape;
     let cli = matches!(style, DiagnosticStyle::Cli);
@@ -915,6 +988,23 @@ pub(crate) fn answer_diagnostics(
         envelope: answer.envelope.clone(),
     };
     let mut text = String::new();
+    let unseen = |note: &String| !rendered.is_some_and(|line| shows_note(line, note));
+    shown.envelope.notes.retain(unseen);
+    // Keep navigation and explanations in the machine envelope. The
+    // model needs one usable direction in text, including on the last page.
+    if matches!(
+        rendered,
+        Some(protocol::line::LineAnswer::Listing(_) | protocol::line::LineAnswer::Discovery(_))
+    ) {
+        use protocol::query::paging;
+        let next = &mut shown.envelope.next;
+        let direction = [paging::NEXT, paging::PREVIOUS]
+            .into_iter()
+            .find(|label| paging::call(next, label).is_some());
+        if let Some(direction) = direction {
+            next.retain(|call| !paging::is_paging(&call.label) || call.label == direction);
+        }
+    }
     let mut candidate_lines = String::new();
     if let Some(failure) = answer.failure() {
         match style {
@@ -941,15 +1031,25 @@ pub(crate) fn answer_diagnostics(
         shown.outcome = command_surface::Outcome::Error(failure);
     }
     if let command_surface::Outcome::Degraded { missing, .. } = &answer.outcome {
-        shown.outcome = command_surface::Outcome::Degraded {
-            value: Value::Null,
-            missing: missing.clone(),
-        };
+        let gaps: Vec<_> = missing
+            .iter()
+            .filter(|note| unseen(note))
+            .cloned()
+            .collect();
+        if gaps.is_empty() {
+            text.push_str("Partial results.\n");
+        } else {
+            shown.outcome = command_surface::Outcome::Degraded {
+                value: Value::Null,
+                missing: gaps,
+            };
+        }
     }
-    let next = std::mem::take(&mut shown.envelope.next);
-    if !cli {
-        shown.envelope.next = next.clone();
-    }
+    let next = if cli {
+        std::mem::take(&mut shown.envelope.next)
+    } else {
+        Vec::new()
+    };
     let footer = crate::commands::declarations().render_footer(via, &shown);
     // Candidates of several lines go right after the shared correction lines.
     match footer.find("\nnote: ").or_else(|| footer.find("\nnext: ")) {
@@ -997,7 +1097,12 @@ pub(crate) fn separate_suggestion<'a>(
 /// in the command line's style: each line under the `polylogue:` prefix, the
 /// first one emphasized.
 pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> String {
-    let text = answer_diagnostics(answer, command_surface::Via::Cli, DiagnosticStyle::Cli);
+    let text = answer_diagnostics(
+        answer,
+        command_surface::Via::Cli,
+        DiagnosticStyle::Cli,
+        None,
+    );
     let mut lines = text.lines();
     let mut out = String::new();
     if let Some(first) = lines.next() {
@@ -1025,7 +1130,12 @@ pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool) -> St
             ..Default::default()
         },
     };
-    let text = answer_diagnostics(&shown, command_surface::Via::Cli, DiagnosticStyle::Cli);
+    let text = answer_diagnostics(
+        &shown,
+        command_surface::Via::Cli,
+        DiagnosticStyle::Cli,
+        None,
+    );
     let mut out = String::new();
     for line in text.lines() {
         out.push_str(&polylogue_render::terminal::heading(

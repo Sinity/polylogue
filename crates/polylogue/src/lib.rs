@@ -206,21 +206,8 @@ fn run() -> ExitCode {
             let mut argv = vec!["polylogue".to_owned()];
             argv.extend(words.iter().cloned());
             // `--help` and `-h` as the first word are `help`.
-            let name = match &invocation.shape {
-                Shape::Help => {
-                    argv[1] = "help".into();
-                    Some("help")
-                }
-                Shape::Command(Some(row)) => Some(row.name),
-                _ => None,
-            };
-            if let Some(name) = name
-                && let [command @ .., flag] = words.as_slice()
-                && matches!(flag.as_str(), "--help" | "-h")
-                && command.iter().map(String::as_str).eq(name.split(' '))
-            {
-                argv.truncate(1);
-                argv.extend(["help".to_owned(), name.to_owned()]);
+            if matches!(invocation.shape, Shape::Help) {
+                argv[1] = "help".into();
             }
             let matches = match cli::command().try_get_matches_from(&argv) {
                 Ok(matches) => matches,
@@ -229,7 +216,7 @@ fn run() -> ExitCode {
                     if start.hook {
                         return hook_startup_error(error);
                     }
-                    return cli::parse_error(error, process.output);
+                    return cli::parse_error(error, process.output, invocation.json);
                 }
             };
             if !keeps_sigpipe_ignored(&matches) {
@@ -256,7 +243,11 @@ fn run() -> ExitCode {
                 Ok(client) => client,
                 Err(exit) => return exit,
             };
-            let parsed = match cli::line::parse(words, cli::run_line::terminal()) {
+            let terminal = cli::run_line::terminal();
+            if terminal && words.is_empty() {
+                return cli::home::run(&client);
+            }
+            let parsed = match cli::line::parse(words, terminal) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     return cli::fail_with(process.output, invocation.json, &error.failure(), &[]);
