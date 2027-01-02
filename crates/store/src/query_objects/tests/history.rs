@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn recorded_run_checks_both_identities_and_keeps_a_pending_beginning() {
+    let beginning = run(
+        &sample_object("sessions"),
+        "listing",
+        1,
+        ReadPosition {
+            index_instance: "synthetic".into(),
+            index: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
+        },
+    );
+    let mut completed = outcome(&beginning, 3);
+    let mut row = RunRow {
+        binding_hash: completed.binding_hash.to_string(),
+        run_hash: completed.run_hash.to_string(),
+        begin_record: Some(crate::encoding::pack_json(&beginning).unwrap()),
+        outcome_record: None,
+    };
+    let id = beginning.id.as_str();
+    assert_eq!(row.records(id).unwrap(), (Some(beginning.clone()), None));
+    let other = run_id("other");
+    assert!(row.records(other.as_str()).is_err());
+    // Matching binding and run hashes alone do not authenticate the outcome's ID.
+    completed.run = other;
+    row.outcome_record = Some(crate::encoding::pack_json(&completed).unwrap());
+    assert!(row.records(id).is_err());
+}
+
+#[test]
 fn completed_history_acknowledges_one_committed_record() {
     let archive = WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
@@ -58,10 +89,9 @@ fn completed_history_acknowledges_one_committed_record() {
             .unwrap(),
         object
     );
-    assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
     assert_eq!(
-        reader.query_run_outcome(&expected.id).unwrap().unwrap(),
-        completed
+        reader.recorded_run(&expected.id).unwrap(),
+        (Some(expected), Some(completed))
     );
 }
 

@@ -496,12 +496,10 @@ fn missing_startup_credential_stops_before_the_first_request() {
     ))
     .0;
     assert_eq!(status["embedding"]["state"], "stopped");
-    assert!(
-        status["embedding"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("polylogue set embed.calls off")
-    );
+    let reason = status["embedding"]["reason"].as_str().unwrap();
+    assert!(reason.contains("set `embed.calls` to `off` in this archive"));
+    // The daemon cannot know which --archive or --corpus the caller selected.
+    assert!(!reason.contains("polylogue set"));
     daemon.set("embed.calls", "off");
     assert!(matches!(fill(&mut stage, &daemon), Turn::Off(_)));
 }
@@ -655,7 +653,7 @@ fn an_answer_that_cannot_be_stored_is_counted_and_not_asked_for_again() {
         now.reason.as_deref(),
         Some(
             format!(
-                "{reason}. No retries until restart or calls are toggled. To keep calls off, run `polylogue set embed.calls off`."
+                "{reason}. Retries require a restart or a change to `embed.calls`. To keep calls off, set `embed.calls` to `off` in this archive."
             )
             .as_str()
         )

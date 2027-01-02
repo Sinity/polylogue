@@ -9,7 +9,7 @@ use crate::protocol::{
 };
 use command_surface::{Deadline, LatencyClass, RunnableRequest};
 use polylogue_model::live::LiveState;
-use polylogue_render::{commands::shell_line, cut, terminal::inline};
+use polylogue_render::{commands::shell_line, results::wrap_text, terminal::inline};
 use serde_json::json;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -122,7 +122,12 @@ pub(super) fn render(
     now: i64,
 ) -> String {
     let mut lines = Vec::new();
-    let mut line = |text: String| lines.push(cut(&inline(&text), width, true));
+    // Titles are compacted by Conversation. Faults often end with the
+    // actionable reason after a long path, so keep the entire diagnostic.
+    let mut line = |text: String| {
+        let safe = inline(&text);
+        lines.extend(wrap_text(&safe, width).into_iter().map(str::to_owned));
+    };
     line(format!("polylogue   {}", status.headline.in_a_line()));
     if let Some(message) = capture(status) {
         line(message);
@@ -192,7 +197,7 @@ pub(super) fn render(
         }
     }
     // Preserve complete commands even on narrow terminals and when the
-    // selected archive is a long path. Only descriptive text may be cut.
+    // selected archive is a long path. Let the terminal soft-wrap them.
     lines.push(String::new());
     let mut action = |label: &str, words: &[&str]| {
         lines.push(format!("{label:<8}{}", inline(&shell_line(words))));

@@ -171,6 +171,21 @@ fn an_origin_without_messages_is_degraded_but_not_by_one_empty_session() {
     }
     let row = &rows(&archive, walked(), 60_000)[0];
     assert_eq!(row.reason.as_deref(), Some("no_messages"));
+    // The same five declarations from a single export count as one input.
+    let db = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
+    let moved = db
+        .execute(
+            "UPDATE session_parse SET input_pk=(SELECT min(input_pk) FROM session_parse)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(moved, 5);
+    assert_eq!(rows(&archive, walked(), 60_000)[0].reason, None);
+    db.execute("UPDATE parse_state SET unreadable=1 WHERE input_pk=(SELECT min(input_pk) FROM session_parse)", []).unwrap();
+    assert_eq!(
+        rows(&archive, walked(), 60_000)[0].reason.as_deref(),
+        Some("no_messages")
+    );
 }
 
 #[test]

@@ -333,7 +333,7 @@ impl Stage {
             Turn::Stopped(reason) => (
                 "stopped",
                 Some(format!(
-                    "{reason}. No retries until restart or calls are toggled. To keep calls off, run `polylogue set embed.calls off`."
+                    "{reason}. Retries require a restart or a change to `embed.calls`. To keep calls off, set `embed.calls` to `off` in this archive."
                 )),
             ),
         };

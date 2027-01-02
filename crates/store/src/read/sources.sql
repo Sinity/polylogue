@@ -45,10 +45,13 @@ SELECT f.*, row_number() OVER (ORDER BY f.name) AS pk, CASE WHEN problem IS NOT 
     ) AND (
       SELECT coalesce(sum(refused), 0) > 0 AND (f.sessions > 0 OR count(stated) > 0)
           OR count(DISTINCT stated) >= 5 FROM (
-        SELECT p.unreadable AS refused, iif(t.id IS NULL, NULL, k.pk) AS stated
+        -- One input can state thousands of sessions. Only its first
+        -- matching session matters, and a refusal belongs to the chain.
+        SELECT p.unreadable AS refused, CASE WHEN EXISTS (
+          SELECT 1 FROM main.session_parse s CROSS JOIN main.session t ON t.id=s.session_id
+          WHERE s.input_pk=k.pk AND s.chain=p.chain AND t.origin=f.name
+        ) THEN k.pk END AS stated
         FROM main.catch_up_order a CROSS JOIN main.input_key k ON k.id=a.input
         CROSS JOIN main.parse_state p ON p.input_pk=k.pk
-        LEFT JOIN main.session_parse s ON s.input_pk=k.pk AND s.chain=p.chain
-        LEFT JOIN main.session t ON t.id=s.session_id AND t.origin=f.name
         WHERE a.format=f.name AND a.seen_at > f.newest - 3600000)
     ) THEN 'no_messages' END AS reason FROM facts f

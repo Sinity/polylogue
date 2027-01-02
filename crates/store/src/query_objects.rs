@@ -279,6 +279,25 @@ row! {
 }
 
 impl RunRow {
+    fn records(&self, id: &str) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
+        let run = self.begun()?;
+        if run.as_ref().is_some_and(|run| run.id.as_str() != id) {
+            return Err(StoreError::stored_data(
+                "stored run beginning names another run",
+            ));
+        }
+        let outcome = self.ended()?;
+        if outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.run.as_str() != id)
+        {
+            return Err(StoreError::stored_data(
+                "stored run completion names another run",
+            ));
+        }
+        Ok((run, outcome))
+    }
+
     fn begun(&self) -> Result<Option<QueryRun>> {
         self.begin_record
             .as_deref()
@@ -311,7 +330,7 @@ pub(crate) fn run_parts(
     id: &str,
 ) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
     let row = conn.one(&RunRow::OF, [id])?;
-    Ok((row.begun()?, row.ended()?))
+    row.records(id)
 }
 
 pub(crate) fn lookup_run(
@@ -418,14 +437,14 @@ impl Reader<'_> {
         row.map_or(Ok(None), |row| row.ended())
     }
 
-    /// Both records of a run.
-    pub(crate) fn recorded_run(
+    /// Read both records from one row. Either half can arrive first.
+    pub fn recorded_run(
         &self,
         id: &polylogue_model::RunId,
     ) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
         let row = self.conn()?.maybe(&RunRow::OF, [id.as_str()])?;
         self.check()?;
-        row.map_or(Ok((None, None)), |row| Ok((row.begun()?, row.ended()?)))
+        row.map_or(Ok((None, None)), |row| row.records(id.as_str()))
     }
 }
 
