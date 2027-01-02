@@ -395,7 +395,7 @@ fn similar(
         annotations::quoted(text)
     );
     let answer = ReadLimit::timed(SEMANTIC, || {
-        crate::daemon::query::recall_page(
+        crate::daemon::query::candidate_page(
             brief.reader,
             crate::daemon::query::QueryRequest {
                 cursor,

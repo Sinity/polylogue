@@ -106,7 +106,7 @@ pub(super) fn find(
     ] {
         let fields = fields.map(str::to_owned);
         let read = || {
-            query::page(
+            query::candidate_page(
                 reader,
                 QueryRequest {
                     fields: &fields,
