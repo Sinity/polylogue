@@ -60,7 +60,7 @@ struct Summary {
     /// Its key in `summary_state`; stable across versions.
     name: &'static str,
     /// Bumped when the rules change; every session is computed again.
-    version: Version,
+    version: i64,
     kind: Kind,
 }
 
@@ -72,78 +72,23 @@ enum Kind {
     /// Computed when explicit ancestry changes or the rule moves.
     Lineage(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// An ordered summary ([`ordered`]), resumed from saved state.
-    Ordered,
+    Ordered(ordered::Source),
     /// Derived entirely from message and call rows. Can run without a checkpoint.
     Messages(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
     /// Stateless evidence from the first changed message or event, inclusive.
     Suffix(fn(&Connection, i64, &mut Output, Key) -> Result<()>),
-    /// Computed from the ordered summaries and the session's records, every
-    /// time the ordered summaries run.
-    AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
 }
 
-/// Rule versions stay readable; no summary reads the price catalog (costs
-/// are priced on read, [`crate::cost`]); the ordered summaries share one
-/// digest of their declarations ([`ordered::version`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Version {
-    Rules(i64),
-    Ordered,
-}
-
-impl Version {
-    fn resolve(self) -> String {
-        match self {
-            Self::Rules(n) => n.to_string(),
-            Self::Ordered => ordered::version(),
-        }
-    }
-}
-
-/// Row values and summaries in application order. The ordered summaries resume,
-/// run and publish together, so they are one entry with one stamp.
-const ALL: &[Summary] = &[
-    tool_calls::COMMAND_NORM,
-    lineage::SUMMARY,
-    Summary {
-        name: ordered::NAME,
-        version: Version::Ordered,
-        kind: Kind::Ordered,
-    },
-    links::SUMMARY,
-    counts::TOOL_COUNTS,
-    session::SUMMARY,
-    triage::SUMMARY,
-    tokens::SUMMARY,
-];
-
-pub(crate) fn from_rows(name: &str) -> bool {
-    ALL.iter()
-        .any(|rule| rule.name == name && matches!(rule.kind, Kind::Messages(_) | Kind::Suffix(_)))
-}
-
-/// The stamp in `summary_state` that says whether the session summary
-/// `name` is current: an ordered summary's is the one they share.
-pub(crate) fn publication(name: &str) -> &str {
-    if ordered::DECLARED.iter().any(|&(member, _)| member == name) {
-        ordered::NAME
-    } else {
-        name
-    }
-}
-
-/// What meta `summary_versions` records: every stamp, and for diagnostics
-/// each rule the ordered stamp covers.
-fn recorded(current: &Versions) -> BTreeMap<String, String> {
-    current
-        .iter()
-        .map(|(name, version)| ((*name).to_owned(), version.clone()))
-        .chain(
-            ordered::DECLARED
-                .iter()
-                .map(|(name, version)| (format!("{}/{name}", ordered::NAME), version.to_string())),
-        )
-        .collect()
+fn rules() -> impl Iterator<Item = &'static Summary> {
+    const OTHER: &[Summary] = &[
+        tool_calls::COMMAND_NORM,
+        lineage::SUMMARY,
+        links::SUMMARY,
+        counts::TOOL_COUNTS,
+        triage::SUMMARY,
+        tokens::SUMMARY,
+    ];
+    OTHER.iter().chain(ordered::DECLARED)
 }
 
 /// What one session's summaries computed in one step: the rows the writer
@@ -153,6 +98,7 @@ pub(crate) struct Output {
     pub lineage: Option<polylogue_model::read::SessionLineage>,
     pub command_norm: Vec<(i64, Option<String>)>,
     pub counts: Option<counts::Projection>,
+    #[cfg(test)]
     pub inputs: Option<session::Spans>,
     /// The intervals the span fold emitted, from this ordinal on.
     pub interval_first: usize,
@@ -178,8 +124,8 @@ pub(crate) type Versions = BTreeMap<&'static str, String>;
 
 /// Every declared summary and row value with its current version.
 pub(crate) static VERSIONS: std::sync::LazyLock<Versions> = std::sync::LazyLock::new(|| {
-    ALL.iter()
-        .map(|rule| (rule.name, rule.version.resolve()))
+    rules()
+        .map(|rule| (rule.name, rule.version.to_string()))
         .collect()
 });
 
@@ -194,7 +140,7 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
     Ok(conn
         .prepare_cached(&format!(
             "SELECT {} FROM session s WHERE s.pk = ?1",
-            crate::session_sql::current("s", publication(name))
+            crate::session_sql::current("s", name)
         ))?
         .query_row([pk], |row| row.get(0))
         .optional()?
@@ -214,7 +160,7 @@ pub(crate) fn mark(
 ) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO summary_pending(session_pk, from_order, observed_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(session_pk) DO UPDATE SET from_order = min(from_order, excluded.from_order),
+         ON CONFLICT(session_pk) DO UPDATE SET rows_changed=1, from_order = min(from_order, excluded.from_order),
            observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
                               WHEN observed_at IS NULL THEN excluded.observed_at
                               ELSE max(observed_at, excluded.observed_at) END,
@@ -223,11 +169,8 @@ pub(crate) fn mark(
     )?
     .query_row(params![session_pk, from.0, observed_at], |r| r.get::<_, i64>(0))
     .and_then(|marked| {
-        // The pending row already carries the first change. No fold can
-        // ask for marks after a counter smaller than zero. An edit past
-        // the last row still needs a witness to distinguish it from a
-        // rule or lineage change (session_sql::ROWS_UNCHANGED).
-        if marked == 0 && *from != Key::past_every_row() {
+        // A writer can only have taken an earlier mark after the first.
+        if marked == 0 {
             return Ok(0);
         }
         conn.prepare_cached(
@@ -404,15 +347,15 @@ fn mark_repeats(tx: &Connection, pk: i64) -> Result<(Vec<duplicates::Change>, Ve
     Ok((marks, moved))
 }
 
-/// Marks every session pending from the start for the convergence tests.
-#[cfg(test)]
-pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "INSERT INTO summary_pending(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
-         ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1",
+/// A refill replaces every row of every session.
+pub(crate) fn mark_every_session(conn: &Connection) -> Result<u64> {
+    let marked = conn.execute(
+        "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+         SELECT pk, X'', last_active_at FROM session WHERE true
+         ON CONFLICT(session_pk) DO UPDATE SET rows_changed=1, from_order=X'', marked=marked+1",
         [],
     )?;
-    Ok(())
+    Ok(marked as u64)
 }
 
 /// Computes every due session's summaries on `index` alone, reading and
@@ -464,11 +407,11 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         Some(json) => serde_json::from_str(&json)?,
         None => BTreeMap::new(),
     };
-    let recorded = recorded(current);
-    let moved: Vec<_> = recorded
+
+    let moved: Vec<_> = current
         .iter()
         .filter_map(|(name, version)| {
-            let previous = stored.get(name).map(String::as_str);
+            let previous = stored.get(*name).map(String::as_str);
             let version = version.as_str();
             (previous != Some(version)).then_some((name, previous, version))
         })
@@ -492,15 +435,15 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         )?;
         let queued = tx.execute(
             &format!(
-                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-                 SELECT s.pk, X'FF', s.last_active_at FROM session s WHERE {}
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at, rows_changed)
+                 SELECT s.pk, X'FF', s.last_active_at, 0 FROM session s WHERE {}
                  ON CONFLICT(session_pk) DO NOTHING",
                 behind("s.pk")
             ),
             [&stamps],
         )?;
         let sessions = existing + queued;
-        crate::meta_set(&tx, "summary_versions", serde_json::to_string(&recorded)?)?;
+        crate::meta_set(&tx, "summary_versions", stamps)?;
         tx.commit()?;
         if sessions > 0 {
             let seconds = started.elapsed().as_secs_f64();
@@ -830,6 +773,7 @@ impl<'a> Pass<'a> {
             }
             let changed = tool_calls::normalize(&tx, job.pk)?;
             if !changed.is_empty() {
+                job.ordered = true;
                 job.stamps.retain(|&stamp| stamp != name);
                 updates.push(SessionWrite {
                     pk: job.pk,
@@ -912,31 +856,19 @@ impl Prepared {
             return Ok(None);
         };
         let mut stamps = Vec::new();
-        let mut needs_fold = false;
+
         if token.changed.is_some() {
             let stored = stored_versions(snapshot, pk)?;
-            for rule in ALL {
+            for rule in rules() {
                 if stored.get(rule.name) != versions.get(rule.name) {
                     stamps.push(rule.name);
-                    needs_fold |= !matches!(
-                        rule.kind,
-                        Kind::Messages(_) | Kind::Suffix(_) | Kind::Lineage(_)
-                    );
                 }
             }
         }
-        // Only a published transcript with no edits can skip the ordered
-        // read. Use the same evidence as readers, including the witness
-        // left by a real edit past the last row.
-        let ordered = needs_fold
+        let ordered = pending.rows_changed
             || token.summary.is_none()
-            || (!pending.lineage && stamps.is_empty())
             || !snapshot.exists(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM summary_pending dd JOIN transcript_state t
-                    ON t.session_pk=dd.session_pk WHERE dd.session_pk=?1 AND {})",
-                    crate::session_sql::ROWS_UNCHANGED
-                ),
+                "SELECT EXISTS(SELECT 1 FROM transcript_state WHERE session_pk=?1)",
                 [pk],
             )?;
         let kib = match allowance {
@@ -1009,7 +941,7 @@ impl Prepared {
         let mut from_start = 0;
         let mut messages = ordered::MessageChange::Replay;
         if ordered {
-            let from = if result.stamps.contains(&ordered::NAME) {
+            let from = if ordered::moved(&result.stamps) {
                 &Key::start()
             } else {
                 &pending.from
@@ -1052,8 +984,10 @@ impl Prepared {
             result.transcript = run.transcript;
             result.output = run.output;
             messages = run.messages;
+        } else if ordered::moved(&result.stamps) {
+            ordered::refresh(snapshot, pk, &result.stamps, &mut result.output)?;
         }
-        for rule in ALL {
+        for rule in rules() {
             let moved = result.stamps.contains(&rule.name);
             let out = &mut result.output;
             match rule.kind {
@@ -1070,7 +1004,6 @@ impl Prepared {
                     };
                     compute(snapshot, pk, out, from)?;
                 }
-                Kind::AfterOrdered(compute) if ordered => compute(snapshot, pk, out)?,
                 Kind::Lineage(compute) if moved || pending.lineage => compute(snapshot, pk, out)?,
                 _ => {}
             }
@@ -1139,6 +1072,7 @@ struct Progress {
 struct SummaryPending {
     from: Key,
     lineage: bool,
+    rows_changed: bool,
 }
 
 /// What a session's summaries were computed from: the change counter of
@@ -1159,14 +1093,14 @@ impl Token {
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, SummaryPending)>> {
         let pending = conn
             .prepare_cached(
-                "SELECT marked, from_order, lineage FROM summary_pending WHERE session_pk = ?1",
+                "SELECT marked, from_order, lineage, rows_changed FROM summary_pending WHERE session_pk = ?1",
             )?
             .query_row([pk], |r| {
                 Ok((
                     r.get(0)?,
                     SummaryPending {
                         from: Key(r.get(1)?),
-                        lineage: r.get(2)?,
+                        lineage: r.get(2)?, rows_changed: r.get(3)?,
                     },
                 ))
             })
@@ -1279,7 +1213,11 @@ impl Applied {
                     // The new commit fences stale writers, but the same published
                     // end still describes those rows. Never advance a normalization
                     // step, a deleted session or an unpublished candidate.
-                    if !accepted || !write.finish || session.token.changed.is_none() {
+                    if !accepted
+                        || !write.finish
+                        || session.token.changed.is_none()
+                        || ordered::moved(&session.stamps)
+                    {
                         return None;
                     }
                     return Some((
@@ -1337,7 +1275,9 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         if current != Some(session.token) {
             // A new publication can restart the mark counter. Neither
             // its marks nor its process rows belong to this fold.
-            if current.is_some_and(|now| now.summary == session.token.summary) {
+            if !ordered::moved(&session.stamps)
+                && current.is_some_and(|now| now.summary == session.token.summary)
+            {
                 keep_before_recent(tx, session)?;
             }
             applied.push(false);
@@ -1347,8 +1287,10 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         if !write.finish {
             // The new command values and the rewind survive interruption together.
             forget_marks(tx, session)?;
-            tx.prepare_cached("UPDATE summary_pending SET from_order = X'' WHERE session_pk = ?1")?
-                .execute([session.pk])?;
+            tx.prepare_cached(
+                "UPDATE summary_pending SET rows_changed=1, from_order = X'' WHERE session_pk = ?1",
+            )?
+            .execute([session.pk])?;
         }
         let counter = match commit {
             Some(counter) => counter,
@@ -1374,19 +1316,31 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         if let Some((from, found)) = &session.output.links {
             links::apply(tx, session.pk, from, found)?;
         }
-        if let Some(folded) = &session.folded {
+        let start = Key::start();
+        let after = session.folded.as_ref().map_or(&start, |fold| &fold.after);
+        if session.output.live.facts.is_some() {
             live::apply(
                 tx,
                 session.pk,
-                &folded.after,
-                folded.replace_processes,
+                after,
+                session
+                    .folded
+                    .as_ref()
+                    .is_none_or(|fold| fold.replace_processes),
                 &session.output.live,
                 counter,
             )?;
-            if let Some(found) = &session.output.work {
-                work::apply_spans(tx, session.pk, &folded.after, None, found)?;
-                work::apply_places(tx, session.pk, found)?;
-            }
+        }
+        if let Some(found) = &session.output.work {
+            work::apply_spans(tx, session.pk, after, None, found)?;
+            work::apply_places(tx, session.pk, found)?;
+        }
+        if session.folded.is_none() && ordered::moved(&session.stamps) {
+            // The joint state still carries the previous semantics.
+            tx.prepare_cached("DELETE FROM summary_resume WHERE session_pk=?1")?
+                .execute([session.pk])?;
+        }
+        if let Some(folded) = &session.folded {
             ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
             if let Some((from, _, _)) = &session.output.whole_intervals {
                 // The stored intervals are no longer those these states emitted.

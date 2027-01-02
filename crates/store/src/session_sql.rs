@@ -326,21 +326,13 @@ pub fn display_title(s: &str) -> String {
     )
 }
 
-/// A single lineage or rule change leaves message and call inputs intact.
-/// A first edit past the last row also has marked=0, but leaves a summary_mark.
-/// Mixed causes advance the counter. Renormalizing commands resets the key.
-pub(crate) const ROWS_UNCHANGED: &str = "(dd.from_order=X'FF' AND dd.marked=0
-      AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";
-
-/// The stamp must match even when no work is pending. Token, tool count, link and triage
-/// facts depend only on rows, so ancestry and other rules leave them
-/// usable. Ordered values still wait for publication of the whole fold.
+/// A pending edit invalidates row consumers. Rule changes affect only
+/// their own stamps, and repeated lineage marks carry no row evidence.
 pub fn current(s: &str, name: &str) -> String {
-    let name = crate::summary::publication(name);
-    let cause = if crate::summary::from_rows(name) {
-        format!(" AND NOT {ROWS_UNCHANGED}")
+    let cause = if name == "lineage" {
+        " AND dd.lineage=1"
     } else {
-        String::new()
+        " AND dd.rows_changed=1"
     };
     format!(
         "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk{cause}) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
@@ -361,8 +353,17 @@ pub fn span(s: &str, column: &str) -> String {
     )
 }
 
+pub(crate) fn count_owner(column: &str) -> &'static str {
+    if matches!(column, "tool_call_count" | "error_count") {
+        "tool_counts"
+    } else {
+        "counts"
+    }
+}
+
 pub fn current_count(s: &str, column: &str) -> String {
-    format!("CASE WHEN {} THEN {s}.{column} END", current(s, "counts"))
+    let owner = count_owner(column);
+    format!("CASE WHEN {} THEN {s}.{column} END", current(s, owner))
 }
 
 /// Without branch or duplicate marks, every message is an own message.
@@ -375,8 +376,8 @@ pub(crate) fn unmarked(session_pk: &str) -> String {
     )
 }
 
-/// The most frequent stated model. Counts and completion values publish
-/// together in the ordered fold. Without branch or duplicate marks they
+/// The most frequent stated model. Counts and completion values must
+/// both be current. Without branch or duplicate marks they
 /// cover the same messages as the raw query, except that completion omits
 /// empty model names. A strict majority wins even if every other message
 /// names the empty string. Leave ties and all other cases to the raw query.
@@ -384,9 +385,10 @@ pub(crate) fn model(s: &str) -> String {
     format!(
         "coalesce((SELECT v.value FROM session_field_count v
                    WHERE v.session_pk={s}.pk AND v.field='model' AND v.count > {messages}/2
-                     AND {unmarked}),
+                     AND {values} AND {unmarked}),
                   (SELECT x.model FROM message x WHERE x.session_pk={s}.pk AND x.model IS NOT NULL
                    GROUP BY x.model ORDER BY count(*) DESC LIMIT 1))",
+        values = current(s, "values"),
         messages = current_count(s, "message_count"),
         unmarked = unmarked(&format!("{s}.pk")),
     )

@@ -711,12 +711,8 @@ pub(crate) enum ResumeCheck {
 /// A summary computed by folding a session's rows in order.
 pub(crate) trait OrderedSummary {
     type State: Serialize + DeserializeOwned + Default;
-    /// Its name in diagnostics and in [`DECLARED`]; readers asking whether
-    /// it is current resolve it to [`NAME`], the one stamp of every
-    /// ordered summary.
+    /// The publication key and its independent semantic version.
     const NAME: &'static str;
-    /// Bumped when its rules change; it moves [`version`], so every session
-    /// is folded again.
     const VERSION: i64;
     fn step(
         state: &mut Self::State,
@@ -737,13 +733,17 @@ trait Visit {
     fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()>;
 }
 
-/// Declares the ordered summaries once: from this list follow their states
-/// stored together ([`States`], one read serves them all), the pass over
-/// them ([`States::each`]) and their declarations ([`DECLARED`]), which
-/// [`version`] digests into their one stamp.
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Both,
+    Messages,
+    Events,
+    FirstPrompt,
+}
+
+/// The same declarations drive joint suffix reads and rule-only refreshes.
 macro_rules! ordered_summaries {
-    ($($field:ident: $summary:ty),* $(,)?) => {
-        /// Every ordered summary's state, stored together.
+    ($( $field:ident: $summary:ty => $source:ident),* $(,)?) => {
         #[derive(Default, Serialize, Deserialize)]
         pub(crate) struct States {
             $($field: <$summary as OrderedSummary>::State,)*
@@ -754,41 +754,92 @@ macro_rules! ordered_summaries {
                 $(visit.visit::<$summary>(&mut self.$field)?;)*
                 Ok(())
             }
+
+            fn selected(&mut self, names: &[&str], visit: &mut impl Visit) -> Result<()> {
+                $(if names.contains(&<$summary as OrderedSummary>::NAME) {
+                    visit.visit::<$summary>(&mut self.$field)?;
+                })*
+                Ok(())
+            }
         }
 
-        /// The name and rule version of every ordered summary.
-        pub(super) const DECLARED: &[(&str, i64)] = &[
-            $((<$summary as OrderedSummary>::NAME, <$summary as OrderedSummary>::VERSION),)*
+        pub(super) const DECLARED: &[super::Summary] = &[
+            $(super::Summary { name: <$summary as OrderedSummary>::NAME,
+                version: <$summary as OrderedSummary>::VERSION, kind: super::Kind::Ordered(Source::$source) },)*
         ];
     };
 }
 
-/// The key in `summary_state` of every ordered summary together: they share
-/// one checkpoint, run together and publish together, so one stamp tracks
-/// them.
-pub(super) const NAME: &str = "ordered";
-
-/// Only the calculations determine whether an answer is current.
-/// Changes to stored resume hints belong to the summary group's SQL steps.
-pub(super) fn version_of(members: &[(&str, i64)]) -> String {
-    let canonical = serde_json::json!([NAME, members]).to_string();
-    let digest = blake3::hash(canonical.as_bytes()).to_hex();
-    format!("{NAME}-{}", &digest[..16])
-}
-
-/// The stamp of the declared ordered summaries.
-pub(super) fn version() -> String {
-    version_of(DECLARED)
+pub(super) fn moved(names: &[&str]) -> bool {
+    DECLARED.iter().any(|rule| names.contains(&rule.name))
 }
 
 ordered_summaries! {
-    counts: super::counts::Counts,
-    inputs: super::session::Inputs,
-    span: super::span::SessionSpan,
-    values: super::values::Values,
-    title: super::title::Title,
-    live: super::live::Live,
-    work: super::work::Work,
+    counts: super::counts::Counts => Both,
+    inputs: super::session::Inputs => Messages,
+    span: super::span::SessionSpan => Both,
+    values: super::values::Values => Messages,
+    title: super::title::Title => FirstPrompt,
+    live: super::live::Live => Events,
+    work: super::work::Work => Messages,
+}
+
+/// A rule move has no edited suffix and cannot publish a joint checkpoint.
+/// Read only the sources of the affected folds, with the usual row ordering.
+pub(super) fn refresh(
+    conn: &Connection,
+    pk: i64,
+    names: &[&str],
+    out: &mut super::Output,
+) -> Result<()> {
+    let cx = Context::new(conn, pk);
+    let mut states = States::default();
+    let mut reader = Rows::after(pk, &Key::start());
+    let (mut messages, mut events, mut prompt) = (false, false, false);
+    for rule in DECLARED.iter().filter(|r| names.contains(&r.name)) {
+        match rule.kind {
+            super::Kind::Ordered(Source::Both) => {
+                messages = true;
+                events = true;
+            }
+            super::Kind::Ordered(Source::Messages) => messages = true,
+            super::Kind::Ordered(Source::Events) => events = true,
+            super::Kind::Ordered(Source::FirstPrompt) => prompt = true,
+            _ => unreachable!("ordered declarations"),
+        }
+    }
+    if !events {
+        reader.events.skip();
+    }
+    if !messages && !prompt {
+        reader.messages.skip();
+    }
+    while let Some(row) = reader.next(conn)? {
+        let mut step = Step {
+            row: &row,
+            cx: &cx,
+            out,
+            restart: None,
+        };
+        states.selected(names, &mut step)?;
+        if step.restart.is_some() {
+            return Err(crate::StoreError::internal(
+                "a fold from the beginning requested an earlier state",
+            ));
+        }
+        #[cfg(any(test, feature = "fixture"))]
+        ROWS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !messages && prompt && matches!(states.title, super::title::State::Seen(_)) {
+            prompt = false;
+            reader.messages.skip();
+        }
+    }
+    states.selected(names, &mut Rest)?;
+    states.selected(names, &mut End { cx: &cx, out })?;
+    if let Some(counts) = &mut out.counts {
+        counts.replace_messages();
+    }
+    Ok(())
 }
 
 /// Steps every ordered summary over one row, noting the first that has to

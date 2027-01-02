@@ -4,7 +4,7 @@
 //! A script’s result can change which earlier calls count. Use the calls
 //! already selected by a full timing replay, or group them here at the end.
 use super::ordered::{Context, MessageChange, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
-use super::{Kind, Output, Summary, Version};
+use super::{Kind, Output, Summary};
 use crate::Result;
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
 use rusqlite::{Connection, params};
@@ -36,7 +36,14 @@ pub(crate) struct Projection {
 #[derive(Debug, PartialEq, Eq)]
 enum Calls {
     Keep,
+    Messages,
     Replace(Option<String>),
+}
+
+impl Projection {
+    pub(super) fn replace_messages(&mut self) {
+        self.tool_counts = Calls::Messages;
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -103,7 +110,7 @@ impl OrderedSummary for Counts {
 /// Compute the groups and both call totals together before publication.
 pub(super) const TOOL_COUNTS: Summary = Summary {
     name: "tool_counts",
-    version: Version::Rules(1),
+    version: 1,
     kind: Kind::Messages(|conn, pk, out, messages| {
         // Pairing a result marks the call's message, even when the result
         // came from a background event. A new rule always requests Replay.
@@ -280,6 +287,25 @@ pub(crate) fn read(conn: &Connection, pk: i64, current: bool) -> Result<Value> {
 
 pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result<()> {
     let c = &projection.value;
+    if matches!(projection.tool_counts, Calls::Messages) {
+        tx.prepare_cached(
+            "UPDATE session SET message_count=?2,human_prompt_count=?3,human_command_count=?4,
+             word_count=?5,human_word_count=?6,model_word_count=?7,thinking_count=?8,
+             compaction_count=?9 WHERE pk=?1",
+        )?
+        .execute(params![
+            pk,
+            c.messages,
+            c.human_prompts,
+            c.human_commands,
+            c.words,
+            c.human_words,
+            c.model_words,
+            c.thinking_messages,
+            c.compactions
+        ])?;
+        return Ok(());
+    }
     let Calls::Replace(groups) = &projection.tool_counts else {
         // The only event-derived column. Avoid rewriting the published
         // message counts and call breakdown on ordinary event appends.

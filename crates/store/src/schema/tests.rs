@@ -381,6 +381,7 @@ fn a_group_gains_a_later_file_and_keeps_its_rows() {
         let version = versions.get_mut(group.name).unwrap();
         version.steps = match group.name {
             "parse" => 5,
+            "summary" => 3,
             "work_indexes" => 1,
             "capture_facts" => 2,
             "places" => 1,
@@ -915,7 +916,19 @@ fn dropping_a_retired_group_forgets_its_stamp_and_queue_entry_together() {
 
 #[test]
 fn splitting_link_publication_is_atomic_and_preserves_pending_edits() {
-    let (conn, mut versions) = index();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        if group.name == "summary" {
+            conn.execute_batch(&group.steps[..2].concat()).unwrap();
+        } else {
+            group.run(&conn, 0).unwrap();
+        }
+    }
+    let mut versions: BTreeMap<_, _> = GROUPS
+        .iter()
+        .map(|g| (g.name.to_owned(), g.version()))
+        .collect();
     versions.get_mut("summary").unwrap().steps = 2;
     record(&conn, &versions);
     conn.execute_batch(
@@ -924,7 +937,7 @@ fn splitting_link_publication_is_atomic_and_preserves_pending_edits() {
           (2,'claude-code:b','claude-code','b','main',8),
           (3,'claude-code:c','claude-code','c','main',9);
          INSERT INTO summary_state VALUES
-          ('ordered',1,'ordered-cd128ab3d2323263'),
+          ('ordered',1,'ordered-cd128ab3d2323263'),('session',1,'8'),
           ('ordered',2,'ordered-cd128ab3d2323263'),
           ('ordered',3,'unrelated');
          INSERT INTO summary_pending(session_pk,from_order,marked) VALUES(2,X'04',3);
@@ -937,14 +950,17 @@ fn splitting_link_publication_is_atomic_and_preserves_pending_edits() {
         conn.query_row("SELECT group_concat(name||'='||version,',' ORDER BY name) FROM summary_state WHERE session_pk=1",[],|row| row.get::<_,String>(0)).unwrap()
     };
     assert!(check_groups(&conn).is_err());
-    assert_eq!(stamps(), "ordered=ordered-cd128ab3d2323263");
+    assert_eq!(stamps(), "ordered=ordered-cd128ab3d2323263,session=8");
     conn.execute_batch("DROP TRIGGER interrupt").unwrap();
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
-    assert_eq!(stamps(), "links=5,ordered=ordered-de42fc3bf3d1812f");
+    assert_eq!(
+        stamps(),
+        "counts=4,inputs=8,links=5,live=3,session_span=7,title=1,values=4,work=2"
+    );
     let evidence: (i64, i64, String, String) = conn
         .query_row(
             "SELECT (SELECT count(*) FROM summary_state WHERE name='links'),
-           (SELECT count(*) FROM summary_state WHERE version='unrelated'),
+           (SELECT count(*) FROM summary_state WHERE name='inputs' OR session_pk=3),
            (SELECT hex(state) FROM summary_resume WHERE session_pk=1),
            (SELECT marked||'-'||hex(from_order) FROM summary_pending WHERE session_pk=2)",
             [],

@@ -287,11 +287,12 @@ impl crate::Reader<'_> {
     pub fn live_state(&self, session: &str, now: i64) -> Result<Option<LiveSession>> {
         let conn = self.conn()?;
         let found = conn
-            .prepare_cached(
-                "SELECT live_facts, last_active_at, cwd,
-                        EXISTS(SELECT 1 FROM summary_pending p WHERE p.session_pk = s.pk)
+            .prepare_cached(&format!(
+                "SELECT live_facts, last_active_at, cwd, NOT ({} AND {})
                  FROM session s WHERE id = ?1",
-            )?
+                crate::session_sql::current("s", "live"),
+                crate::session_sql::current("s", "inputs")
+            ))?
             .query_row([session], |r| {
                 <(Option<String>, Option<i64>, Option<String>, bool)>::try_from(r)
             })

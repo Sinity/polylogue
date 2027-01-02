@@ -650,7 +650,7 @@ fn long_prompt_lists_preserve_delegation_authorship_and_null_models() {
     assert!(steps < direct, "{steps} vs {direct}");
     db.execute_batch(
         "UPDATE message SET on_active_path=NULL;
-        DELETE FROM summary_state WHERE name='ordered';
+        DELETE FROM summary_state WHERE name='counts';
         UPDATE session SET human_prompt_count=0",
     )
     .unwrap();

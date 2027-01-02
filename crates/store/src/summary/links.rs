@@ -8,7 +8,7 @@
 //! when the ordered summaries can resume later or need no work at all.
 
 use super::ordered::{Context, Key};
-use super::{Kind, Output, Summary, Version};
+use super::{Kind, Output, Summary};
 use crate::Result;
 use crate::row::{Rows as _, row};
 use polylogue_model::command::PipelineCommand;
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "links",
-    version: Version::Rules(5),
+    version: 5,
     kind: Kind::Suffix(compute),
 };
 

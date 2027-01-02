@@ -36,7 +36,7 @@ pub(crate) struct LiveSummaryOutput {
     lines: Vec<(String, i64, Json, Key)>,
     usage: Vec<UsageRow>,
     windows: Vec<(HeadWindow, Key)>,
-    facts: Option<LiveFacts>,
+    pub(super) facts: Option<LiveFacts>,
 }
 
 impl LiveSummaryOutput {

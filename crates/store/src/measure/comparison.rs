@@ -115,14 +115,18 @@ pub fn compare(
         }
         Ok(None)
     };
-    let counts = behind(
-        "counts",
-        projection.iter().any(|e| matches!(e, Expr::Count(_))),
-    )?
-    .map(|pk| crate::summary::counts::read(conn, pk, false))
-    .transpose()?
-    .map(serde_json::to_value)
-    .transpose()?;
+    let mut stale_counts = None;
+    for owner in ["counts", "tool_counts"] {
+        let needed = projection
+            .iter()
+            .any(|e| matches!(e, Expr::Count(column) if session_sql::count_owner(column)==owner));
+        stale_counts = stale_counts.or(behind(owner, needed)?);
+    }
+    let counts = stale_counts
+        .map(|pk| crate::summary::counts::read(conn, pk, false))
+        .transpose()?
+        .map(serde_json::to_value)
+        .transpose()?;
     let timing = behind(
         "session_span",
         projection

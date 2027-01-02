@@ -1066,7 +1066,7 @@ fn a_tool_window_reuses_whole_sessions_only_when_every_call_clock_is_covered() {
     assert_eq!(run(since).0[0]["count"], 256);
     db.execute_batch(
         "UPDATE message SET on_active_path=NULL, at=5001 WHERE id='test:result-0';
-                      UPDATE summary_state SET version='old' WHERE name='ordered'",
+                      UPDATE summary_state SET version='old' WHERE name='values'",
     )
     .unwrap();
     let (direct, fallback) = run(since);

@@ -67,7 +67,6 @@ pub(crate) struct ReplayData {
     #[serde(skip)]
     span_bytes: usize,
     // Final rows from a publication or compared with that publication.
-    #[serde(default)]
     intervals: Vec<[u8; 32]>,
 }
 
@@ -154,6 +153,10 @@ impl ReplayData {
     /// fold has seen every current row after it, including replacements.
     pub(crate) fn resume(&mut self, after: &Key, tail: Vec<Clock>) {
         self.reuse = Reuse::Messages;
+        // A complete walk proves the empty prefix, even on first use.
+        if after.is_start() && self.members.is_none() {
+            self.members = Some(Vec::new());
+        }
         if let Some(clocks) = &mut self.members {
             let at = clocks.partition_point(|c| c.key <= *after);
             self.key_bytes -= clocks
@@ -275,6 +278,35 @@ impl ClockPieces {
         }
         Ok(value)
     }
+}
+
+#[test]
+fn only_a_complete_walk_proves_the_clock_prefix() {
+    let clock = |n| {
+        Clock::new(
+            Key(vec![n]),
+            "task_complete",
+            ContentRange {
+                group: 1,
+                start: 0,
+                length: 1,
+            },
+            i64::from(n),
+        )
+    };
+    let mut data = ReplayData::default();
+    data.resume(&Key(vec![1]), vec![clock(2)]);
+    assert!(!data.clocks_before(&Key(vec![3])));
+    data.resume(&Key::start(), vec![clock(1), clock(2)]);
+    assert!(data.clocks_before(&Key(vec![3])));
+    assert!(!data.clocks_before(&Key(vec![2])));
+    data.resume(&Key(vec![1]), Vec::new());
+    assert!(data.clocks_before(&Key(vec![2])));
+    data.resume(
+        &Key::start(),
+        (0..=ReplayData::MAX_MEMBERS).map(|_| clock(1)).collect(),
+    );
+    assert!(!data.clocks_before(&Key::past_every_row()));
 }
 
 #[test]

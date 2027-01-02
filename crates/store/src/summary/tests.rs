@@ -6,28 +6,18 @@ fn one(w: &WriterArchive, sql: &str) -> Json {
     w.rows(sql).into_iter().next().unwrap_or(Json::Null)
 }
 
-/// Leaves `conn` as a build whose ordered summary `name` had rule `version`
-/// left it: every session's shared ordered stamp, and the meta record of
-/// that stamp and rule. Returns that stamp.
+/// Leave one result at a previous rule, with its checkpoint still decodable.
 pub(crate) fn age_ordered_rule(conn: &rusqlite::Connection, name: &str, version: i64) -> String {
-    let members: Vec<(&str, i64)> = super::ordered::DECLARED
-        .iter()
-        .map(|&(member, current)| (member, if member == name { version } else { current }))
-        .collect();
-    assert!(members.iter().any(|&(member, _)| member == name));
-    let stamp = super::ordered::version_of(&members);
-    assert_ne!(stamp, super::ordered::version());
+    let stamp = version.to_string();
+    assert_ne!(stamp, super::VERSIONS[name]);
     conn.execute(
-        "UPDATE summary_state SET version=?1 WHERE name='ordered'",
-        [&stamp],
+        "UPDATE summary_state SET version=?1 WHERE name=?2",
+        [&stamp, name],
     )
     .unwrap();
     conn.execute(
-        &format!(
-            "UPDATE meta SET value=json_set(value,'$.ordered',?1,'$.\"ordered/{name}\"',?2)
-             WHERE key='summary_versions'"
-        ),
-        rusqlite::params![stamp, version.to_string()],
+        "UPDATE meta SET value=json_set(value,?1,?2) WHERE key='summary_versions'",
+        rusqlite::params![format!("$.{name}"), stamp],
     )
     .unwrap();
     stamp
@@ -490,13 +480,33 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
             .versions
     };
     let old_cursor = line_version(&index);
-    discard_encoding(&index);
+    // A perfectly decodable joint state that says the wrong thing about
+    // the first prompt. Neither the edited nor the rule-only session can
+    // inherit that decision on its next append.
+    assert!(
+        index
+            .execute(
+                "UPDATE summary_resume SET state=(
+        SELECT state FROM summary_resume WHERE session_pk=?1 ORDER BY rows DESC LIMIT 1
+    ) WHERE session_pk<>?1",
+                [session]
+            )
+            .unwrap()
+            > 0
+    );
+    index
+        .execute_batch(
+            "CREATE TRIGGER protect_other_results
+        BEFORE UPDATE OF live_facts, tool_counts, message_count ON session
+        WHEN OLD.native_id='b' BEGIN SELECT RAISE(ABORT,'unrelated publication'); END;",
+        )
+        .unwrap();
     let old_stamp = age_ordered_rule(&index, "title", 7);
     index
         .execute_batch(
             "UPDATE session SET prompt_title='Old title';
              INSERT INTO summary_pending (session_pk, from_order)
-                 SELECT pk, X'' FROM session WHERE id='claude-code:a';",
+                 SELECT pk, X'FF' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
     super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
@@ -507,7 +517,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
                 JOIN session s ON s.pk=d.session_pk ORDER BY s.id"
         ),
         vec![
-            json!({"id": "claude-code:a", "mark": ""}),
+            json!({"id": "claude-code:a", "mark": "FF"}),
             json!({"id": "claude-code:b", "mark": "FF"}),
         ]
     );
@@ -528,20 +538,21 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();
-    assert_eq!((w.rows(titles), w.rows(lines)), expected);
+    assert_eq!(&(w.rows(titles), w.rows(lines)), &expected);
     let current_cursor = line_version(&open());
     assert_eq!(current_cursor, old_cursor);
+    open()
+        .execute_batch("DROP TRIGGER protect_other_results")
+        .unwrap();
+    w.restart();
+    w.write("b", prose("b", 2, 3000, "Later"));
+    assert_eq!(w.rows(titles), expected.0);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
     let versions = super::builtin_versions();
     let prefix = format!(
-        "summaries: rule changes (ordered {old_stamp} -> {}, ordered/title 7 -> {}) made 2 sessions pending (1 newly queued) in ",
-        versions["ordered"],
-        super::ordered::DECLARED
-            .iter()
-            .find(|(name, _)| *name == "title")
-            .unwrap()
-            .1,
+        "summaries: rule changes (title {old_stamp} -> {}) made 2 sessions pending (1 newly queued) in ",
+        versions["title"],
     );
     let records = crate::log::recent(crate::log::KEPT);
     let [elapsed]: [&str; 1] = records
@@ -602,10 +613,8 @@ fn upgrade_tool_counts(unrelated: u32) -> u64 {
         .unwrap();
     assert!(!prepared.ordered);
     assert_eq!(prepared.kib, 1, "charge the one call, not the transcript");
-    for invalidate in [
-        "DELETE FROM transcript_state",
-        "DELETE FROM summary_state WHERE name='ordered'",
-    ] {
+    {
+        let invalidate = "DELETE FROM transcript_state";
         index.execute_batch("SAVEPOINT partial").unwrap();
         index.execute(invalidate, []).unwrap();
         let partial = super::Prepared::read(&index, 1, super::Allowance::Shared(16), &versions)
@@ -689,6 +698,7 @@ fn ancestry_alone_needs_no_transcript_but_a_concurrent_edit_does() {
     let mut db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
     db.execute_batch("DELETE FROM summary_resume; DELETE FROM session_lineage;")
         .unwrap();
+    crate::lineage::mark_pending(&db, "claude-code:a").unwrap();
     crate::lineage::mark_pending(&db, "claude-code:a").unwrap();
     let before = super::rows_summarized();
     assert_eq!(super::run(&mut db).unwrap(), 1);
@@ -1460,7 +1470,7 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
         deriving.join().unwrap();
     });
     w.writer.summarize().unwrap();
-    assert_eq!(state(), (Some(3_000), 2, 0, super::ALL.len() as i64));
+    assert_eq!(state(), (Some(3_000), 2, 0, super::rules().count() as i64));
 }
 
 #[test]
@@ -2165,7 +2175,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
     w.writer.stop();
     let mut index =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    let current = super::ordered::version();
+    let current = super::VERSIONS["values"].clone();
     let stamps = |index: &rusqlite::Connection| -> Vec<(String, String, String)> {
         index
             .prepare(
@@ -2179,8 +2189,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
-    // Every declared publication has one stamp. Members of the ordered
-    // fold share its stamp, while independent results keep their own.
+    // Every declared calculation has one stamp.
     let versions = super::builtin_versions();
     let settled: Vec<_> = ["a", "b", "c"]
         .into_iter()
@@ -2203,7 +2212,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
     let c = w.session_pk("claude-code:c");
     index
         .execute(
-            "UPDATE summary_state SET version=?1 WHERE name='ordered' AND session_pk=?2",
+            "UPDATE summary_state SET version=?1 WHERE name='values' AND session_pk=?2",
             rusqlite::params![current, c],
         )
         .unwrap();

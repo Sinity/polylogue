@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "lineage",
-    version: super::Version::Rules(1),
+    version: 1,
     kind: Kind::Lineage(|conn, pk, out| {
         out.lineage = Some(
             crate::lineage::compute_lineage(conn, crate::row::SessionPk(pk))?

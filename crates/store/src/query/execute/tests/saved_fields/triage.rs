@@ -397,8 +397,8 @@ fn triage_during_an_unrelated_rule_replay_reads_unchanged_facts() {
     assert_eq!(before, [json!(id)]);
     let mut conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
     conn.execute_batch(
-        "UPDATE summary_state SET version='old' WHERE name='session';
-         UPDATE meta SET value=json_set(value,'$.session','old') WHERE key='summary_versions';",
+        "UPDATE summary_state SET version='old' WHERE name='inputs';
+         UPDATE meta SET value=json_set(value,'$.inputs','old') WHERE key='summary_versions';",
     )
     .unwrap();
     crate::summary::mark_moved_versions(&mut conn, &crate::summary::VERSIONS).unwrap();

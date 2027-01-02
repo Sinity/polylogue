@@ -137,12 +137,11 @@ impl Cache {
         // span affects attribution. Accepted folds (including duplicate
         // marks) advance summary_commit_number, row edits commit_number.
         let mut pending = HashMap::new();
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT dd.session_pk, {}, EXISTS(
+        let mut statement = conn.prepare_cached(
+            "SELECT dd.session_pk, NOT dd.rows_changed, EXISTS(
                 SELECT 1 FROM work_span w WHERE w.session_pk=dd.session_pk AND w.basis='start')
              FROM summary_pending dd",
-            session_sql::ROWS_UNCHANGED
-        ))?;
+        )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             pending.insert(

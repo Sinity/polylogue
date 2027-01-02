@@ -456,7 +456,10 @@ fn assert_stored(conn: &Connection, after: i64) {
     let sessions: Vec<(i64, String)> = conn
         .prepare(&format!(
             "SELECT s.pk, s.id FROM session s WHERE {CHANGED} >= ?1 AND {}",
-            crate::session_sql::current("s", super::ordered::NAME)
+            super::rules()
+                .map(|rule| crate::session_sql::current("s", rule.name))
+                .collect::<Vec<_>>()
+                .join(" AND ")
         ))
         .unwrap()
         .query_map([after], |r| <(_, _)>::try_from(r))
