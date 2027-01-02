@@ -153,6 +153,35 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         (at < self.spans.len()).then_some(at)
     }
 
+    /// Selected entries between consecutive shown places, including hidden
+    /// entries and the current place. Follow presentation order even when a
+    /// summary precedes its kept messages. Never bridge omitted ranges.
+    pub(super) fn selected_through(
+        &self,
+        previous: Option<(usize, usize)>,
+        current: (usize, usize),
+    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let span = |(part, seq)| self.span_at(part, seq).expect("shown entry has a span");
+        let first = previous.map_or(0, span);
+        let last = span(current);
+        (first..=last).map(move |i| {
+            let selected = &self.spans[i];
+            let start = if i == first
+                && let Some((_, seq)) = previous
+            {
+                seq + 1
+            } else {
+                selected.start
+            };
+            let end = if i == last {
+                current.1 + 1
+            } else {
+                selected.end
+            };
+            (selected.part, start, end)
+        })
+    }
+
     /// A cursor just past a span follows presentation order. The next
     /// physical line may already have appeared before a kept message.
     pub(super) fn past(&self, place: (usize, usize)) -> (usize, usize) {

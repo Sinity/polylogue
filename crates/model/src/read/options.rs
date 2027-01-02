@@ -391,6 +391,9 @@ impl ReadOptions {
     pub fn spawns(&self) -> SpawnDisplay {
         match self.asked(ShowKind::Spawns) {
             Some(ItemLevelRequest::Hidden) => SpawnDisplay::Hidden,
+            // Dialogue omits the calls themselves. Their child cards can
+            // otherwise displace the requested turns from a bounded page.
+            None if self.view == View::Dialogue => SpawnDisplay::Hidden,
             Some(ItemLevelRequest::Level("card")) | None => SpawnDisplay::Card,
             Some(ItemLevelRequest::Level("full")) => SpawnDisplay::Inline { depth: None },
             Some(ItemLevelRequest::Level(level)) => SpawnDisplay::Inline {

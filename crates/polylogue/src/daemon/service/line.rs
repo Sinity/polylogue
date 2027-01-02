@@ -943,7 +943,7 @@ fn prepare<'a>(
         return Err(crate::protocol::failure(
             Code::NeedsAll,
             format!(
-                "{} {} of {query:?} match; a write or act on all of them needs all (`all: true`, `--all` on the command line)",
+                "{} {} of {query:?} match. Choose one reference below as your selection. To act on every match, use all (`all: true`, `--all` on the command line)",
                 resolved.len(),
                 plural_kind(resolved)
             ),

@@ -130,7 +130,7 @@ impl Root {
         details: bool,
     ) -> Self {
         let path = String::from_utf8_lossy(&root.path_bytes).into_owned();
-        let subject = format!("source root {path}");
+        let subject = polylogue_engine::source_root_subject(std::path::Path::new(&path));
         let mut origins = root.origins.iter().cloned().collect::<BTreeSet<_>>();
         let (mut collected, mut ignored, mut declined, mut unrecognized) = (0, 0, 0, 0);
         for entry in &root.entries {

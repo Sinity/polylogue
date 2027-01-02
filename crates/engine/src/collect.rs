@@ -85,7 +85,7 @@ impl Scan {
     fn unread(&mut self, root: &Path, path: &Path, error: impl Into<crate::EngineError>) {
         self.unreadable.push(path.to_path_buf());
         self.errors.push(
-            Failure::new(format!("source root {}", root.display()), &error.into())
+            Failure::new(crate::source_root_subject(root), &error.into())
                 .doing(&path.display().to_string()),
         );
     }

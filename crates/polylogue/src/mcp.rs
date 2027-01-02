@@ -57,14 +57,15 @@ pub fn tools() -> Vec<Value> {
 /// One text form for a failure: its code, message and runnable correction,
 /// so an agent can retry with it as given.
 fn error_text(failure: &command_surface::Failure) -> String {
-    agent_diagnostics(&Answer::error(failure.clone()))
+    agent_diagnostics(&Answer::error(failure.clone()), None)
 }
 
-fn agent_diagnostics(answer: &Answer<Value>) -> String {
+fn agent_diagnostics(answer: &Answer<Value>, rendered: Option<&LineAnswer>) -> String {
     crate::print::answer_diagnostics(
         answer,
         command_surface::Via::Mcp,
         crate::print::DiagnosticStyle::Agent,
+        rendered,
     )
     .trim_end_matches('\n')
     .to_owned()
@@ -86,7 +87,7 @@ fn format_answer(
 ) -> String {
     if format == command_surface::Format::Json {
         return if answer.is_error() {
-            agent_diagnostics(answer)
+            agent_diagnostics(answer, None)
         } else {
             String::new()
         };
@@ -101,11 +102,30 @@ fn format_answer(
     {
         return text;
     }
-    let mut text = answer
-        .value()
-        .map(|value| value_text(command, value))
-        .unwrap_or_default();
-    let diagnostics = agent_diagnostics(answer);
+    let mut line = None;
+    let mut text = match (command.name, answer.value()) {
+        (_, None) => String::new(),
+        ("rows", Some(value)) => match LineAnswer::deserialize(value) {
+            Ok(reply) => {
+                let text = crate::print::line_for(
+                    &reply,
+                    command_surface::TextStyle::Plain,
+                    command_surface::Via::Mcp,
+                );
+                line = Some(reply);
+                text
+            }
+            Err(error) => bad_request(&error.to_string()),
+        },
+        (name, Some(value)) => crate::commands::declarations()
+            .render_text(
+                name,
+                &Answer::ok(value.clone()),
+                command_surface::TextStyle::Plain,
+            )
+            .unwrap_or_else(|_| polylogue_render::terminal::json(value, true)),
+    };
+    let diagnostics = agent_diagnostics(answer, line.as_ref());
     if !diagnostics.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -115,34 +135,13 @@ fn format_answer(
     text
 }
 
-/// A value as its operation's text view for a model.
-fn value_text(command: &Command, value: &Value) -> String {
-    match command.name {
-        "rows" => match LineAnswer::deserialize(value) {
-            Ok(line) => crate::print::line_for(
-                &line,
-                command_surface::TextStyle::Plain,
-                command_surface::Via::Mcp,
-            ),
-            Err(error) => bad_request(&error.to_string()),
-        },
-        name => crate::commands::declarations()
-            .render_text(
-                name,
-                &Answer::ok(value.clone()),
-                command_surface::TextStyle::Plain,
-            )
-            .unwrap_or_else(|_| polylogue_render::terminal::json(value, true)),
-    }
-}
-
 /// A text and the answer it renders.
 type Reply = (String, Answer<Value>);
 
 fn refusal(failure: command_surface::Failure, next: Option<command_surface::Next>) -> Reply {
     let mut answer = Answer::<Value>::error(failure);
     answer.envelope.next.extend(next);
-    (agent_diagnostics(&answer), answer)
+    (agent_diagnostics(&answer, None), answer)
 }
 
 /// A refusal that carries the corrected call once: as its `next` request,

@@ -517,6 +517,12 @@ pub struct Report {
     pub more_work: bool,
 }
 
+/// Identity shared by walk failures, watch failures and the matching
+/// coverage row. The failure message names the operation and its detail.
+pub fn source_root_subject(path: &std::path::Path) -> String {
+    format!("source root {}", path.display())
+}
+
 impl Report {
     /// Keep the first winner on a tie, including across idle reports.
     fn record_parse_wait(&mut self, ms: u64, reason: Option<&str>) {

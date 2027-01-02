@@ -7,6 +7,7 @@ pub mod changes;
 pub(crate) mod completion;
 mod destination;
 pub(crate) mod follow;
+pub(crate) mod home;
 pub(crate) mod line;
 pub mod local;
 mod paged;
@@ -316,7 +317,19 @@ fn parse_text(error: &clap::Error, output: crate::config::OutputConfig) -> Strin
     polylogue_render::terminal::heading(&error.render().to_string(), color)
 }
 
-pub(crate) fn parse_error(error: clap::Error, output: crate::config::OutputConfig) -> ExitCode {
+pub(crate) fn parse_error(
+    error: clap::Error,
+    output: crate::config::OutputConfig,
+    json: bool,
+) -> ExitCode {
+    if json && error.use_stderr() {
+        return fail(
+            output,
+            true,
+            polylogue_model::Code::BadRequest,
+            &error.to_string(),
+        );
+    }
     let text = parse_text(&error, output);
     if error.use_stderr() {
         eprint!("{text}");
@@ -507,7 +520,7 @@ pub(crate) fn run_command(
     }
 }
 
-/// Bare `polylogue`: `status`, with the options of the line it takes
+/// Off a terminal or with line options, bare `polylogue` is `status`
 /// (`--json`, `--deadline`, `--request-id`, `--wait`).
 pub(crate) fn bare_status(
     line: &command_surface::Request<crate::protocol::line::Rows>,

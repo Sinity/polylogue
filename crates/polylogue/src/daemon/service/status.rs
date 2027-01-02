@@ -434,7 +434,7 @@ pub(super) fn answer(
         details,
         changes,
     };
-    let mut answer = match d.status_snapshot.latest() {
+    match d.status_snapshot.latest() {
         LatestSnapshot::Read(snapshot) => compose(
             d,
             FiguresFrom::Snapshot {
@@ -446,9 +446,7 @@ pub(super) fn answer(
         LatestSnapshot::NotRead(since) => {
             compose(d, FiguresFrom::NotReadYet { since }, None, parts)
         }
-    };
-    headline::set(&mut answer, d.clock.now_ms());
-    answer
+    }
 }
 
 /// What a status request asked for beside the daemon's state.
@@ -565,29 +563,25 @@ fn compose(
     let notice_rules = d.notice_rules.locked().clone();
     let (vectors, vectors_error) = split(vectors);
     let stages = shown_work(polylogue_store::activity::stages(), details);
-    let mut problems = Vec::new();
+    let mut first = snapshot
+        .and_then(|snapshot| {
+            snapshot.files.as_ref().ok().map(|files| {
+                file_problems(
+                    files,
+                    snapshot.failed.as_ref().ok().and_then(Option::as_ref),
+                )
+            })
+        })
+        .unwrap_or_default();
     let missing = match snapshot.map(|snapshot| &snapshot.missing) {
         Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
         Some(Err(problem)) => {
-            problems.push(format!("what the index has not caught up on: {problem}"));
+            first.push(format!("what the index has not caught up on: {problem}"));
             Vec::new()
         }
         None => d.missing_at(Vec::new(), &loop_status),
     };
-    problems.extend(
-        loop_status
-            .last_report
-            .errors
-            .iter()
-            .map(ToString::to_string),
-    );
-    problems.extend(
-        loop_status
-            .last_report
-            .unreadable_roots
-            .iter()
-            .map(|path| format!("{}: cannot be read", path.display())),
-    );
+    let mut problems = Vec::new();
     let prices = crate::protocol::status::Prices::in_force(
         d.archive.price_hash(),
         &d.archive.price_catalog().version,
@@ -599,7 +593,6 @@ fn compose(
             .as_ref()
             .map(|error| format!("price overrides refused, built-in prices in force: {error}")),
     );
-    problems.extend(figures_from.words().map(str::to_owned));
     for stage in &stages {
         if let Some(seconds) = stage.seconds_without_progress(now)
             && seconds >= polylogue_store::activity::STALLED_AFTER
@@ -728,11 +721,7 @@ fn compose(
     if let Some(fill) = &status.loop_status.slow_fill {
         problems.push(format!("filling the index will take {}", fill.words()));
     }
-    // First, so the headline says it whatever else is wrong.
-    if let Some(stall) = &status.loop_status.capture_stalled {
-        problems.insert(0, headline::capture_stalled(stall, now));
-    }
-    finish(status, whole_log, details, problems)
+    finish(status, whole_log, details, first, problems, now)
 }
 
 /// The archive's figures, files, sessions and notices from the snapshot.
@@ -785,8 +774,6 @@ fn fill_from_snapshot(
     });
     match &snapshot.files {
         Ok(files) => {
-            let newest = snapshot.failed.as_ref().ok().and_then(Option::as_ref);
-            problems.splice(0..0, file_problems(files, newest));
             if let Err(error) = &snapshot.failed {
                 problems.push(format!("failed files: {error}"));
             }
@@ -877,7 +864,9 @@ fn finish(
     mut status: crate::protocol::status::Answer,
     whole_log: bool,
     details: bool,
+    first: Vec<String>,
     mut problems: Vec<String>,
+    now: i64,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
     status.flight = details.then(crate::daemon::execution::flight::snapshot);
@@ -903,10 +892,13 @@ fn finish(
                     .is_some_and(|worker| worker.problem(&thread.name).is_some())
         });
     }
-    let mut answer = if problems.is_empty() {
+    status.headline = headline::resolve(&status, first, problems, now);
+    let mut missing = status.headline.problems.clone();
+    missing.extend(status.figures_from.words().map(str::to_owned));
+    let mut answer = if missing.is_empty() {
         command_surface::Answer::ok(status)
     } else {
-        command_surface::Answer::degraded(status, problems)
+        command_surface::Answer::degraded(status, missing)
     };
     if let Some(note) = answer
         .value()
@@ -1225,13 +1217,13 @@ pub(super) fn with_verification(
         }
     };
     value.verification = Some(verification);
+    headline::verified(&mut value, &problems, d.clock.now_ms());
     missing.extend(problems);
     status.outcome = if missing.is_empty() {
         Outcome::Ok(value)
     } else {
         Outcome::Degraded { value, missing }
     };
-    headline::set(&mut status, d.clock.now_ms());
     status
 }
 

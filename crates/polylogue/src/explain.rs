@@ -164,6 +164,7 @@ pub(crate) fn page(
         "units" | "fields" | "transforms" | "capabilities" | "views" | "origins" | "settings"
         | "channels" | "derived" | "kinds" | "saved" | "keys" => topic,
         "query" => "syntax",
+        "rows" | "search" => "rows",
         // Help and completion name the brief's forms by what they do.
         "takeover" | "recall" => {
             return page(
@@ -189,7 +190,7 @@ pub(crate) fn page(
                     .map_err(Failure::bad_request);
             }
             return Err(Failure::bad_value(format!(
-                "help {topic}: no such topic, unit, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
+                "help {topic}: no such topic, unit, verb or command; topics: rows, search, query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
             )));
         }
     };
@@ -407,8 +408,8 @@ pub(crate) fn summary() -> HelpPage {
         " ",
     );
     line(
-        "any line",
-        "--explain parses · --dry-run previews · --all acts on every row",
+        "selection",
+        "--explain parses · --dry-run previews · --all confirms all rows",
         " ",
     );
     line(
@@ -428,7 +429,7 @@ pub(crate) fn summary() -> HelpPage {
     );
     line(
         "more",
-        "help VERB · query · fields · units · transforms · views · --all",
+        "help VERB · rows · query · fields · units · transforms · views · --all",
         " ",
     );
     HelpPage::Reference {
@@ -480,6 +481,18 @@ fn command_details(text: &mut String, row: &CommandHelp, summary: bool) {
     details(text, &row.arguments, &row.examples, true);
 }
 
+const ROW_EXAMPLES: &[&str] = &[
+    "polylogue 'sessions where title = \"Date parsing\"'",
+    "polylogue 'messages where \"Date parsing\"'",
+    "polylogue 'sessions where NOT title:unknown'",
+    "polylogue 'sessions where title:unknown'",
+    "polylogue query:recent",
+    "polylogue '\"recent\"'",
+    "polylogue latest note 'Check the date' --dry-run",
+    "polylogue 'annotations where kind:note'",
+    "polylogue latest read --to notes.md",
+];
+
 pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> String {
     let mut text = String::new();
     match value {
@@ -514,6 +527,34 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
                     entry["shows"].as_str().unwrap_or_default()
                 ));
             }
+        }
+        HelpPage::Catalog {
+            subject, entries, ..
+        } if matches!(subject.as_str(), "syntax" | "rows") && !entries.is_empty() => {
+            text.push_str("polylogue 'QUERY' [VERB …]   Put the whole query in one argument.\n");
+            if subject == "syntax" {
+                text.push_str("Adjacent conditions require both. Use OR for either and NOT to exclude.\nPipe transforms go inside the quotes. See help fields and help transforms.\n");
+            } else {
+                text.push_str("MCP rows takes a selection and optional steps. Try polylogue_read with\n  {\"operation\":\"rows\",\"arguments\":{\"selection\":\"repo:morrow\"}}\n");
+            }
+            for (heading, examples) in [
+                "Exact title / message text",
+                "Known / missing title",
+                "Saved query / literal word",
+                "Preview a note / find notes",
+                "Export to a file",
+            ]
+            .into_iter()
+            .zip(ROW_EXAMPLES.chunks(2))
+            {
+                writeln!(text, "{heading}").expect("writing to a String");
+                for example in examples {
+                    writeln!(text, "  {example}").expect("writing to a String");
+                }
+            }
+            text.push_str(
+                "Use --explain on a selection or --json help query for the full grammar.\n",
+            );
         }
         HelpPage::Catalog { .. } => return crate::print::json(value, style),
     }
@@ -602,6 +643,10 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
             }
             rows
         },
+        "rows" => {
+            let rows = commands::declarations().spec_named("rows").expect("rows operation");
+            vec![json!({"operation":"rows","arguments":rows.arguments,"examples":ROW_EXAMPLES})]
+        }
         "syntax" => {
             let catalog = polylogue_query::catalog::catalog(&[]);
             let keywords: Vec<_> = polylogue_query::catalog::FUNCTIONS.iter().copied()

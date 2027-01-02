@@ -29,6 +29,41 @@ fn mcp_rows_default_operation() {
 }
 
 #[test]
+fn mcp_keeps_coverage_gaps_and_shows_row_notes_once() {
+    let daemon = test_daemon::start("a neutral session");
+    let (_, answer, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        ToolAccess::Read,
+        json!({"arguments":{"selection":"sessions"}}),
+    );
+    assert!(!failed);
+    let mut value = answer.value().unwrap().clone();
+    value["reply"]["notes"] = json!(["count deferred"]);
+    value["reply"]["incomplete"] = json!(["one partition unreadable"]);
+    let answer = Answer::degraded(
+        value,
+        vec![
+            "one partition unreadable".into(),
+            "count deferred".into(),
+            "index still building".into(),
+        ],
+    );
+    let text = format_answer(
+        crate::commands::command("rows").unwrap(),
+        &Value::Null,
+        &answer,
+        command_surface::Format::Text,
+    );
+    for note in [
+        "count deferred",
+        "one partition unreadable",
+        "index still building",
+    ] {
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+    }
+}
+
+#[test]
 fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
     let daemon = test_daemon::start_with_sources_and_workers(
         "first prompt",
@@ -130,6 +165,7 @@ fn mcp_listing_text_pages_by_runnable_calls() {
     );
     assert!(!failed, "{first}");
     assert!(!first.contains("--cursor"), "{first}");
+    assert_eq!(first.matches("next: ").count(), 1, "{first}");
     assert!(first.contains("\nshown 2 of 3\n"), "{first}");
     let (second, answer, failed) = invoke(
         archive,

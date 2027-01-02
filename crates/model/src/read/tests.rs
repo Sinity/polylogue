@@ -458,6 +458,16 @@ fn show_and_hide_words_expand_through_one_table() {
     assert!(!defaults.inherited() && !defaults.branches() && !defaults.turns());
     assert!(defaults.annotations() && !defaults.context_meter());
     assert_eq!(defaults.spawns(), SpawnDisplay::Card);
+    let dialogue = |show: &[&str]| ReadOptions {
+        view: View::Dialogue,
+        ..shown(show, &[])
+    };
+    assert_eq!(dialogue(&[]).spawns(), SpawnDisplay::Hidden);
+    assert_eq!(dialogue(&["spawns:card"]).spawns(), SpawnDisplay::Card);
+    assert_eq!(
+        dialogue(&["spawns:full"]).spawns(),
+        SpawnDisplay::Inline { depth: None }
+    );
     let options = shown(
         &["tools:full", "thinking", "inherited", "turns", "context"],
         &["annotations", "spawns"],

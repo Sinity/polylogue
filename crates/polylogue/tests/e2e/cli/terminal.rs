@@ -11,12 +11,17 @@ fn terminal(env: &crate::Fixture, args: &[&str], no_color: bool) -> String {
     on_terminal(command, no_color)
 }
 
-fn on_terminal(mut command: Command, no_color: bool) -> String {
+fn terminal_pair() -> (File, File) {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let master = openpt(flags).unwrap();
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
     let slave = File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
+    (File::from(master), slave)
+}
+
+fn on_terminal(mut command: Command, no_color: bool) -> String {
+    let (mut master, slave) = terminal_pair();
     command.env_remove("NO_COLOR");
     if no_color {
         command.env("NO_COLOR", "");
@@ -30,7 +35,7 @@ fn on_terminal(mut command: Command, no_color: bool) -> String {
     drop(command);
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Err(error) = File::from(master).read_to_end(&mut bytes) {
+        if let Err(error) = master.read_to_end(&mut bytes) {
             assert_eq!(error.raw_os_error(), Some(5));
         }
         bytes
@@ -211,6 +216,25 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
 }
 
 #[test]
+fn terminal_home_offline_offers_daemon_help_and_keeps_the_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let (_master, slave) = terminal_pair();
+    let output = env
+        .command()
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("help daemon"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), cli(&env, &["status"]).status.code());
+}
+
+#[test]
 fn piped_status_keeps_the_whole_archive_path() {
     let dir = tempfile::tempdir().unwrap();
     let padding = "a".repeat(65usize.saturating_sub(dir.path().as_os_str().len()));
@@ -221,7 +245,7 @@ fn piped_status_keeps_the_whole_archive_path() {
         &dir.path().join("config"),
     );
     let _daemon: crate::cli::Daemon = start_daemon(&env);
-    for args in [vec!["status"], vec!["status", "--details"]] {
+    for args in [vec![], vec!["status"], vec!["status", "--details"]] {
         let output = cli(&env, &args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
@@ -229,7 +253,7 @@ fn piped_status_keeps_the_whole_archive_path() {
             .lines()
             .find(|line| line.ends_with(archive.to_str().unwrap()))
             .unwrap_or_else(|| panic!("{text}"));
-        if args.len() == 1 {
+        if args.len() <= 1 {
             assert!(line.chars().count() <= 120, "{line}");
         } else {
             assert!(line.chars().count() > 100, "{line}");
@@ -247,6 +271,15 @@ fn first_five_minutes_on_morrow() {
     );
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let run = |args: &[&str]| terminal(&env, args, true);
+    let home = run(&[]);
+    safe(&home);
+    assert!(
+        home.contains("Recent conversations") && home.contains("status --details"),
+        "{home}"
+    );
+    assert!(home.lines().count() <= 20, "{home}");
+    assert!(!run(&["status"]).contains("Recent conversations"));
+    assert!(json(&cli(&env, &["--json"])).get("headline").is_some());
     let help = run(&["help"]);
     assert!(
         help.contains("read") && help.contains("brief") && help.contains("status"),
@@ -295,3 +328,38 @@ fn first_five_minutes_on_morrow() {
 }
 
 mod examples;
+
+#[test]
+fn help_and_explain_keep_the_same_short_reading_on_pipe_and_tty() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    for args in [
+        ["read", "--help"],
+        ["help", "query"],
+        ["chrono", "--explain"],
+    ] {
+        let text = terminal(&env, &args, true);
+        let output = cli(&env, &args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text, String::from_utf8(output.stdout).unwrap(), "{args:?}");
+        if args[0] == "chrono" {
+            assert!(
+                text.contains("text relevance")
+                    && text.contains("chrono")
+                    && text.contains("--json"),
+                "{text}"
+            );
+            assert!(text.len() < 1500 && !text.contains("SELECT "), "{text}");
+        }
+    }
+    let detail = super::json(&cli(&env, &["--json", "chrono", "--explain"]));
+    assert!(detail["reply"]["plan"]["explanation"]["program"]["statements"].is_object());
+    let invalid = cli(&env, &["--json", "messages where invalid:x", "--explain"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(super::json(&invalid)["error"]["kind"], "unknown_field");
+}

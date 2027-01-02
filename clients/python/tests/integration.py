@@ -411,6 +411,17 @@ class ClientTests(unittest.TestCase):
         formatted = self.checked_follow({**request, "format": "json"})
         self.assertEqual(base64.b64decode(attachment_bytes(formatted)), b"synthetic Python attachment")
 
+    def test_command_and_selection_refusals_are_typed(self):
+        for words, kind in [
+            (("status", "--misspelt"), "bad_request"),
+            (("messages where invalid:x", "--explain"), "unknown_field"),
+        ]:
+            with self.assertRaises(Refused) as raised:
+                self.client.call(*words)
+            self.assertEqual(raised.exception.kind, kind)
+            self.assertEqual(raised.exception.returncode, 2)
+        self.assertIn("entries", self.client.call("help", "rows").data["value"])
+
     def test_refusals_keep_the_whole_answer(self):
         with self.assertRaises(Refused) as raised:
             self.client.read("session:claude-code:missing")

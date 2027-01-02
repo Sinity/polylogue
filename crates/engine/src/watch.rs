@@ -279,7 +279,7 @@ impl Roots {
                     |at| format!("at {at}"),
                 );
                 let failure = Failure::new(
-                    format!("source root {}", path.display()),
+                    crate::source_root_subject(path),
                     &crate::EngineError::from(error),
                 )
                 .doing(&format!("installing watch (retry {retry})"));

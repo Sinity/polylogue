@@ -92,8 +92,8 @@ pub struct Headline {
     /// are no figures yet, or `up to date`.
     pub words: String,
     /// What needs attention, the first being `words` when the state is a
-    /// problem: the reply's degraded reasons and notes. Work still to do is
-    /// no problem and is in `work`.
+    /// problem. These are the degraded reasons other than missing figures,
+    /// which have their own state. Notes and work in progress are separate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
     /// `status --line`: the headline's words, the running and waiting
