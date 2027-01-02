@@ -115,7 +115,7 @@ macro_rules! verbs {
 
 verbs! {
     Read(ReadStep, boxed) => "read", Read, &[
-        "polylogue session:codex:01a20000-0005-7000-8000-000000000005 read --view dialogue",
+        "polylogue latest read --view dialogue",
         "polylogue 'tool_calls where outcome:error' read --around 2",
     ];
     Pick(PickStep) => "pick", Read [needs_a_person], &["polylogue repo:morrow pick read"];

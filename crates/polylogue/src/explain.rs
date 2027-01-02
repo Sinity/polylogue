@@ -460,7 +460,7 @@ fn details(
             }
             _ => format!("--{}", name.replace('_', "-")),
         };
-        text.push_str(&format!("  {word}  {help}\n"));
+        crate::print::prose(text, &format!("  {word}  {help}"));
     }
     if !examples.is_empty() {
         text.push_str("Examples:\n");
@@ -504,7 +504,7 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
             command,
             ..
         } => {
-            text.push_str(&format!("{signature}\n"));
+            crate::print::prose(&mut text, signature);
             details(&mut text, arguments, examples, false);
             if let Some(row) = command {
                 text.push_str("\nAs the first word:\n");
