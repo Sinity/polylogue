@@ -441,7 +441,18 @@ fn facet_membership_ends_with_the_measurement_even_on_interruption() {
     f.write("a", crate::fixture::writer::prose("a", 0, 0, "root"));
     f.note("tag", Some("one"), None, "session:claude-code:a");
     let pool = f.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&interrupt);
+    reader
+        .conn_mut()
+        .unwrap()
+        .progress_handler(1, Some(move || armed.swap(false, Ordering::Relaxed)))
+        .unwrap();
     let conn = reader.conn().unwrap();
     let has_members = || conn.table_exists(Some("temp"), "facet_member").unwrap();
     let selection = "SELECT pk AS _pk FROM session";
@@ -452,9 +463,9 @@ fn facet_membership_ends_with_the_measurement_even_on_interruption() {
 
         let sql = query(conn, "basic")?;
         assert!(has_members());
-        conn.progress_handler(1, Some(|| true))?;
+        interrupt.store(true, Ordering::Relaxed);
         let interrupted = reader.query(&sql, &[]);
-        conn.progress_handler(0, None::<fn() -> bool>)?;
+        assert!(!interrupt.load(Ordering::Relaxed));
         assert!(interrupted.is_err());
         Ok(())
     });
@@ -470,6 +481,11 @@ fn facet_membership_ends_with_the_measurement_even_on_interruption() {
         Ok(())
     });
     assert!(!has_members());
+    reader
+        .conn_mut()
+        .unwrap()
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
 }
 
 #[test]
