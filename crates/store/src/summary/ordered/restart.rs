@@ -1,8 +1,8 @@
 //! Hand off timing inputs and their published bounds across an orderly writer restart.
 //! Like a cursor, the handoff belongs to one physical index on one boot.
 //! It is consumed before catch-up. Older writers ignore it, and any change
-//! in the index commit or ordered rules makes the whole file unusable.
-use super::{Connection, EndStateVersion, EndStates, Key, ReplayData, Result, version};
+//! in the index commit or timing rules makes the whole file unusable.
+use super::{Connection, EndStateVersion, EndStates, Key, ReplayData, Result};
 use crate::index::file::with_suffix;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -34,7 +34,11 @@ fn cut(db: &Connection) -> Option<Cut> {
             .flatten()
             .filter(|v| !v.is_empty())
     };
-    Some((get("index_instance")?, get("commit_number")?, version()))
+    Some((
+        get("index_instance")?,
+        get("commit_number")?,
+        crate::summary::VERSIONS["session_span"].clone(),
+    ))
 }
 
 fn current(db: &Connection, pk: i64, commit: i64) -> bool {

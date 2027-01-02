@@ -28,7 +28,7 @@ pub const BASE_VERSION: u32 = 1;
 /// A change to a single parser moves its origin's version instead.
 pub const PARSE_ROWS_VERSION: u32 = 4;
 /// `summary.rs`: the summary tables; each independently invalidated session
-/// summary keeps its own version there, the ordered summaries one together.
+/// summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `places.rs`: how statements about directories compose over time.
 pub const PLACES_VERSION: u32 = 1;
@@ -89,6 +89,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/summary/0001.sql"),
             include_str!("index/summary/0002-session_url.sql"),
             include_str!("index/summary/0003-split_publication.sql"),
+            include_str!("index/summary/0004-independent-rules.sql"),
         ],
         rule: SUMMARY_TABLES_VERSION,
         depends_on: &["parse"],

@@ -13,7 +13,7 @@ use rusqlite::{Connection, params_from_iter};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "tokens",
-    version: super::Version::Rules(1),
+    version: 1,
     kind: Kind::Messages(compute),
 };
 

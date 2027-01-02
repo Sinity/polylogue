@@ -23,27 +23,14 @@
 //! Remaining ties between inputs with equal times go to the greater
 //! content, so the result is the same in every arrival order.
 
+use super::Output;
 use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
-use super::{Kind, Output, Summary};
 use crate::Result;
 use polylogue_model::Session;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-
-pub(super) const SUMMARY: Summary = Summary {
-    name: "session",
-    version: super::Version::Rules(8),
-    kind: Kind::AfterOrdered(|conn, pk, out| {
-        out.session = Some(Box::new(facts(
-            conn,
-            pk,
-            &out.inputs.clone().unwrap_or_default(),
-        )?));
-        Ok(())
-    }),
-};
 
 /// The fold the session's columns read: each input's time, the span of the
 /// messages it holds for the session, and the session's latest message
@@ -152,7 +139,7 @@ impl Spans {
 impl OrderedSummary for Inputs {
     type State = Spans;
     const NAME: &'static str = "inputs";
-    const VERSION: i64 = 1;
+    const VERSION: i64 = 8;
 
     fn step(
         state: &mut Spans,
@@ -166,8 +153,12 @@ impl OrderedSummary for Inputs {
         Ok(ResumeCheck::Continue)
     }
 
-    fn end(state: &Spans, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.inputs = Some(state.clone());
+    fn end(state: &Spans, cx: &Context<'_>, out: &mut Output) -> Result<()> {
+        out.session = Some(Box::new(facts(cx.conn, cx.session_pk, state)?));
+        #[cfg(test)]
+        {
+            out.inputs = Some(state.clone());
+        }
         Ok(())
     }
 }

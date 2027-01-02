@@ -26,6 +26,11 @@ impl<T> Suffix<T> {
         }
     }
 
+    pub(super) fn skip(&mut self) {
+        self.rows = Vec::new().into_iter();
+        self.done = true;
+    }
+
     pub(super) fn needs_page(&self) -> bool {
         self.rows.len() == 0 && !self.done
     }

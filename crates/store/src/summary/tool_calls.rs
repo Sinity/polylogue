@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 
 pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
-    version: super::Version::Rules(2),
+    version: 2,
     kind: Kind::Row,
 };
 

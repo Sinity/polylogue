@@ -258,7 +258,7 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     assert!(fast * 4 < fallback, "{fast} vs {fallback}");
     db.execute_batch(
         "DELETE FROM summary_pending;
-        UPDATE summary_state SET version='old' WHERE name='ordered';
+        UPDATE summary_state SET version='old' WHERE name='values';
         UPDATE session_field_count SET value='[0,0]' WHERE field='own_span'",
     )
     .unwrap();

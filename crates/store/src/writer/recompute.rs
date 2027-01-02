@@ -99,7 +99,7 @@ impl IndexWriterThread {
         bump_counter(&tx)?;
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
-            "summary" => (true, mark_every_session(&tx, None)?),
+            "summary" => (true, crate::summary::mark_every_session(&tx)?),
             "places" => (true, crate::places::compose_all(&tx)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => {
@@ -163,28 +163,17 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
     rows::finish_summaries(tx, &changes, counter)
 }
 
-/// Marks every session (or those `only` names) pending from its first row, newest
-/// activity first; returns how many.
-fn mark_every_session(tx: &Connection, only: Option<&str>) -> Result<u64> {
-    let filter = only.unwrap_or("true");
-    let marked = tx.execute(
-        &format!(
-            "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-             SELECT pk, X'', last_active_at FROM session WHERE {filter}
-             ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1"
-        ),
-        [],
-    )?;
-    Ok(marked as u64)
-}
-
-/// The live group: the live facts of every session that had some are
-/// cleared and the session's folds run again from its first row, which
-/// replays its live events (`summary/live.rs`) into the recreated tables.
+/// Only the live tables were lost. Their events do not invalidate messages.
 fn replay_live(tx: &Connection) -> Result<u64> {
-    let marked = mark_every_session(
-        tx,
-        Some("live_last_at IS NOT NULL OR live_facts IS NOT NULL"),
+    let marked = tx.execute(
+        "INSERT INTO summary_pending(session_pk,from_order,observed_at,rows_changed)
+         SELECT pk,X'FF',last_active_at,0 FROM session WHERE live_last_at IS NOT NULL OR live_facts IS NOT NULL
+         ON CONFLICT(session_pk) DO UPDATE SET marked=marked+1", [],
+    )? as u64;
+    tx.execute(
+        "DELETE FROM summary_state WHERE name='live' AND session_pk IN
+          (SELECT pk FROM session WHERE live_last_at IS NOT NULL OR live_facts IS NOT NULL)",
+        [],
     )?;
     tx.execute(
         "UPDATE session SET live_facts = NULL, live_last_at = NULL

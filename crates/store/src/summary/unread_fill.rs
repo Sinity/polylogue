@@ -166,12 +166,7 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
     }
     let counter = crate::archive::bump_counter(tx)?;
     tx.execute("UPDATE session SET commit_number = ?1", [counter])?;
-    tx.execute(
-        "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-         SELECT pk, X'', last_active_at FROM session WHERE true
-         ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1",
-        [],
-    )?;
+    super::mark_every_session(tx)?;
     for name in PROSE_TRIGGERS {
         // A build that made the search group anew during the fill has them.
         tx.execute_batch(&format!("DROP TRIGGER IF EXISTS main.{name}"))?;

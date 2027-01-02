@@ -86,7 +86,7 @@ fn models(own: &str) -> String {
                   json_extract(min(v.value),'$[1]') AS model
            FROM prompts p CROSS JOIN session s ON s.pk=p.session_pk
            CROSS JOIN session_field_count v ON v.session_pk=s.pk
-           WHERE {} AND {} AND s.human_prompt_count+s.human_command_count<=p.n
+           WHERE {} AND {} AND {} AND s.human_prompt_count+s.human_command_count<=p.n
              AND v.field IN ('own','own_undated') AND json_extract(v.value,'$[0]')='user'
            GROUP BY s.pk HAVING min(v.value)=max(v.value))
          SELECT s.pk, t.model AS value FROM source s
@@ -109,6 +109,7 @@ fn models(own: &str) -> String {
         session_sql::current("s", "tokens"),
         session_sql::unmarked("s.pk"),
         session_sql::current("s", "values"),
+        session_sql::current("s", "counts"),
         session_sql::unmarked("s.pk"),
     )
 }
