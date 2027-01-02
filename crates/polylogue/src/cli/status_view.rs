@@ -1012,9 +1012,17 @@ fn pending(status: &Answer) -> Vec<String> {
 /// Observation time is on the capture clock. Indexed activity is a
 /// transcript time, not the commit time or a measure of processing delay.
 fn origin_activity(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
+    if status.origins.is_empty() {
+        return Vec::new();
+    }
     let mut counts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     if let Some(files) = &status.files {
         for row in &files.counts {
+            // FILES already accounts for the complete and side files.
+            if !view.details && matches!(row.state, FileState::Read | FileState::Side) {
+                *more = true;
+                continue;
+            }
             let label = match row.state {
                 FileState::Read => "parsed",
                 FileState::Side => "side",
@@ -1033,34 +1041,22 @@ fn origin_activity(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<Str
                 .push(format!("{} {label}", count_words(row.count)));
         }
     }
-    if status.origins.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec!["Source coverage · provider history may be incomplete".into()];
-    let mut origins: Vec<_> = status.origins.iter().collect();
-    if !view.details && origins.len() > 3 {
-        let total = origins.len();
-        origins.sort_by_key(|row| {
-            (
-                row.failed == 0 && row.reason.is_none(),
-                std::cmp::Reverse(row.unrecognized),
-                std::cmp::Reverse(row.newest),
-            )
-        });
-        let affected = origins
-            .iter()
-            .take_while(|row| row.failed > 0 || row.reason.is_some())
-            .count();
-        origins.truncate(affected.max(3));
-        if origins.len() < total {
-            *more = true;
-            lines.push(format!(
-                "{} of {total} origins shown · failures first",
-                origins.len()
-            ));
+    let mut lines = vec![format!(
+        "{} · provider history may be incomplete",
+        match status.origins.len() {
+            1 => "1 origin".to_owned(),
+            n => format!("{n} origins"),
         }
-    }
-    for row in origins {
+    )];
+    for row in &status.origins {
+        if !view.details
+            && row.failed == 0
+            && row.reason.is_none()
+            && !counts.contains_key(row.origin.as_str())
+        {
+            *more = true;
+            continue;
+        }
         let name = row.origin.as_str();
         let time = |at: Option<polylogue_model::Timestamp>| {
             at.map(|t| view.time(t.unix_ms()))
