@@ -246,47 +246,27 @@ fn a_kept_state_holds_only_the_latest_rows_unsettled() {
 }
 
 #[test]
-fn replay_discards_the_unused_settlement_even_from_an_older_checkpoint() {
-    use super::{OrderedSummary, SessionSpan};
+fn whole_replay_keeps_neither_a_message_nor_the_running_tools() {
+    use super::{OrderedSummary, SessionSpan, UnsettledRow};
 
-    let generated = (0..256)
-        .map(|i| Generated {
-            author: (i % 3) as u8,
-            back: Some(0),
-            calls: Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    let mut legacy = State::default();
-    for row in rows(&generated) {
-        assert!(add(&mut legacy, &row));
+    let mut state = State::default();
+    for row in overlapping_calls(&[Some(0), Some(1)], 4) {
+        assert!(add(&mut state, &row));
     }
-    legacy.with_code.settle();
-    assert!(!legacy.can_resume(0), "an ordinary fold must rewind");
-    legacy.whole_from = Some(Key(order(1)));
-    let before = serde_json::to_vec(&legacy).unwrap();
-    let mut restored: State = serde_json::from_slice(&before).unwrap();
-    assert!(restored.can_resume(0));
-    SessionSpan::rest(&mut restored);
-    let after = serde_json::to_vec(&restored).unwrap();
-    let mut previous: State = serde_json::from_slice(&after).unwrap();
-    assert_eq!(previous.whole_from, legacy.whole_from);
-    assert!(previous.with_code.prefix.is_empty());
-    assert_eq!(previous.with_code.pending.len(), 1);
-    assert!(previous.with_code.has_messages());
-    // An older reader continues the ordinary calculation. The replay
-    // trigger still determines its answer, even after it settles again.
-    for row in rows(&generated) {
-        assert!(add(&mut previous, &row));
-    }
-    previous.with_code.settle();
-    assert!(previous.whole_from.is_some());
-    assert!(previous.with_code.has_messages());
-    eprintln!(
-        "replayed span checkpoint {} -> {} bytes",
-        before.len(),
-        after.len()
-    );
-    assert!(after.len() < before.len());
+    SessionSpan::rest(&mut state);
+    assert!(matches!(
+        state.with_code.pending.first(),
+        Some(UnsettledRow::Running(_))
+    ));
+    assert!(!state.can_resume(0));
+    state.whole_from = Some(Key(order(1)));
+    assert!(state.can_resume(0));
+    SessionSpan::rest(&mut state);
+    let bytes = crate::encoding::pack_json(&state).unwrap();
+    let restored: State = crate::encoding::unpack_json(&bytes).unwrap();
+    assert_eq!(restored.whole_from, state.whole_from);
+    assert!(restored.with_code.prefix.is_empty());
+    assert!(restored.with_code.pending.is_empty());
 }
 
 #[test]

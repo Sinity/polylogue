@@ -44,6 +44,12 @@ pub(crate) struct State {
     value: Value,
 }
 
+impl State {
+    pub(super) fn has_messages(&self) -> bool {
+        self.value.messages != 0
+    }
+}
+
 impl Value {
     /// Adds a message's own counts; which of its calls count depends on
     /// later rows.
