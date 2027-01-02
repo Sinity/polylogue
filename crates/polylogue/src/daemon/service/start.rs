@@ -408,6 +408,7 @@ pub(crate) fn start_owned(
     let worker_events = runtime.worker_events.clone();
     let idle = Arc::clone(&runtime.idle);
     runtime.engine = Some(polylogue_model::spawn_named("polylogue-loop", move || {
+        polylogue_store::activity::keep_statements();
         let expected = Arc::new(AtomicBool::new(false));
         let _exit: crate::daemon::lifecycle::WorkerExit = crate::daemon::lifecycle::WorkerExit::new(
             worker_events,
