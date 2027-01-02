@@ -1085,8 +1085,34 @@ fn status_separates_file_observations_from_indexed_activity() {
         ("codex", FileState::NewLines, 3),
         ("claude-code", FileState::Growing, 1),
     ]));
+    for n in 1..=20 {
+        status.origins.push(polylogue_store::read::OriginSessions {
+            origin: format!("settled-{n}"),
+            state: "quiet".into(),
+            ..Default::default()
+        });
+    }
+    status.origins.push(polylogue_store::read::OriginSessions {
+        origin: "unavailable-origin".into(),
+        reason: Some("incomplete".into()),
+        state: "degraded".into(),
+        ..Default::default()
+    });
     let text = plain(&status, &[]);
+    assert!(!text.contains("settled-"));
+    let details = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    assert_eq!(details.matches("settled-").count(), 20);
     for expected in [
+        "23 origins",
+        "unavailable-origin · degraded (incomplete)",
+        "polylogue status --details",
         "codex · capturing · observed 13:59:00 · indexed activity 13:50:02",
         "3 pending new lines",
         "claude-code · quiet · observed unknown · indexed activity unknown",
