@@ -1118,6 +1118,31 @@ fn interval_pages_compare_final_links_and_never_trust_rejected_outputs() {
     let ((same, _), fast) = measure(facts.clone(), &mut saved);
     assert_eq!(same, 1024);
     assert_eq!(fast, 0);
+    // A previous binary saved JSON page digests. Even when that hint
+    // misses, the exact stored comparison must find the same boundary.
+    let mut prior = serde_json::to_value(&saved).unwrap();
+    let first_page = serde_json::to_vec(&facts[..256]).unwrap();
+    prior["intervals"][0] = json!(blake3::hash(&first_page).as_bytes());
+    let mut old = serde_json::from_value(prior).unwrap();
+    let ((same, _), checked) = measure(facts.clone(), &mut old);
+    assert_eq!(same, 1024);
+    assert!(checked > 0);
+    // Compare null, empty, zero and embedded separators independently.
+    let edits: [fn(&mut Interval); 5] = [
+        |fact| fact.mode = Some(String::new()),
+        |fact| fact.call = Some("a\0b".into()),
+        |fact| fact.position = Some(0),
+        |fact| fact.tokens = Some(i64::MIN),
+        |fact| fact.censored = !fact.censored,
+    ];
+    for edit in edits {
+        let mut changed = facts.clone();
+        edit(&mut changed[17]);
+        let ((at, _), _) = measure(changed, &mut old);
+        assert_eq!(at, 17);
+        old.keep_verified(at);
+        measure(facts.clone(), &mut old);
+    }
     let mut edit = facts.clone();
     edit[900].next_check = Some("later".into());
     let ((at, suffix), partial) = measure(edit.clone(), &mut saved);

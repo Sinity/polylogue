@@ -668,6 +668,56 @@ fn unchanged(conn: &Connection, pk: i64, first: usize, facts: &[Interval]) -> Re
     Ok(same)
 }
 
+/// Exact page input for the disposable comparison hint. Lengths delimit
+/// arbitrary text, including zero bytes. Missing and empty differ. Match
+/// every field so adding a fact requires deciding how to compare it.
+/// Older JSON page hints miss and fall back to the stored rows.
+fn page_digest(bytes: &mut Vec<u8>, page: &[Interval]) -> [u8; 32] {
+    bytes.clear();
+    bytes.extend_from_slice(b"intervals-v1\0");
+    for Interval {
+        message,
+        position,
+        call,
+        party,
+        activity,
+        mode,
+        start,
+        end,
+        evidence,
+        cause,
+        tokens,
+        censored,
+        next_check,
+    } in page
+    {
+        for text in [
+            Some(message.as_str()),
+            call.as_deref(),
+            Some(party.as_str()),
+            Some(activity.as_str()),
+            mode.as_deref(),
+            Some(evidence.as_str()),
+            cause.as_deref(),
+            next_check.as_deref(),
+        ] {
+            let len = text.map_or(u64::MAX, |s| s.len() as u64);
+            bytes.extend_from_slice(&len.to_le_bytes());
+            if let Some(s) = text {
+                bytes.extend_from_slice(s.as_bytes());
+            }
+        }
+        for number in [position, start, end, tokens] {
+            bytes.push(u8::from(number.is_some()));
+            if let Some(n) = number {
+                bytes.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        bytes.push(u8::from(*censored));
+    }
+    *blake3::hash(bytes).as_bytes()
+}
+
 /// Compare a full replay while the worker still holds the session and its
 /// read snapshot. Only the changed suffix needs to cross to the writer.
 pub(crate) fn changed_suffix(
@@ -691,9 +741,7 @@ pub(crate) fn changed_suffix(
             .take(ReplayData::MAX_MEMBERS / PAGE)
             .enumerate()
         {
-            bytes.clear();
-            serde_json::to_writer(&mut bytes, page.as_slice())?;
-            let digest = *blake3::hash(&bytes).as_bytes();
+            let digest = page_digest(&mut bytes, page);
             if matched == i * PAGE && data.intervals.get(i) == Some(&digest) {
                 matched += PAGE;
             }
