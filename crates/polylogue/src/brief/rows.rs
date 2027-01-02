@@ -4,6 +4,7 @@ use super::fit::{Fitter, Item, Quote, prefix};
 use super::notes::{day, eligible_revision, note_item, operator_notes, unjudged_other_annotations};
 use super::{BriefContext, PreparedBrief, brief_command, first_line, page_command, pages};
 use polylogue_model::{DeliveryEvent, Reference, SessionId};
+use polylogue_render::commands::shell_line;
 use polylogue_store::{Reader, StoreError};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -33,7 +34,7 @@ pub(super) fn rows(
                 .reading(move || row(reader, reference, bytes, context))
         });
     }
-    fit.section("Selected rows:", rows, "rows", "polylogue REF read");
+    fit.section("Selected rows:", rows, "rows", &shell_line(["REF", "read"]));
     let mut unjudged = 0;
     if !references.is_empty() {
         let mut notes = Vec::new();
@@ -44,7 +45,7 @@ pub(super) fn rows(
             "Decisions, findings and open ends the operator wrote or accepted:",
             notes,
             "annotations",
-            "polylogue annotation:ID read",
+            &shell_line(["annotation:ID", "read"]),
         );
         unjudged = unjudged_other_annotations(reader, references, context)?;
     }
@@ -81,7 +82,7 @@ fn row(
         Item::new(line, vec![name.clone()]).quoting(Quote {
             text,
             more,
-            pull: format!("polylogue {} read", polylogue_render::shell_quote(&name)),
+            pull: shell_line([name.as_str(), "read"]),
             ..Quote::default()
         })
     };
@@ -141,7 +142,8 @@ fn row(
             } else {
                 Item::new(
                     format!(
-                        "{name}  not shown: expired, replaced or not judged by the operator; `polylogue {name} read`"
+                        "{name}  not shown: expired, replaced or not judged by the operator; `{}`",
+                        shell_line([name.as_str(), "read"])
                     ),
                     vec![name],
                 )

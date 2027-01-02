@@ -656,6 +656,15 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
     if parsed.first == FirstWord::Command {
         return Ok(parsed);
     }
+    if parsed.first == FirstWord::RowNumbers
+        && crate::row_numbers::direction(&args[index]).is_some()
+        && args.len() != 1
+    {
+        return Err(Refusal::new(
+            Code::BadRequest,
+            "use @next or @prev alone to page the last listing",
+        ));
+    }
     if parsed.first == FirstWord::RowNumbers && !terminal {
         return Err(Refusal::new(
             Code::RowNumbersOffTerminal,

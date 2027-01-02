@@ -207,6 +207,20 @@ impl Operation for Line {
         }
         if rows.dry_run {
             let resolved = visible_rows(&selection, &rows.steps);
+            // Supplementary title matches are discovery aids only. Name
+            // the actual single target by the ID already accepted here.
+            let target = match (&selection.given, selection.resolved.as_deref()) {
+                (LineSubject::Query(_), Some([reference @ Reference::Session(id)]))
+                    if resolved.is_some() =>
+                {
+                    let title = call.reader()?.display_title(id)?;
+                    Some(title.map_or_else(
+                        || reference.to_string(),
+                        |title| format!("{title:?} ({reference})"),
+                    ))
+                }
+                _ => None,
+            };
             let steps = rows
                 .steps
                 .iter()
@@ -215,10 +229,16 @@ impl Operation for Line {
                     let request_id = step_request(call.request_id, index);
                     let step_call = call.for_step(index, &request_id);
                     let outcome = match verbs::would(step, &selection, &step_call) {
-                        Ok(would) => StepOutcome::WouldDo {
-                            would,
-                            refusal: None,
-                        },
+                        Ok(mut would) => {
+                            if let Some(target) = &target {
+                                would.push_str(" — ");
+                                would.push_str(target);
+                            }
+                            StepOutcome::WouldDo {
+                                would,
+                                refusal: None,
+                            }
+                        }
                         Err(failure) => StepOutcome::WouldDo {
                             would: format!("would {} {}", step.verb(), selection.described()),
                             refusal: Some(failure.error),

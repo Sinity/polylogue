@@ -235,7 +235,18 @@ fn footer_reproduces_view_in_cli_and_mcp() {
     let expected = read_page(value(expected).unwrap());
     assert_eq!(expected.document.header.target, SESSION);
     assert!(read_text(&expected.document.items).contains(prompt));
-    let output = printed_cli(&env, &line);
+    assert!(html.contains("CLI templates"));
+    assert!(!html.contains(env.archive().to_str().unwrap()));
+    assert!(line.contains("--corpus CHOOSE"));
+    let bound = line.replacen(
+        "--corpus CHOOSE",
+        &format!(
+            "--archive {}",
+            polylogue_render::shell_quote(env.archive().to_str().unwrap())
+        ),
+        1,
+    );
+    let output = printed_cli(&env, &bound);
     let cli: Answer<Value> = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{line}: {e}: {output:?}"));
     let (tool, args) = call.split_once(' ').unwrap();

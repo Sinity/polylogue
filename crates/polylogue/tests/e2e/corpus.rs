@@ -54,6 +54,9 @@ impl Lab {
 
     /// Runs a printed command line as a person's shell would.
     fn shell(&self, line: &str, bin: &Path) -> Output {
+        self.shell_command(line, bin).output().unwrap()
+    }
+    fn shell_command(&self, line: &str, bin: &Path) -> Command {
         let native = self.command();
         let mut shell = Command::new("/bin/sh");
         shell
@@ -63,9 +66,9 @@ impl Lab {
                     .get_envs()
                     .filter_map(|(name, value)| Some((name, value?))),
             )
-            .env("PATH", bin)
             .args(["-c", line]);
-        shell.output().unwrap()
+        shell.current_dir(self.root.path()).env("PATH", bin);
+        shell
     }
 
     fn corpus(&self, name: &str, args: &[&str]) -> Output {
@@ -376,7 +379,20 @@ fn a_printed_command_names_the_corpus_it_came_from() {
     );
     let brief = lab.run(&["--corpus", "morrow", &session, "brief"]);
     let text = String::from_utf8_lossy(&brief.stdout).into_owned();
-    assert!(text.contains("add --corpus morrow"), "{brief:?}");
+    let pull = text
+        .split('`')
+        .find(|s| s.starts_with("polylogue --corpus morrow claude-code:") && s.ends_with(" read"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(lab.shell(pull, bin).status.success());
+    let pages = crate::cli::terminal::on_terminal(lab.shell_command(
+    "polylogue --corpus morrow --page-size 2 messages 2>&1 && ! polylogue @next 2>&1 && polylogue --corpus morrow @next 2>&1 && polylogue --corpus morrow @prev 2>&1", bin),true);
+    assert!(
+        pages.contains("--corpus morrow @next")
+            && pages.contains("--corpus morrow @prev")
+            && pages.contains("no list")
+            && !pages.contains("--cursor"),
+        "{pages}"
+    );
 }
 
 #[test]
@@ -559,6 +575,30 @@ fn a_printed_command_keeps_an_explicit_archive_with_spaces() {
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("fixture"),
         "{out:?}"
+    );
+    let brief = lab.run(&[
+        "--archive",
+        archive.to_str().unwrap(),
+        &format!("session:claude-code:{SESSION}"),
+        "brief",
+    ]);
+    let text = String::from_utf8_lossy(&brief.stdout);
+    assert!(!text.contains("reader's archive"), "{text}");
+    let pull = text
+        .split('`')
+        .find(|s| s.starts_with("polylogue --corpus CHOOSE claude-code:") && s.ends_with(" read"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let bound = pull.replace(
+        "--corpus CHOOSE",
+        &format!(
+            "--archive {}",
+            polylogue_render::shell_quote(archive.to_str().unwrap())
+        ),
+    );
+    assert!(
+        lab.shell(&bound, Path::new(crate::BIN).parent().unwrap())
+            .status
+            .success()
     );
     let tag = || {
         success(

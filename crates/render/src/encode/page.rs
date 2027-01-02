@@ -340,11 +340,17 @@ impl<W: Write> Encoder<'_, W> {
                 if let Some(state) = review {
                     self.line(state.label())?;
                     if *state == polylogue_model::read::PageReview::Rejected {
-                        return self.line(&format!("polylogue {annotation} read"));
+                        return self.line(&crate::commands::shell_line([
+                            &annotation.to_string(),
+                            "read",
+                        ]));
                     }
                     if *state != polylogue_model::read::PageReview::Accepted {
-                        for action in ["judge accept", "judge reject", "edit"] {
-                            self.line(&format!("polylogue {annotation} {action}"))?;
+                        let name = annotation.to_string();
+                        for action in [&["judge", "accept"][..], &["judge", "reject"], &["edit"]] {
+                            self.line(&crate::commands::shell_line(
+                                std::iter::once(name.as_str()).chain(action.iter().copied()),
+                            ))?;
                         }
                     }
                 }

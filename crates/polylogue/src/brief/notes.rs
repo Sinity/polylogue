@@ -4,6 +4,7 @@ use super::fit::{Item, Quote};
 use crate::daemon::query::annotations;
 use polylogue_model::annotation::{Annotation, AnnotationKind};
 use polylogue_model::{Reference, Timestamp};
+use polylogue_render::commands::shell_line;
 use polylogue_store::{Reader, StoreError};
 use std::sync::Arc;
 
@@ -167,7 +168,7 @@ pub(super) fn note_item(
     let quote = |note: &Annotation, label| Quote {
         label,
         text: note.fact.text().unwrap_or("").into(),
-        pull: format!("polylogue {} read", note.fact.reference()),
+        pull: shell_line([&note.fact.reference().to_string(), "read"]),
         ..Quote::default()
     };
     let mut item = Item::new(note_line(note, judged, zone), Vec::new());
@@ -178,7 +179,7 @@ pub(super) fn note_item(
         }
         if !eligible_revision(reader, &revision, context)? {
             let reference = Reference::Annotation(revision).to_string();
-            not_shown.push(format!("`polylogue {reference} read`"));
+            not_shown.push(format!("`{}`", shell_line([reference.as_str(), "read"])));
             item.refs.push(reference);
             continue;
         }

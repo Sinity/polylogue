@@ -166,6 +166,17 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
         let page = typed_page(&read);
         let item = one_attachment(&page.document.items);
         assert_available(&fixture.env(), item, &descriptor);
+        let text = cli(&fixture.env(), &[SESSION, "read"]);
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        let open = stdout
+            .lines()
+            .find(|line| line.starts_with("polylogue --archive ") && line.contains("attachment:"))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let opened = printed_command(&fixture.env(), open)
+            .current_dir(&fixture.home)
+            .output()
+            .unwrap();
+        assert!(opened.status.success(), "{opened:?}");
         let destination = fixture._dir.path().join("exported");
         std::fs::create_dir(&destination).unwrap();
         let delivered = cli(

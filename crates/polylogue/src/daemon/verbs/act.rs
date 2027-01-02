@@ -202,11 +202,11 @@ pub(crate) fn send(
             report.skipped.push(SkippedSession {
                 session: delivery.session.to_string(),
                 reason,
-                line: format!(
-                    "polylogue {} send {}",
-                    delivery.session,
-                    polylogue_render::shell_quote(&step.text)
-                ),
+                line: polylogue_render::commands::shell_line([
+                    &delivery.session.to_string(),
+                    "send",
+                    &step.text,
+                ]),
             });
             false
         });

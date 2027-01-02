@@ -823,10 +823,10 @@ fn browser_command(request: &RunnableRequest) -> String {
     {
         return line;
     }
-    format!(
-        "polylogue --corpus CHOOSE --request {}",
-        polylogue_render::shell_quote(&serde_json::to_string(request).expect("request serializes"))
-    )
+    polylogue_render::commands::template([
+        "--request",
+        &serde_json::to_string(request).expect("request serializes"),
+    ])
 }
 
 async fn ask(web: &Arc<Web>, lifetime: &Lifetime, view: ViewRequest) -> Asked {

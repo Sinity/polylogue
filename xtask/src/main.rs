@@ -172,6 +172,20 @@ fn merge_tests(files: &[String]) -> String {
     }) {
         include("brief::tests::a_directory_of_many_sessions_lists_whole_titles");
     }
+    if files.iter().any(|file| {
+        file == "README.md"
+            || file.starts_with("crates/render/")
+            || file
+                .strip_prefix("crates/polylogue/src/")
+                .is_some_and(|path| {
+                    matches!(
+                        path.split(['/', '.']).next(),
+                        Some("cli" | "protocol" | "mcp" | "print" | "web")
+                    )
+                })
+    }) {
+        filter.push_str(" | test(/every_client_answers_the_same_request_identically|first_five_minutes_on_morrow|footer_reproduces_view_in_cli_and_mcp|readme_examples_run_against_morrow/)");
+    }
     filter
 }
 

@@ -3,6 +3,7 @@
 //! archive's runtime directory, and `@N` in a later command is replaced by
 //! the ID before the command runs. Output for programs (`--json`) is never remembered.
 
+use crate::protocol::query::paging;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,11 @@ fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
     if !shown.rows.is_empty() && shown.rows.iter().all(Option::is_some) {
         candidates.push(("@all".into(), format!("every row of '{}'", shown.selection)));
     }
+    for (word, label) in DIRECTIONS {
+        if paging::call(&shown.pages, label).is_some() {
+            candidates.push((word.into(), label.into()));
+        }
+    }
     candidates.retain(|(value, _)| value.starts_with(prefix));
     candidates
 }
@@ -115,11 +121,37 @@ fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
 pub(crate) struct ShownRows {
     pub selection: String,
     pub shown_at: i64,
+    pub pages: Vec<command_surface::Next>,
     pub rows: Vec<Option<Row>>,
 }
+const DIRECTIONS: [(&str, &str); 2] = [("@next", paging::NEXT), ("@prev", paging::PREVIOUS)];
+
+pub(crate) fn direction(word: &str) -> Option<&'static str> {
+    DIRECTIONS
+        .into_iter()
+        .find(|(w, _)| *w == word)
+        .map(|(_, label)| label)
+}
+
+/// A terminal file is never authority to run an operation or a verb.
+pub(crate) fn listing_page(
+    request: &command_surface::RunnableRequest,
+) -> Option<crate::protocol::line::Rows> {
+    use serde::Deserialize as _;
+    let rows = crate::protocol::line::Rows::deserialize(&request.arguments).ok()?;
+    (request.operation == "rows"
+        && request.cursor.is_some()
+        && rows.steps.is_empty()
+        && !rows.dry_run
+        && !rows.explain
+        && rows.picked.is_none())
+    .then_some(rows)
+}
+
 /// Row selections are rewritten only in the selection position.
 pub(crate) fn is_selection(word: &str) -> bool {
-    word == "@all"
+    direction(word).is_some()
+        || word == "@all"
         || word.strip_prefix('@').is_some_and(|tail| {
             !tail.is_empty()
                 && tail.starts_with(|c: char| c.is_ascii_digit())
@@ -219,16 +251,20 @@ pub(crate) fn invalidate(paths: &crate::config::Paths, root: &Path) {
     }
 }
 
-pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown: &ShownRows) {
+pub(crate) fn remember_listing(
+    paths: &crate::config::Paths,
+    root: &Path,
+    shown: &ShownRows,
+) -> bool {
     let Some(path) = rows_file(paths, root) else {
-        return;
+        return false;
     };
     replace_listing(&path, shown, |path, bytes| {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         polylogue_engine::atomic_write::write_atomic(path, bytes, None)
-    });
+    })
 }
 /// Remembering rows is a convenience, so a failure is not reported; but a
 /// list that cannot be written removes the previous one, so a row number
@@ -237,13 +273,14 @@ fn replace_listing(
     path: &Path,
     shown: &ShownRows,
     write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
-) {
+) -> bool {
     let written = serde_json::to_vec(shown)
         .map_err(std::io::Error::other)
         .and_then(|bytes| write(path, &bytes));
     if written.is_err() {
         remove_listing(path);
     }
+    written.is_ok()
 }
 pub(crate) fn last_listing(paths: &crate::config::Paths, root: &Path) -> Result<ShownRows, String> {
     let path = rows_file(paths, root)

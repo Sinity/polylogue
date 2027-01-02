@@ -332,6 +332,37 @@ pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode 
         print!("{}", explain(&parsed));
     }
     if parsed.first == FirstWord::RowNumbers
+        && let Some(label) = parsed
+            .request
+            .arguments
+            .selection
+            .as_deref()
+            .and_then(crate::row_numbers::direction)
+    {
+        let shown = match crate::row_numbers::last_listing(&client.paths, &client.archive) {
+            Ok(shown) => shown,
+            Err(error) => return super::fail(client.output, false, Code::BadRequest, &error),
+        };
+        let Some((request, rows)) = crate::protocol::query::paging::call(&shown.pages, label)
+            .and_then(|request| {
+                crate::row_numbers::listing_page(request).map(|rows| (request, rows))
+            })
+        else {
+            return super::fail(
+                client.output,
+                false,
+                Code::BadRequest,
+                &format!("the last listing has no {label}"),
+            );
+        };
+        return deliver(
+            &Delivery::new(request, &rows, false),
+            None,
+            client,
+            &mut OutputState::default(),
+        );
+    }
+    if parsed.first == FirstWord::RowNumbers
         && let Err(error) = resolve_row_numbers(&mut parsed, client)
     {
         return refusal(error, client, json);
@@ -954,20 +985,15 @@ pub(crate) fn output(
                     return *state.local_exit.get_or_insert(error.kind.exit_code());
                 }
             };
+            let saved = eligible
+                && displayed
+                && matches!(listing, Some(crate::protocol::query::Answer::Rows(rows)) if remember(
+                    client, delivery.rows.selection.as_deref().unwrap_or("references"), rows, &answer.envelope.next,
+                ));
             eprint!(
                 "{}",
-                crate::print::paging(answer, client.output.stderr_color())
+                crate::print::paging(answer, client.output.stderr_color(), saved)
             );
-            if eligible
-                && displayed
-                && let Some(crate::protocol::query::Answer::Rows(rows)) = listing
-            {
-                remember(
-                    client,
-                    delivery.rows.selection.as_deref().unwrap_or("references"),
-                    rows,
-                );
-            }
         }
         LineAnswer::Explained(explanation) => {
             print!(
@@ -1042,7 +1068,11 @@ pub(crate) fn output(
                                 {
                                     eprint!(
                                         "{}",
-                                        crate::print::paging(answer, client.output.stderr_color())
+                                        crate::print::paging(
+                                            answer,
+                                            client.output.stderr_color(),
+                                            false
+                                        )
                                     );
                                 }
                                 result.map(drop)
@@ -1157,10 +1187,20 @@ pub(super) fn remember(
     client: &crate::config::Client,
     selection: &str,
     rows: &crate::protocol::query::Rows,
-) {
+    next: &[command_surface::Next],
+) -> bool {
+    use crate::protocol::query::paging;
     let shown = crate::row_numbers::ShownRows {
         selection: selection.into(),
         shown_at: client.clock.now().as_millisecond(),
+        pages: next
+            .iter()
+            .filter(|n| {
+                matches!(n.label.as_str(), paging::NEXT | paging::PREVIOUS)
+                    && crate::row_numbers::listing_page(&n.request).is_some()
+            })
+            .cloned()
+            .collect(),
         rows: rows
             .rows
             .iter()
@@ -1183,7 +1223,7 @@ pub(super) fn remember(
             })
             .collect(),
     };
-    crate::row_numbers::remember_listing(&client.paths, &client.archive, &shown);
+    crate::row_numbers::remember_listing(&client.paths, &client.archive, &shown)
 }
 
 fn candidates(
@@ -1473,6 +1513,7 @@ impl picker::Source for Source {
             &crate::row_numbers::ShownRows {
                 selection: selection.into(),
                 shown_at: self.client.clock.now().as_millisecond(),
+                pages: Vec::new(),
                 rows: rows
                     .iter()
                     .map(|row| {

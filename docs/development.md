@@ -102,6 +102,8 @@ supply it check how many whole session titles fit beside the manual in the
 startup brief. The same check runs for changes to `brief.rs`,
 `brief/directory.rs`, `brief/fit.rs` or `brief/tests.rs` in that crate.
 
+Changes to the README, renderer, CLI, protocol, MCP, web or text output also select the cross-client answer, Morrow terminal tour, web footer replay and README examples in the same affected test run.
+
 When only Markdown under `docs/` changes and the
 only affected tests read CLI and MCP examples at runtime, the merge check
 skips their build. The safety filter would exclude both after compilation.

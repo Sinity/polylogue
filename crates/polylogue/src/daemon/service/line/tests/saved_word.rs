@@ -23,11 +23,11 @@ fn ids(listing: &Value) -> Vec<&str> {
 }
 
 fn save(d: &TestDaemon, id: &str, selection: &str, name: &str) {
-    steps(
+    crate::test_answers::step(line(
         d,
         id,
         json!({"selection":selection,"steps":[{"verb":"save","name":name}]}),
-    );
+    ));
 }
 
 #[test]
@@ -112,4 +112,24 @@ fn verbs_and_the_explanation_follow_the_saved_query() {
     );
     let searched = crate::test_answers::ok(typed(&["second", "--explain"]).answer(&d.daemon));
     assert_eq!(searched["reply"].get("saved_query"), None);
+}
+
+#[test]
+fn home_uses_the_authored_recent_even_when_it_groups() {
+    let d = two_sessions();
+    crate::test_answers::step(line(
+        &d,
+        "save-group",
+        json!({
+            "selection":"sessions | group by origin | count",
+            "steps":[{"verb":"save","name":"recent","denominator":"sessions"}]
+        }),
+    ));
+    let expected = listed(&d, &["sessions | group by origin | count"]);
+    for size in [4, 30] {
+        let request = Call::new("rows", json!(crate::protocol::line::Rows::recent(size)));
+        let page = crate::test_answers::ok(crate::test_answers::listing(request.answer(&d.daemon)));
+        assert_eq!(page["rows"], expected["rows"]);
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    }
 }

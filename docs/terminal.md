@@ -10,7 +10,7 @@ See [the picker](#the-picker) for interactive selection, [output](#output) for p
 
 With standard input and output on a terminal, `polylogue` shows the archive headline, work waiting for you, capture problems and up to four recent conversations. It exits immediately after printing. Use the displayed `@1 read` command to open the first conversation on that terminal, or `polylogue sessions pick read` to choose another. Only numbered conversations make up this list. The [waiting and running views](saved-queries.md#built-in-saved-queries) are separate.
 
-The conversations are the first page of `sessions` in recorded activity order. That listing uses the time left in the status deadline and replaces the terminal’s previous row numbers. If unavailable, the screen says why and clears those numbers. `polylogue status` shows the full status view and `polylogue status --details` includes the source inventory.
+Home uses the same `query:recent` selection as the web reader. By default it lists conversations by last activity. If you replace the saved query, its rows and order take precedence. Aggregate rows have no numbered targets. That listing uses the time left in the status deadline and replaces the terminal’s previous row numbers. If unavailable, the screen says why and clears those numbers. `polylogue status` shows the full status view and `polylogue status --details` includes the source inventory.
 
 With a pipe or line options (`--json`, `--deadline`, `--request-id`, `--wait`), bare `polylogue` still requests only [status](operations.md#status). Archive and corpus selectors alone keep the terminal start screen.
 
@@ -82,6 +82,9 @@ Row numbers name rows of the last list printed on this terminal in its current l
 | `@3.2` | hit 2 of row 3 of the last search printed on this terminal: the `span:` of that hit ([references.md](references.md#forms)) |
 | `@2-5`, `@1,4` | rows 2 to 5; rows 1 and 4 |
 | `@all` | every row shown |
+| `@next`, `@prev` | alone, follow the next or previous page offered by the last terminal listing |
+
+Use the same archive or corpus in the same terminal. A page keeps the selection and columns and replaces the numbered rows. A pipe prints a standalone continuation. Use `-- @next` to search for the literal word.
 
 - **Terminal only.** Row numbers resolve when standard input and output are a terminal. Elsewhere (pipes, agents' tool shells) `@3` is refused `row_numbers_off_terminal` with "use the references printed above": parallel subagents share one harness session ID, so a list remembered per session would let one act on another's rows. Every reply carries short references, so agents lose nothing.
 - **The row file** belongs to one terminal and archive. Only a successfully displayed listing or drawn picker slice replaces it. Machine output and listings sent to files leave it alone. Failed delivery or publication invalidates a replaced list. A row without a native target has no number, while subsequent numbers keep their positions. A range or `@all` containing such a row fails as a whole.
@@ -222,3 +225,11 @@ step 1:     tag --name needs-tests
 - Times are local, with the year dropped in the current year; unknown is `—`, never 0.
 - Colour and the pager follow whether the output is a terminal.
 - The same option has the same name on every verb ([interfaces.md](interfaces.md#option-names)).
+
+### Commands inside a brief
+
+A named corpus carries its selector on each command. A daemon started with a
+custom archive or configuration prints `--corpus CHOOSE` in the brief. Replace
+that placeholder with the original `--archive PATH` or `--corpus NAME`. A shared
+reply cannot publish a client’s private archive path. Local terminal actions
+use the resolved path, so they also work after changing directory.

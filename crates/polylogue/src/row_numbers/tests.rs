@@ -2,6 +2,7 @@ use super::*;
 #[test]
 fn row_number_ranges_and_hits_resolve() {
     let shown = ShownRows {
+        pages: vec![],
         selection: "clock".into(),
         shown_at: 0,
         rows: vec![
@@ -80,6 +81,7 @@ fn row_selection_words_are_recognised() {
 #[test]
 fn all_of_an_empty_list_is_refused() {
     let shown = ShownRows {
+        pages: vec![],
         selection: "clock".into(),
         shown_at: 0,
         rows: vec![],
@@ -95,6 +97,7 @@ fn failed_row_write_leaves_no_stale_listing() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("rows-pts-3");
     let listing = |reference: &str| ShownRows {
+        pages: vec![],
         selection: "clock".into(),
         shown_at: 0,
         rows: vec![Some(Row {
@@ -130,6 +133,7 @@ fn at_completes_the_rows_of_the_last_list_with_their_titles() {
         })
     };
     let shown = ShownRows {
+        pages: vec![],
         selection: "repo:sinex since:7d".into(),
         shown_at: 0,
         rows: vec![
@@ -150,6 +154,7 @@ fn at_completes_the_rows_of_the_last_list_with_their_titles() {
     );
     assert_eq!(offered(&shown, "@2").len(), 1);
     let empty = ShownRows {
+        pages: vec![],
         selection: "nothing".into(),
         shown_at: 0,
         rows: vec![],
@@ -167,6 +172,7 @@ fn unaddressable_rows_keep_their_place_and_refuse_whole_ranges() {
         })
     };
     let shown = ShownRows {
+        pages: vec![],
         selection: "sessions".into(),
         shown_at: 0,
         rows: vec![

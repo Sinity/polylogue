@@ -1044,7 +1044,7 @@ mod daemon_states;
 mod agent_guidance;
 
 #[cfg(target_os = "linux")]
-mod terminal;
+pub(crate) mod terminal;
 
 mod index_open;
 

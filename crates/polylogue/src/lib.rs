@@ -324,6 +324,9 @@ fn load_startup(
         .and_then(|(client, process)| config::Startup::extend(client, &process))
         .map_err(|error| start.failed(&error.failure()))?;
     crate::client::remember_this_process(&process.environment);
+    if invocation.overrides.archive.is_some() || invocation.overrides.config_file.is_some() {
+        polylogue_render::commands::select_template();
+    }
     Ok(startup)
 }
 

@@ -51,7 +51,7 @@ pub(crate) fn run(client: &crate::config::Client) -> ExitCode {
     );
     print!("{text}");
     if let Ok(rows) = recent {
-        run_line::remember(client, "sessions", &rows);
+        run_line::remember(client, &rows.read_as, &rows, &[]);
     }
     ExitCode::from(reply.exit_code())
 }
@@ -68,7 +68,7 @@ fn recent(daemon: &Address, started: Instant) -> Result<Rows, String> {
     }
     let mut request = RunnableRequest::new(
         "rows",
-        json!({"selection":"sessions", "page_size":4}),
+        json!(crate::protocol::line::Rows::recent(4)),
         polylogue_store::user_writes::new_request_id(),
     );
     request.deadline = Deadline::Milliseconds(remaining);
@@ -83,9 +83,6 @@ fn recent(daemon: &Address, started: Instant) -> Result<Rows, String> {
         && rows.incomplete.is_empty()
     {
         rows.incomplete.clone_from(missing);
-    }
-    if rows.references.as_ref().map_or(0, Vec::len) != rows.rows.len() {
-        return Err("missing session references".into());
     }
     Ok(rows)
 }
@@ -139,6 +136,10 @@ pub(super) fn render(
         line(format!("Codex unavailable · {message}"));
     }
     let empty = status.caught_up
+        && status
+            .store
+            .as_ref()
+            .is_some_and(|s| s.figures.sessions_physical == 0)
         && recent.is_ok_and(|rows| {
             rows.rows.is_empty() && rows.incomplete.is_empty() && rows.next.is_none()
         });
@@ -180,19 +181,30 @@ pub(super) fn render(
             if rows.rows.is_empty() {
                 line(if empty {
                     "No visible conversations yet".into()
+                } else if status.caught_up {
+                    "No results for Recent".into()
                 } else {
-                    "No conversations available yet · indexing may still be in progress".into()
+                    "No results yet · indexing may still be in progress".into()
                 });
             } else {
-                line("Recent conversations · last activity".into());
-            }
-            for (i, row) in rows.rows.iter().enumerate() {
-                let session = polylogue_render::results::conversation::Conversation::from_row(row);
-                let label = format!("  @{}  ", i + 1);
-                line(format!(
-                    "{label}{}",
-                    session.compact(width.saturating_sub(label.len()))
-                ));
+                let sessions = rows.unit == "sessions"
+                    && rows.shape == polylogue_query::Shape::Rows
+                    && rows.references.is_some()
+                    && rows.rows.iter().all(|row| row.contains_key("title"));
+                line(
+                    if sessions {
+                        "Recent conversations"
+                    } else {
+                        "Recent"
+                    }
+                    .into(),
+                );
+                let mut text = Vec::new();
+                polylogue_render::results::listing(&json!(rows), false, Some(width), &mut text)
+                    .expect("writing to a byte vector");
+                for part in String::from_utf8_lossy(&text).lines() {
+                    line(part.to_owned());
+                }
             }
         }
     }
@@ -208,7 +220,7 @@ pub(super) fn render(
     if waiting {
         action("Review", &["waiting", "pick", "read"]);
     }
-    if recent.is_ok_and(|rows| !rows.rows.is_empty()) {
+    if recent.is_ok_and(|rows| rows.references.as_ref().is_some_and(|ids| !ids.is_empty())) {
         action("Open", &["@1", "read"]);
     }
     if empty {

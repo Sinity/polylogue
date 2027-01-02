@@ -9,6 +9,7 @@ use super::{BriefContext, PreparedBrief, StartSource, delivered, first_line, pag
 use crate::daemon::query::annotations;
 use polylogue_model::user::LeftOut;
 use polylogue_model::{DeliveryEvent, Reference, SessionId, Timestamp};
+use polylogue_render::commands::shell_line;
 use polylogue_store::{Reader, ScopeSession, StoreError};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -248,7 +249,7 @@ pub(super) fn compact(
             Item::new(reference.clone(), vec![reference])
         }),
         "recent sessions",
-        "polylogue here",
+        &shell_line(["here"]),
     );
     if more {
         fit.left_out.push(match reader.count_under(&dirs) {
@@ -257,7 +258,10 @@ pub(super) fn compact(
                 reason: "outside the compact recent selection".into(),
             },
             Err(StoreError::ReadDeadlineExceeded) => {
-                fit.pointers.push("More sessions, count unavailable before the deadline. Expand with `polylogue here`.".into());
+                fit.pointers.push(format!(
+                    "More sessions, count unavailable before the deadline. Expand with `{}`.",
+                    shell_line(["here"])
+                ));
                 LeftOut {
                     item: "older sessions (count unavailable)".into(),
                     reason: "deadline".into(),
@@ -367,7 +371,7 @@ fn compaction_boundary(
 /// after its compaction.
 fn after_compaction<'a>(fit: &mut Fitter<'a>, brief: &BriefContext<'a, '_>, id: &SessionId) {
     let reader = brief.reader;
-    let pull = format!("polylogue session:{id} read");
+    let pull = shell_line([&format!("session:{id}"), "read"]);
     if let Some(Some((reference, plan))) =
         fit.read(reader, "latest plan", || reader.latest_plan(id))
     {
@@ -377,7 +381,7 @@ fn after_compaction<'a>(fit: &mut Fitter<'a>, brief: &BriefContext<'a, '_>, id: 
             [
                 Item::new(reference.clone(), vec![reference.clone()]).quoting(Quote {
                     text: polylogue_render::terminal::json(&plan, false),
-                    pull: format!("polylogue {reference} read"),
+                    pull: shell_line([&reference.to_string(), "read"]),
                     ..Quote::default()
                 }),
             ],
@@ -465,12 +469,16 @@ pub(super) fn session_start<'a>(
     });
     header.push_str(&match (brief.coverage, gap) {
         (_, Some(reason)) => format!(
-            "The archive has not caught up yet: {reason}. `polylogue status` shows the rest.\n"
+            "The archive has not caught up yet: {reason}. `{}` shows the rest.\n",
+            shell_line(["status"])
         ),
         (Some(_), None) => {
             "The archive had caught up with its inputs when this brief was made.\n".into()
         }
-        (None, None) => "Whether the archive is behind was not read for this brief; `polylogue status` shows it.\n".into(),
+        (None, None) => format!(
+            "Whether the archive is behind was not read for this brief; `{}` shows it.\n",
+            shell_line(["status"])
+        ),
     });
     if let Some(p) = &previous {
         writeln!(
@@ -481,10 +489,7 @@ pub(super) fn session_start<'a>(
         .expect("writing to a String");
     }
     let mut fit = Fitter::new(budget, header);
-    fit.without_deadline = Some(format!(
-        "polylogue brief --cwd {} --deadline none",
-        polylogue_render::shell_quote(&here)
-    ));
+    fit.without_deadline = Some(shell_line(["brief", "--cwd", &here, "--deadline", "none"]));
     let prompts = match &me {
         Some(s) if source == StartSource::Compact => fit
             .read(reader, "operator prompts", || reader.prompts(s))
@@ -534,18 +539,9 @@ pub(super) fn session_start<'a>(
         })
         .collect::<Vec<_>>()
         .join(" OR ");
-    let annotations_line = |which: &str| {
-        format!(
-            "polylogue {}",
-            polylogue_render::shell_quote(&format!("annotations where {which} ({scope})"))
-        )
-    };
-    let here_line = |rest: &str| {
-        format!(
-            "polylogue {}",
-            polylogue_render::shell_quote(&format!("cwd:{}{rest}", annotations::quoted(&here)))
-        )
-    };
+    let annotations_line =
+        |which: &str| shell_line([format!("annotations where {which} ({scope})")]);
+    let here_line = |rest: &str| shell_line([format!("cwd:{}{rest}", annotations::quoted(&here))]);
 
     // A harness session a hook starts may hold no Polylogue instructions;
     // a caller that asks for a brief already reads the tool's.
@@ -568,10 +564,7 @@ pub(super) fn session_start<'a>(
             "The prompts the operator typed in this session, oldest first:",
             prompts.into_iter().map(|p| prompt_item(p, zone)).collect(),
             "operator prompts",
-            &format!(
-                "polylogue {}",
-                polylogue_render::shell_quote(&format!("messages where role:user session:{id}"))
-            ),
+            &shell_line([format!("messages where role:user session:{id}")]),
         );
         after_compaction(&mut fit, brief, id);
     }
@@ -588,18 +581,19 @@ pub(super) fn session_start<'a>(
         &annotations_line("author:operator"),
     );
     if let Some(pages) = fit.read(reader, "pages", || pages::scoped(brief, &targets)) {
-        fit.section("Pages here:", pages, "pages", "polylogue pages");
+        fit.section("Pages here:", pages, "pages", &shell_line(["pages"]));
     }
     if let Some((methods, unknown)) = fit.read(reader, "method checks", || methods(brief, cwd)) {
         fit.section(
             "Methods that apply here:",
             methods,
             "methods",
-            "polylogue 'annotations where kind:method applies:here' read",
+            &shell_line(["annotations where kind:method applies:here", "read"]),
         );
         if unknown > 0 {
             fit.pointers.push(format!(
-                "{unknown} methods whose conditions could not be checked here: `polylogue 'annotations where {REVIEWED_METHODS}' read`"
+                "{unknown} methods whose conditions could not be checked here: `{}`",
+                shell_line([&format!("annotations where {REVIEWED_METHODS}"), "read"])
             ));
         }
     }
@@ -608,7 +602,7 @@ pub(super) fn session_start<'a>(
             "Other agents working here now, each with its last event:",
             live.iter().map(|peer| live_item(peer, now.unix_ms(), zone)),
             "live sessions",
-            "polylogue running",
+            &shell_line(["running"]),
         );
     }
     let beads = fit
@@ -624,7 +618,7 @@ pub(super) fn session_start<'a>(
             )
         }),
         "claimed tasks",
-        "polylogue 'task:*'",
+        &shell_line(["task:*"]),
     );
     // What recorded commands took in these sessions: the same call
     // intervals a session's time attributes, never an estimate per stage.
@@ -693,7 +687,7 @@ pub(super) fn session_start<'a>(
             reason: "recipient/directory scope or historical effect state requires inspection"
                 .into(),
         });
-        fit.pointers.push(format!("{inspect_count} signal records require recipient/directory scope or effect-state inspection; inspect: `polylogue notices`"));
+        fit.pointers.push(format!("{inspect_count} signal records require recipient/directory scope or effect-state inspection; inspect: `{}`",shell_line(["notices"])));
     }
     fit.section(
         "Signal notices with no outcome recorded:",
@@ -707,13 +701,13 @@ pub(super) fn session_start<'a>(
                 };
                 Ok(Item::new(line, refs).quoting(Quote {
                     text,
-                    pull: format!("polylogue {reference} read"),
+                    pull: shell_line([&reference.to_string(), "read"]),
                     ..Quote::default()
                 }))
             })
         }),
         "notices",
-        "polylogue notices",
+        &shell_line(["notices"]),
     );
     if let Some(others @ 1..) = fit.read(reader, "annotations by other authors", || {
         unjudged_other_annotations(reader, &targets, context)
@@ -724,9 +718,12 @@ pub(super) fn session_start<'a>(
         );
     }
     let closing = if fit.is_empty() && previous.is_some() {
-        "Nothing changed."
+        String::from("Nothing changed.")
     } else {
-        "Earlier work on a topic: `polylogue 'WORDS' brief`."
+        format!(
+            "Earlier work on a topic: `{}`.",
+            shell_line(["WORDS", "brief"])
+        )
     };
     let mut prepared = fit.finish(
         match source {
@@ -734,7 +731,7 @@ pub(super) fn session_start<'a>(
             StartSource::Resume => DeliveryEvent::Resume,
             StartSource::Compact => DeliveryEvent::Compaction,
         },
-        closing,
+        &closing,
     )?;
     prepared.empty = prepared.refs.is_empty() && prepared.left_out.is_empty() && !with_manual;
     Ok(prepared)
@@ -757,7 +754,7 @@ pub(super) fn prompt_item(
     )
     .quoting(Quote {
         text: prompt.text,
-        pull: format!("polylogue {reference} read"),
+        pull: shell_line([&reference.to_string(), "read"]),
         ..Quote::default()
     })
 }
@@ -928,7 +925,7 @@ fn session_item(
     }
     if let Some(answer) = summary.and_then(|work| work.last_answer) {
         let reference = Reference::Message(answer.message).to_string();
-        let pull = format!("polylogue {reference} read");
+        let pull = shell_line([&reference.to_string(), "read"]);
         let (label, text) = match structured_answer(&answer.text) {
             Some(fields) if !fields.is_empty() => (
                 format!("last answer's fields  {reference}  (all of it: `{pull}`)"),

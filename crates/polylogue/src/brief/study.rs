@@ -3,6 +3,7 @@ use super::fit::{Fitter, Item, Quote, Shown, datamarked, one_line, prefix};
 use super::{BriefContext, PreparedBrief, first_line};
 use crate::study::{Entry, Part, Study};
 use polylogue_model::{DeliveryEvent, Reference, RevisionReference};
+use polylogue_render::commands::shell_line;
 use polylogue_store::StoreError;
 
 pub(super) fn study(
@@ -21,14 +22,14 @@ pub(super) fn study(
     )
     .quoting(Quote {
         text: study.question.clone(),
-        pull: format!("polylogue {name} read"),
+        pull: shell_line([&name.to_string(), "read"]),
         ..Quote::default()
     });
     if let Some(shape) = &study.answer_shape {
         question.quotes.push(Quote {
             label: Some("what counts as an answer".into()),
             text: shape.clone(),
-            pull: format!("polylogue {name} read"),
+            pull: shell_line([&name.to_string(), "read"]),
             ..Quote::default()
         });
     }
@@ -36,9 +37,9 @@ pub(super) fn study(
         "The question:",
         [question],
         "question",
-        "polylogue REF read",
+        &shell_line(["REF", "read"]),
     );
-    let pull = format!("polylogue {name} read --to FILE.md");
+    let pull = shell_line([&name.to_string(), "read", "--to", "FILE.md"]);
     // An open question is one wherever it was asked, so all are together.
     let part = |entry: &Entry| if entry.open { Part::Open } else { entry.part };
     for listed in Part::ALL {
@@ -54,14 +55,15 @@ pub(super) fn study(
             &pull,
         );
     }
+    let command = shell_line([] as [&str; 0]);
     let closing = format!(
         "{}{} records, {} open questions, {} no longer standing. Continue it by writing into it; \
          a note about one of its records belongs to it too. \
-         The whole study in reading order: `polylogue {name} read --to FILE.md`\n\
-         `polylogue {name} note 'TEXT' --as question` (or claim, finding, decision)\n\
-         `polylogue annotation:ID note 'TEXT' --as finding --challenges annotation:ID@REVISION --evidence REF` (or --supports, --corrects, --derived-from)\n\
-         `polylogue import-lines - < FILE.jsonl` writes many at once; in it `line:N` links to the record of an earlier line\n\
-         `polylogue {name} note 'TEXT' --as finding --replies-to {name}` states an answer; `--replies-to annotation:ID@REVISION` answers a question",
+         The whole study in reading order: `{command} {name} read --to FILE.md`\n\
+         `{command} {name} note 'TEXT' --as question` (or claim, finding, decision)\n\
+         `{command} annotation:ID note 'TEXT' --as finding --challenges annotation:ID@REVISION --evidence REF` (or --supports, --corrects, --derived-from)\n\
+         `{command} import-lines - < FILE.jsonl` writes many at once; in it `line:N` links to the record of an earlier line\n\
+         `{command} {name} note 'TEXT' --as finding --replies-to {name}` states an answer; `--replies-to annotation:ID@REVISION` answers a question",
         study
             .design()
             .map_or_else(String::new, |design| format!("Design: {design}. ")),
@@ -148,9 +150,9 @@ impl super::fit::Entry for Record {
             let whole = part.len() == body.len();
             if !whole {
                 text.push_str(&format!(
-                    "    (all {} bytes: `polylogue {} read`)\n",
+                    "    (all {} bytes: `{}`)\n",
                     self.text.len(),
-                    self.reference
+                    shell_line([&self.reference.to_string(), "read"])
                 ));
             }
             whole

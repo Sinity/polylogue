@@ -1067,18 +1067,8 @@ pub(crate) fn answer_diagnostics(
         Vec::new()
     };
     let footer = crate::commands::declarations().render_footer(via, &shown);
-    // Candidates of several lines go right after the shared correction lines.
-    match footer.find("\nnote: ").or_else(|| footer.find("\nnext: ")) {
-        Some(at) if !candidate_lines.is_empty() => {
-            text.push_str(&footer[..=at]);
-            text.push_str(&candidate_lines);
-            text.push_str(&footer[at + 1..]);
-        }
-        _ => {
-            text.push_str(&footer);
-            text.push_str(&candidate_lines);
-        }
-    }
+    text.push_str(&candidate_lines);
+    text.push_str(&footer);
     if cli {
         for next in &next {
             writeln!(
@@ -1136,13 +1126,36 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
 /// How much of a listing was shown and the calls that page through it, as
 /// the shared footer gives them, under the `polylogue:` prefix: the next
 /// page and every other call the answer offers.
-pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool) -> String {
+pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool, saved: bool) -> String {
+    use protocol::query::paging;
+    let mut shortcuts = Vec::new();
     let shown = command_surface::Answer::<Value> {
         outcome: command_surface::Outcome::Empty(Value::Null),
         envelope: command_surface::Envelope {
             count: answer.envelope.count,
             shown: answer.envelope.shown,
-            next: answer.envelope.next.clone(),
+            next: answer
+                .envelope
+                .next
+                .iter()
+                .filter(|n| {
+                    if saved && paging::is_paging(&n.label) {
+                        if crate::row_numbers::listing_page(&n.request).is_some() {
+                            match n.label.as_str() {
+                                paging::NEXT => shortcuts.push("@next"),
+                                paging::PREVIOUS => shortcuts.push("@prev"),
+                                _ => {}
+                            }
+                        }
+                        return false;
+                    }
+                    !matches!(
+                        n.label.as_str(),
+                        paging::EXPLAIN | paging::EXPLAIN_FROM_FIRST | paging::UNEXPLAIN
+                    )
+                })
+                .cloned()
+                .collect(),
             ..Default::default()
         },
     };
@@ -1158,6 +1171,19 @@ pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool) -> St
             &format!("polylogue: {line}\n"),
             color,
         ));
+    }
+    if !shortcuts.is_empty() {
+        let lines = shortcuts
+            .into_iter()
+            .map(|word| polylogue_render::commands::shell_line([word]))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        writeln!(
+            out,
+            "polylogue: {}",
+            polylogue_render::terminal::inline(&lines)
+        )
+        .expect("writing to a String");
     }
     out
 }

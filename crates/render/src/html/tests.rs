@@ -221,7 +221,7 @@ fn a_message_header_offers_its_page_its_neighbours_and_copies() {
             "<shell-copy data-copy=\"{&quot;label&quot;:&quot;Message&quot;,&quot;forms&quot;:[",
             "{&quot;label&quot;:&quot;text&quot;,&quot;text&quot;:&quot;first\\n\\nsecond&quot;},",
             "{&quot;label&quot;:&quot;reference&quot;,&quot;text&quot;:&quot;message:test:session:message&quot;},",
-            "{&quot;label&quot;:&quot;command&quot;,&quot;text&quot;:&quot;polylogue --corpus CHOOSE message:test:session:message read&quot;}]}\">",
+            "{&quot;label&quot;:&quot;CLI template&quot;,&quot;text&quot;:&quot;polylogue --corpus CHOOSE message:test:session:message read&quot;}]}\">",
             "<button type=\"button\" data-copy-menu=\"\">Copy</button>",
             "<span data-copy-feedback=\"\" role=\"status\" aria-live=\"polite\"></span></shell-copy>",
             "<details><summary>Add note</summary><p>Replace <code>--corpus CHOOSE</code> with this archive's corpus or <code>--archive PATH</code>.</p>",

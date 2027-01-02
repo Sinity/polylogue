@@ -248,10 +248,15 @@ pub(super) fn read(
             ("hidden", serde_json::json!(HIDDEN)),
             (
                 "judge",
-                serde_json::json!(format!(
-                    "polylogue {address} judge {} --on correctness --seed {seed}",
-                    columns[0].label
-                )),
+                serde_json::json!(polylogue_render::commands::shell_line([
+                    &address.to_string(),
+                    "judge",
+                    &columns[0].label,
+                    "--on",
+                    "correctness",
+                    "--seed",
+                    &seed.to_string()
+                ])),
             ),
         ] {
             figures.push(Figure {

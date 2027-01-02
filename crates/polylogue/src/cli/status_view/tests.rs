@@ -1263,6 +1263,15 @@ fn terminal_home_keeps_actions_and_problem_states_distinct() {
         );
     }
     rows.rows.clear();
+    rows.references = None;
+    status.store = Some(store(1, 1, 0, 0));
+    let filtered = render(&status, Ok(&rows), 80, NOW);
+    assert!(
+        filtered.contains("No results for Recent")
+            && !filtered.contains("help import")
+            && !filtered.contains("@1 read")
+    );
+    status.store = Some(store(0, 0, 0, 0));
     let empty = render(&status, Ok(&rows), 80, NOW);
     assert!(
         empty.contains("No visible conversations")

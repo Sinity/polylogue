@@ -5,6 +5,7 @@ use command_surface::{Failure, OperationDeclarations, RunnableRequest, Via};
 use std::sync::OnceLock;
 
 enum Target {
+    Template,
     Corpus(String),
     Archive(String),
 }
@@ -21,11 +22,14 @@ pub fn select_archive(archive: &str) {
     TARGET.get_or_init(|| Target::Archive(archive.to_owned()));
 }
 
-pub fn corpus() -> Option<&'static str> {
-    match TARGET.get()? {
-        Target::Corpus(name) => Some(name),
-        Target::Archive(_) => None,
-    }
+/// A shared custom deployment cannot assume a client's default archive or
+/// publish its local path. Named corpora already have a portable selector.
+pub fn select_template() {
+    TARGET.get_or_init(|| Target::Template);
+}
+
+pub fn needs_target() -> bool {
+    matches!(TARGET.get(), Some(Target::Template))
 }
 
 impl Target {
@@ -33,8 +37,22 @@ impl Target {
         match self {
             Self::Corpus(name) => ["--corpus", name],
             Self::Archive(path) => ["--archive", path],
+            Self::Template => ["--corpus", "CHOOSE"],
         }
     }
+}
+
+/// Portable HTML cannot expose the local target. The placeholder is
+/// deliberately outside the corpus grammar, so copying it fails closed.
+pub fn template(words: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    line(Some(&Target::Template), words)
+}
+
+pub(crate) fn request_template(
+    table: &OperationDeclarations,
+    request: &RunnableRequest,
+) -> Result<String, Failure> {
+    table.cli_command_with(request, &Target::Template.arguments())
 }
 
 /// A typed request. The command surface places global arguments on the

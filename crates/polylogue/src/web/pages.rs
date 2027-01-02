@@ -12,7 +12,7 @@ pub use cost::{
     DEFAULT_SCOPE, EXPENSIVE_FIELDS, MOST_EXPENSIVE, cost_form, cost_part, cost_queries,
 };
 pub use day::{day_form, day_part, day_queries};
-pub use overview::{Listed, RECENT, RECENT_SESSIONS, RUNNING, WAITING, overview, section};
+pub use overview::{Listed, RECENT_SESSIONS, RUNNING, WAITING, overview, section};
 pub use search::search;
 use serde_json::Value;
 use std::fmt::Write as _;

@@ -101,13 +101,16 @@ pub(super) async fn home(
         headers,
         page,
         [
-            ("recent", sessions(pages::RECENT)),
+            (
+                "recent",
+                ViewRequest::Listing(Rows::recent(pages::RECENT_SESSIONS)),
+            ),
             ("waiting", sessions(pages::WAITING)),
             ("running", sessions(pages::RUNNING)),
             ("status", ViewRequest::Status),
         ],
         |i, a| match i {
-            0 => pages::section("Recent sessions", &a.listed(), true),
+            0 => pages::section("Recent", &a.listed(), true),
             1 => pages::section("Waiting on you", &a.listed(), false),
             2 => pages::section("Running", &a.listed(), false),
             _ => pages::overview(&a.listed(), &zone),
