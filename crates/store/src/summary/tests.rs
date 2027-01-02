@@ -2733,7 +2733,7 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
                 .collect(),
         );
         let pk = w.session_pk("claude-code:s");
-        let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
         let cache = std::sync::Mutex::default();
         let driver = OrderedSummaryDriver {
             conn: &db,
@@ -2755,12 +2755,45 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             )
             .unwrap()
         };
-        cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
+        let commit = || {
+            db.query_row(
+                "SELECT summary_commit_number FROM session WHERE pk=?1",
+                [pk],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let old = commit();
+        cache.lock().unwrap().publish(pk, seed.end.unwrap(), old);
+        // Publishing ancestry advances the fence without changing any input
+        // to the ordered fold. The next append should still read just its tail.
+        crate::lineage::mark_pending(&db, "claude-code:s").unwrap();
+        let versions = super::builtin_versions();
+        let done = super::Pass::new(&versions)
+            .run(
+                &db,
+                &mut |write| {
+                    assert!(write.sessions[0].folded.is_none());
+                    let applied = super::apply(&db, &write, &versions)?;
+                    if let Some(update) = applied.end_states(write) {
+                        update(&mut cache.lock().unwrap());
+                    }
+                    Ok(applied)
+                },
+                &|| false,
+                true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(done, 1);
+        let published = commit();
+        assert_ne!(old, published);
         w.events.push(event("claude-code:s", "queue", 30_000, None));
         w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
         let from = key("queue");
-        let (append, short) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(1), None).unwrap());
+        let (append, short) = crate::fixture::steps(&db, |_| {
+            driver.resume(pk, &from, Some(published), None).unwrap()
+        });
         assert_eq!(append.read, 1);
         if messages == 0 {
             assert!(append.output.whole_intervals.is_some());
@@ -2855,10 +2888,15 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         assert_eq!(withdrawal.output.span, oracle.output.span);
         // Reject that candidate. An unchanged input prefix can survive
         // rejection, but no output of the rejected write is published.
-        cache
-            .lock()
-            .unwrap()
-            .retry(pk, withdrawal.end.unwrap(), 5, 0, false);
+        cache.lock().unwrap().settle(
+            pk,
+            super::ordered::EndStateVersion::Candidate(withdrawal.end.unwrap()),
+            super::ordered::EndStateVersion::Retry {
+                commit: 5,
+                unchanged: 0,
+                processes_intact: false,
+            },
+        );
         let retry = driver.resume(pk, &dropped, Some(5), None).unwrap();
         assert!(retry.output.previous_span.is_none());
         assert_eq!(retry.output.whole_intervals, oracle.output.whole_intervals);

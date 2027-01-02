@@ -563,3 +563,53 @@ fn a_timing_edit_reuses_only_pages_whose_calls_and_results_precede_it() {
     saved.messages.before(&late);
     assert!(saved.messages.after.is_none());
 }
+
+/// At the first possible cut both tools still own the next wait. Each
+/// wait gives its odd millisecond to the first tool, even after a resume.
+#[test]
+fn background_calls_crossing_a_checkpoint_keep_each_waits_remainder() {
+    let mut data = vec![
+        Generated {
+            author: 1,
+            back: Some(0),
+            calls: vec![]
+        };
+        UNSETTLED_TAIL + 2
+    ];
+    data[0].calls = vec![
+        GeneratedCall {
+            before: None,
+            code: false,
+            script: false,
+            failed: false,
+            result_after: None,
+        };
+        2
+    ];
+    let mut data = rows(&data);
+    for (i, row) in data.iter_mut().enumerate() {
+        row.at = Some(match i {
+            0 => 0,
+            1 => 1,
+            _ => 4,
+        });
+    }
+    for call in &mut data[0].calls {
+        call.at = Some(0);
+        call.background = true;
+        call.paired = true;
+        call.result_at = Some(4);
+    }
+    let fresh = fold(&data, &[]).0;
+    let ((span, parties), restarts) = fold(&data, &[data.len() - 1]);
+    assert_eq!(restarts, 0);
+    assert_eq!(span.tool_sum_ms, Some(8));
+    assert_eq!(span.tool_union_ms, Some(4));
+    let shares: Vec<_> = parties
+        .iter()
+        .filter(|p| p.party == crate::measure::time::Party::Tool)
+        .map(|p| p.ms)
+        .collect();
+    assert_eq!(shares, [3, 1]);
+    assert_eq!((span, parties), fresh);
+}

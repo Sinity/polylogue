@@ -146,7 +146,15 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let pending = cache.prior(pk, Some(7), &later_key, &Key::start(), true);
     assert!(pending.rows.prefix.is_none());
     assert_eq!(pending.timing.size(), 0);
-    cache.retry(pk, candidate, 7, 0, false);
+    cache.settle(
+        pk,
+        EndStateVersion::Candidate(candidate),
+        EndStateVersion::Retry {
+            commit: 7,
+            unchanged: 0,
+            processes_intact: false,
+        },
+    );
     for dirty in [
         Key::start(),
         Key::message(&order(2), "earlier"),
@@ -206,7 +214,15 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
         processes(&mut cache, 8, &bound),
         PriorProcesses::Unknown
     ));
-    cache.retry(pk, next, 8, 0, true);
+    cache.settle(
+        pk,
+        EndStateVersion::Candidate(next),
+        EndStateVersion::Retry {
+            commit: 8,
+            unchanged: 0,
+            processes_intact: true,
+        },
+    );
     assert!(
         matches!(processes(&mut cache, 8, &bound), PriorProcesses::Through(key) if key == bound)
     );
@@ -356,7 +372,7 @@ impl SessionEnd {
 }
 
 #[derive(PartialEq, Eq)]
-enum EndStateVersion {
+pub(super) enum EndStateVersion {
     Candidate(u64),
     Published(i64),
     // A committed rejection leaves the session pending. Only immutable
@@ -497,31 +513,21 @@ impl EndStates {
     }
 
     pub(super) fn publish(&mut self, pk: i64, candidate: u64, commit: i64) {
-        self.settle(pk, candidate, EndStateVersion::Published(commit));
-    }
-
-    pub(super) fn retry(
-        &mut self,
-        pk: i64,
-        candidate: u64,
-        commit: i64,
-        unchanged: usize,
-        processes_intact: bool,
-    ) {
         self.settle(
             pk,
-            candidate,
-            EndStateVersion::Retry {
-                commit,
-                unchanged,
-                processes_intact,
-            },
+            EndStateVersion::Candidate(candidate),
+            EndStateVersion::Published(commit),
         );
     }
 
-    fn settle(&mut self, session_pk: i64, candidate: u64, version: EndStateVersion) {
+    pub(super) fn settle(
+        &mut self,
+        session_pk: i64,
+        expected: EndStateVersion,
+        version: EndStateVersion,
+    ) {
         if let Some(saved) = self.states.get_mut(&session_pk)
-            && saved.version == EndStateVersion::Candidate(candidate)
+            && saved.version == expected
         {
             saved.version = version;
         }
