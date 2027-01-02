@@ -469,6 +469,8 @@ AI Studio stores its prompts in Google Drive, which is a known location like a h
 
 When the collector reads a prompt at its current Drive revision, it follows the attachment IDs the prompt records. The collector checks the file's byte count and version across the download and confirms the prompt is still at that revision. It writes the body separately from the prompt, and the ordinary watcher keeps the original bytes. A read resolves only from the exact watched prompt bytes and the corresponding observed attachment. If the same prompt bytes refer to different observed bodies, the resolution is ambiguous.
 
+When attachment work remains at prompt acceptance, the cursor keeps the accepted revision, byte count and BLAKE3 digest until that work finishes. A retry checks the watched bytes against that proof before following any attachment IDs. Without a proof it compares them with the pinned Drive revision. A different local body leaves the work pending. After completion the cursor keeps only the revision for that attachment outcome.
+
 A replayed older prompt without exact attachment revision evidence leaves its attachment unresolved. A native Workspace document also remains unresolved until an export rendition can be identified.
 
 ### AI Studio attachments in a Takeout
