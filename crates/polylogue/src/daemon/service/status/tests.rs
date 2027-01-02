@@ -1006,6 +1006,13 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         value["last_report"]["archive_write"]["decoded_bytes_prepared"],
         512
     );
+    assert!(
+        value["flight"]["background"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["thread"] == "polylogue-loop")
+    );
     let detailed = &value["sources"]["walks"]["machines"][0];
     assert_eq!(detailed["roots"][0]["entries"][99]["example"], "novel.xyz");
     assert_eq!(

@@ -187,7 +187,8 @@ are kept. The slow request itself has no statements, only its sample.
 
 `background` lists the threads that follow commits (`polylogue-notices`,
 `polylogue-status`, `polylogue-warm`, `polylogue-live`, `polylogue-acts` and
-`polylogue-embed`), the summary workers and the parse pool. Idle parse workers
+`polylogue-embed`), the capture and catch-up loop (`polylogue-loop`), the
+summary workers and the parse pool. Idle parse workers
 can borrow a session summary, so a busy parser can be folding a transcript.
 Use `threads[].doing` to distinguish the two. The counters give the runs, SQLite steps and time of all their statements
 since the daemon started, and the 16 statements with the most steps, without
