@@ -156,3 +156,31 @@ fn a_staging_batch_checks_intermediate_schema_transitions() {
     assert!(error.contains(&lowered), "{error}");
     assert!(error.contains(&raised), "{error}");
 }
+
+#[test]
+fn layout_history_contains_group_files_and_archive_steps_but_not_root_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]).unwrap();
+    let schema = root.join(SCHEMA);
+    for file in ["helper.sql", "inputs/0001.sql", "index/search/files.sql"] {
+        let path = schema.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, MADE).unwrap();
+    }
+    let base = commit(root, 1, MADE, PERSON);
+    for file in ["helper.sql", "inputs/0001.sql", "index/search/files.sql"] {
+        std::fs::remove_file(schema.join(file)).unwrap();
+    }
+    let head = commit(root, 1, MADE, PERSON);
+    assert_eq!(
+        steps_back(
+            &layouts_at(root, &base).unwrap(),
+            &layouts_at(root, &head).unwrap()
+        ),
+        [
+            "index/search/files.sql was removed",
+            "inputs/0001.sql was removed"
+        ]
+    );
+}
