@@ -69,6 +69,30 @@ fn matches(fixture: &WriterArchive, text: &str) -> usize {
 #[test]
 fn authored_title_wins_in_list_read_and_title_field() {
     let fixture = fixture();
+    fixture.writer.summarize().unwrap();
+    let db = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    db.execute_batch(
+        "UPDATE summary_state SET version='old' WHERE name='title';
+                      UPDATE session SET prompt_title='Obsolete prompt',title=NULL,title_source=NULL",
+    )
+    .unwrap();
+    let id = SessionId::parse("claude-code:titled").unwrap();
+    assert_eq!(
+        fixture
+            .reads()
+            .unwrap()
+            .reader()
+            .unwrap()
+            .display_title(&id)
+            .unwrap(),
+        None
+    );
+    db.execute(
+        "UPDATE session SET title='Recorded title', title_source='generated'",
+        [],
+    )
+    .unwrap();
+    drop(db);
     assert_eq!(
         shown_titles(&fixture),
         ["Recorded title"; 4].map(String::from)

@@ -574,11 +574,20 @@ fn pending_outcome_matches_open_live_call() {
         let reader = pool.reader().unwrap();
         for query in [
             "tool_calls | group by tool | count",
+            "tool_calls | group by outcome | count",
             "tool_calls where outcome:error | group by tool | count",
             "tool_calls where tool:Bash since:1d | count",
         ] {
             let program = crate::query::compile(query, &group_options).unwrap();
             let steps = plan(&reader, &program.statements.selected);
+            if query.contains("by outcome") {
+                assert!(
+                    steps
+                        .iter()
+                        .any(|d| d.contains("tool_call_pairing") && d.contains("call_id=")),
+                    "{steps:#?}"
+                );
+            }
             assert!(
                 steps
                     .iter()
@@ -641,6 +650,42 @@ fn pending_outcome_matches_open_live_call() {
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
+    drop(reader);
+    drop(pool);
+    f.writer.stop();
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    // Only the ID changes. Stored outcomes and multiplicities stay valid.
+    db.execute(
+        "UPDATE tool_call SET call_id='test:open-call' WHERE call_id='test:lost-call'",
+        [],
+    )
+    .unwrap();
+    options.page_size = Some(10);
+    options.fields.clear();
+    let groups = crate::query::compile("tool_calls | group by outcome | count", &options).unwrap();
+    for (open, expected) in [("test:open-call", 2), ("test:done-call", 0), ("missing", 0)] {
+        db.execute(
+            "UPDATE session SET live_facts=json_set(live_facts,'$.open_call.call_id',?1)",
+            [open],
+        )
+        .unwrap();
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut rows = reader.query_page(&groups, None).unwrap().rows;
+        for row in &mut rows {
+            crate::query::execute::present(&groups, row).unwrap();
+        }
+        let count = |key: serde_json::Value| {
+            rows.iter()
+                .filter(|row| row["outcome"] == key)
+                .map(|row| row["count"].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        assert_eq!(count(serde_json::json!("pending")), expected);
+        assert_eq!(count(serde_json::Value::Null), 2 - expected);
+        assert_eq!(count(serde_json::json!("ok")), 1);
+        assert_eq!(count(serde_json::json!("error")), 1);
+    }
 }
 
 /// Parents are found through the `session_link_child` index, and a

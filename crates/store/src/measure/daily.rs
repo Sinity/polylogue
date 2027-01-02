@@ -307,15 +307,14 @@ fn session_days(
     };
     let (mut condition, mut params) = membership.member_condition("s.pk")?;
     let current = session_sql::current("s", "values");
-    // The ordered fold publishes last_active_at from every dated message
-    // alongside the narrower own span. Only a current fold can rule a
-    // session out before looking up that span. A pending session may have
-    // just received its first dated message.
+    // Only the inputs rule can prove the session ended before this
+    // window. The narrower own-message span has an independent stamp.
     if let Some(since) = selection.since.filter(|_| !selection.undated && !with_ids) {
         params.to_mut().push(crate::SqlValue::Int(since));
         condition.push_str(&format!(
-            " AND (s.last_active_at >= ?{} OR NOT {current})",
-            params.len()
+            " AND (s.last_active_at >= ?{} OR NOT {})",
+            params.len(),
+            session_sql::current("s", "inputs")
         ));
     }
     let conn = reader.conn()?;

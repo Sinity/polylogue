@@ -1056,7 +1056,7 @@ pub fn first_seen_of(m: &str) -> String {
 macro_rules! open_call {
     () => {
         "({t}.result_message_id IS NULL AND {t}.outcome = 'unknown' \
-         AND coalesce(json_extract({s}.live_facts, '$.open_call.call_id') = {t}.call_id, 0))"
+         AND {t}.call_id IS NOT NULL AND {t}.call_id IS json_extract({s}.live_facts, '$.open_call.call_id'))"
     };
 }
 
