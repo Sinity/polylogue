@@ -101,6 +101,8 @@ class Client:
     def stream(self, *arguments):
         """Yield the finite line events, as plain dicts, through the final answer.
 
+        Use call() or read() for a page. A file export with read --to
+        streams events. The command runs once, even on a mode mismatch.
         Each read completes independently. The final answer ends the line;
         failures retain their earlier step reports and undo lines.
         Closing the iterator terminates and reaps the child process.
@@ -112,10 +114,14 @@ class Client:
                 if final is not None:
                     raise RuntimeError("Polylogue emitted an event after its final answer")
                 event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise RuntimeError("Polylogue returned an invalid line event")
                 if "event" not in event:
-                    if started or event.get("outcome") != "error":
-                        raise RuntimeError("Polylogue returned no line event")
-                    final = event  # A refusal before streaming began.
+                    if started:
+                        raise RuntimeError("Polylogue returned an unframed answer mid-stream")
+                    # An ordinary answer can also be a pre-stream refusal.
+                    # Check the exit status before diagnosing a mode mismatch.
+                    final = event
                     continue
                 started = True
                 if event["event"] == "answer":
@@ -125,6 +131,12 @@ class Client:
         if final is None:
             raise RuntimeError("Polylogue's line stopped before its final answer")
         _checked(final, process.returncode)
+        if not started:
+            raise RuntimeError(
+                "Polylogue already ran this command and returned one JSON answer. "
+                "Use client.call() or client.read() for pages and client.stream() "
+                "for streaming commands such as read --to."
+            )
 
     def status(self):
         return self.call("status")

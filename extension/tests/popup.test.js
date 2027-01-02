@@ -11,7 +11,7 @@ const source = (path) => readFileSync(join(SRC, path), "utf8");
 const state = (changes = {}) => ({
   status: { host: "ok", daemon: "running", chat_actions: true },
   page: { provider: "chatgpt", conversation: "c1", host: "ok", state: "archived", messages: 1, daemon: "running" },
-  waiting: 0, recent: [], providers: [], actions: [], approvals: [], importJob: [], problems: [],
+  waiting: 0, recent: [], providers: [], lists: { actions: { rows: [] }, approvals: { rows: [] }, import_job: { rows: [] } }, problems: [],
   settings: { automatic: true, panel: true }, version: "1.2.3",
   ...changes,
 });
@@ -69,7 +69,7 @@ describe("the popup", () => {
   it("extension_popup_decision_uses_answer: shows a held turn in full and sends the operator's answer", async () => {
     const text = "word ".repeat(100).trim();
     const approvals = [{ id: "a1", provider: "chatgpt", conversation: "c1", text }];
-    const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { ok: true }));
+    const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ lists: { approvals: { rows: approvals } } }) : { ok: true }));
     const row = window.document.querySelector("#approvals li");
     expect(row.querySelector("p.meta").textContent).toBe(text);
     expect(row.querySelector("span").textContent).toBe("ChatGPT: send into conversation c1");
@@ -85,7 +85,7 @@ describe("the popup", () => {
 
   it("offers a blocked action to be sent again or cancelled, with why it paused", async () => {
     const approvals = [{ id: "b1", provider: "chatgpt", conversation: "c1", text: "hello", state: "blocked", detail: "rate limited" }];
-    const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { ok: true }));
+    const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ lists: { approvals: { rows: approvals } } }) : { ok: true }));
     const row = window.document.querySelector("#approvals li");
     expect(row.querySelector("span").textContent).toBe("ChatGPT: send into conversation c1 (paused: rate limited)");
     const [again, cancel] = row.querySelectorAll("button");
@@ -102,7 +102,7 @@ describe("the popup", () => {
       { name: "notes.txt", media_type: "text/plain", size: 900 },
     ];
     const approvals = [{ id: "a2", provider: "chatgpt", conversation: "c1", text, attachments }];
-    const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { ok: true }));
+    const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ lists: { approvals: { rows: approvals } } }) : { ok: true }));
     const row = window.document.querySelector("#approvals li");
     const prompt = row.querySelector("p.prompt");
     expect(prompt.textContent).toBe(text);
@@ -112,6 +112,68 @@ describe("the popup", () => {
       "notes.txt · text/plain · 900 bytes",
     ]);
     expect(row.textContent).toContain("2 files sent first:");
+  });
+
+  it("keeps incomplete empty results visible, including the uncertain submission and older jobs", async () => {
+    const jobs = ["finished", "cancelled", "finished", "failed", "running"].map((job, i) =>
+      ({ state: job, provider: "chatgpt", listed: i, captured: 0, unchanged: 0, failed: 0 }));
+    const { window, text } = await open(() => state({ lists: {
+      approvals: { rows: [], partial: true, reasons: ["Waiting for index"] },
+      actions: { rows: [{ state: "outcome_unknown", provider: "chatgpt" }], partial: true, reasons: [] },
+      import_job: { rows: jobs },
+    } }));
+    expect(text("approvals")).toContain("Partial list");
+    expect(text("approvals")).toContain("Waiting for index");
+    expect(text("actions")).toContain("Submission uncertain");
+    expect(text("actions")).toContain("Partial list");
+    expect(window.document.querySelector("#import_job li").textContent).toContain("running");
+    expect(window.document.querySelector("#import_job details").textContent).toContain("3 listed");
+    expect(window.document.querySelector("#import_job summary").textContent).toBe("1 older import");
+    expect(window.document.querySelector("#actions button")).toBeNull();
+  });
+
+  it("opens one more page on request, preserves it on refresh and returns to current approvals", async () => {
+    let tick;
+    const held = (id) => ({ id, provider: "chatgpt", text: id, state: "awaiting_approval" });
+    const { window, sent, text } = await open((message) => {
+      if (message.type === "polylogue.list") return { rows: [held("second")] };
+      return state({ lists: message.reading.length ? {} : { approvals: { rows: [held("first")], next: "opaque" } } });
+    }, (refresh) => { tick = refresh; });
+    const button = (label) => [...window.document.querySelectorAll("#approvals button")].find((b) => b.textContent === label);
+    const stale = button("Allow");
+    button("More").click();
+    await until(() => text("approvals").includes("second"), "the second page");
+    expect(sent[1]).toEqual({ type: "polylogue.list", id: "approvals", cursor: "opaque" });
+    stale.click();
+    await tick();
+    expect(sent.at(-1).reading).toEqual(["approvals"]);
+    expect(text("approvals")).toContain("second");
+    expect(sent.filter((m) => m.type === "polylogue.list")).toHaveLength(1);
+    button("First page").click();
+    await until(() => text("approvals").includes("first"), "the first page");
+    expect(sent.some((m) => m.type === "polylogue.answer")).toBe(false);
+  });
+
+  it("never applies the previous approval to a replacement or shows a late page over it", async () => {
+    let tick, finish;
+    let id = "initial";
+    const { window, sent, text } = await open((message) => {
+      if (message.type === "polylogue.list") return new Promise((resolve) => { finish = resolve; });
+      if (message.type === "polylogue.answer") return {};
+      return state({ lists: { approvals: { rows: [{ id, text: id, provider: "chatgpt" }], next: "opaque" } } });
+    }, (refresh) => { tick = refresh; });
+    const [old, , more] = window.document.querySelectorAll("#approvals button");
+    more.click();
+    id = "replacement";
+    await tick();
+    finish({ rows: [] });
+    old.click();
+    await tick();
+    expect(text("approvals")).toContain("replacement");
+    expect(sent.some((m) => m.type === "polylogue.answer")).toBe(false);
+    window.document.querySelector("#approvals button").click();
+    await until(() => sent.some((m) => m.type === "polylogue.answer"), "explicit approval");
+    expect(sent.find((m) => m.type === "polylogue.answer")).toMatchObject({ id, value: "allow" });
   });
 
   it("keeps a failed capture visible across a late refresh, then recovers", async () => {
@@ -151,7 +213,7 @@ describe("the popup", () => {
 
 it("shows why an answer failed and leaves its buttons usable", async () => {
   const approvals = [{ id: "a1", provider: "chatgpt", conversation: "c1", text: "hello" }];
-  const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { error: "another answer won" }));
+  const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ lists: { approvals: { rows: approvals } } }) : { error: "another answer won" }));
   const card = window.document.querySelector("#approvals li");
   const [allow] = card.querySelectorAll("button");
   allow.click();
@@ -167,7 +229,7 @@ it("undoes a settings change that failed, and says so", async () => {
 });
 
 it("says that approvals could not be listed", async () => {
-  const { window, text } = await open(() => state({ approvalsError: "the index is being built" }));
+  const { window, text } = await open(() => state({ lists: { approvals: { rows: [], error: "the index is being built" } } }));
   expect(window.document.getElementById("approvals-section").hidden).toBe(false);
   expect(text("approvals")).toContain("the index is being built");
 });
@@ -203,7 +265,7 @@ it("links captured conversations, explains the next action and keeps a temporary
     { provider: "gemini", deferred: true }, { provider: "grok" },
   ];
   const actions = ["drafted", "claimed", "outcome_unknown"].map((kind) => ({ provider: "chatgpt", state: kind }));
-  const { window, sent, text } = await open(() => state({ recent, providers, actions }));
+  const { window, sent, text } = await open(() => state({ recent, providers, lists: { ...state().lists, actions: { rows: actions } } }));
   const doc = window.document;
   expect([...doc.querySelectorAll("#recent a")].map((a) => a.href)).toEqual([
     "https://chatgpt.com/c/c1", "https://gemini.google.com/app/c1",

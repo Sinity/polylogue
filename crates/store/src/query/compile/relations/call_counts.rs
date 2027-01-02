@@ -74,12 +74,7 @@ impl Compiler<'_> {
         {
             return None;
         }
-        use DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
-        let visible = match selection.defaults.plain.as_slice() {
-            [NotDuplicate, OnActivePath, CountedCalls, Visible] => true,
-            [NotDuplicate, OnActivePath, CountedCalls] => false,
-            _ => return None,
-        };
+        let visible = units::call_visibility(&selection.defaults.plain)?;
         let (errors, sessions): (Vec<_>, Vec<_>) = selection
             .conjuncts()
             .into_iter()

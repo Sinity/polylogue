@@ -125,7 +125,11 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         let shown = conversation_links(&home);
         assert_eq!(shown.len(), 30);
         assert_eq!(shown, conversation_links(&sessions));
-        assert!(home.contains("last_active"), "{home}");
+        assert!(
+            home.contains("class=\"hit-title\"")
+                && (home.contains("Last active") || home.contains("Last activity unknown")),
+            "{home}"
+        );
         let next = link(&home, "Next").expect("Home continues");
         let request = linked_request(&next);
         assert_eq!(
@@ -163,11 +167,12 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
         let hit = html_elements(&found, "<a href=\"/m/", "</a>");
         assert_eq!(
             hit,
-            ["<a href=\"/m/claude-code%3Au1?around=3\">…alert(1)&lt;/script&gt; &amp; the <mark>parser</mark></a>"],
+            ["<a href=\"/m/claude-code%3Au1?around=3#focus=block%3Aclaude-code%3Au1%230\">…alert(1)&lt;/script&gt; &amp; the <mark>parser</mark></a>"],
             "{found}"
         );
         let opened = page(&r, "/m/claude-code%3Au1?around=3").await;
         assert!(opened.contains("data-reference=\"message:claude-code:u1\""), "{opened}");
+        assert!(opened.contains("data-reference=\"block:claude-code:u1#0\""), "{opened}");
         assert!(opened.contains("a later synthetic reply"), "{opened}");
 
         let views = html_elements(&opened, "<nav class=\"read-views\"", "</nav>")[0];

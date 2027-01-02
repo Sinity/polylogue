@@ -75,7 +75,9 @@ fn header_markup(header: &ReadHeader, reader: bool) -> Markup {
         .filter(|figure| short.is_none() || figure.name != SHORT_REFERENCE)
         .cloned()
         .collect();
-    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if let Some(short) = short { code title=(&header.target) { (short) } " · " } @else if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&listed)) }
+    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if let Some(short) = short { code title=(&header.target) { (short) } " · " } @else if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } @if reader && !listed.is_empty() && matches!(header.kind, HeaderKind::Session { .. } | HeaderKind::Logical { .. }) {
+            details class="meta" { summary { "Timing, cost and provenance" } (figures(&listed)) }
+        } @else { (figures(&listed)) } }
     }
 }
 /// The header figure that holds a session's short reference.
@@ -401,6 +403,10 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
             }
             @if let Some(root) = note["root"].as_str().filter(|_| rendering.in_reader()) {
                 p class="meta" { a href=(format!("/search?q={}", encode_url_component(&format!("annotations where root:{root}")))) { "Revisions of this note" } }
+                @let revision = format!("annotation:{root}@{id}");
+                @if selected == Some(revision.as_str()) && note["kind"] != "withdrawal" {
+                    (local_action("Withdraw this revision", &revision, "withdraw"))
+                }
             }
         }
     } })
@@ -429,7 +435,9 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
         Card::Run { query_id,read_position,author,count,exact,outcome } => { @for line in crate::encode::run_lines(query_id.as_ref(), read_position, author, *count, *exact, outcome.as_ref()) { p { (line) } } },
         Card::Interval { interval } => { p { (crate::encode::interval_line(interval)) } },
         Card::Fields { title,figures: shown } => { h3 { (title) } (figures(shown)) },
-        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } h3 id=[rendering.export.filter(|_|open.is_none()).and_then(|export|export.anchor(&session.id))] { (crate::encode::session_heading(session)) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } @for mark in annotations { (annotation(mark, rendering)) } @if let Some(call)=open { (ready(call, rendering)?) } },
+        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } @if rendering.in_reader() && open.is_none() {
+            details class="meta" { summary { "Session context" } @for line in crate::encode::session_lines(session, zone) { p { (line) } } }
+        } @else { h3 id=[rendering.export.filter(|_|open.is_none()).and_then(|export|export.anchor(&session.id))] { (crate::encode::session_heading(session)) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } } @for mark in annotations { (annotation(mark, rendering)) } @if let Some(call)=open { (ready(call, rendering)?) } },
         Card::LinkNode { reference,lineage,title,parents,own_messages,inherited_messages,own_cost,tree_cost,asked,open } => { h3 id=[(!rendering.in_reader()).then_some(reference)] { @if *asked { "▶ " } (reference) " · " (value(title)) } p { "parents: " (parents.join(", ")) } @if let Some(lineage)=lineage { p { (crate::encode::lineage_text(lineage)) } } p { (value(own_messages)) " own + " (value(inherited_messages)) " inherited · cost " (value(own_cost)) " own / " (value(tree_cost)) " tree" } @if let Some(call)=open { (ready(call, rendering)?) } },
         Card::LinkEdge { from,to,relation,reason,branch_point,spawning_call,copies_prefix,cross_link } => {
             // Stable session object URLs keep recorded references without wrapping
@@ -478,6 +486,21 @@ fn header_message(item: &ReadItem) -> Option<polylogue_model::MessageId> {
         _ => item.source.message.clone(),
     }
 }
+/// Keep the action on the exact message or annotation revision. The reader
+/// cannot choose a local archive or authorize a write on the user's behalf.
+fn local_action(label: &str, reference: &str, action: &str) -> Markup {
+    let command = format!(
+        "polylogue --corpus CHOOSE {} {action}",
+        crate::shell_quote(reference)
+    );
+    html! { details { summary { (label) }
+        p { "Replace " code { "--corpus CHOOSE" } " with this archive's corpus or " code { "--archive PATH" } "." }
+        code class="ready-call" { (command) }
+        @if action == "note -" {
+            p { "Type your note in the terminal, then press Ctrl-D on a new line. Find it under Notes." }
+        }
+    } }
+}
 /// The web reader's controls on a message header: its own page, the
 /// messages around it, and its text, reference and command to copy.
 fn message_controls(item: &ReadItem, text: &str) -> Markup {
@@ -511,6 +534,7 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         a href=(format!("/m/{}", encode_url_component(&message.to_string()))) title=(reference) { "Permalink" }
         " " a href=(message_url(&message, "around=3")) { "In conversation" }
         " " (copy.render(html! {}))
+        (local_action("Add note", &format!("message:{message}"), "note -"))
     } }
 }
 fn item_markup(

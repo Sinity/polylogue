@@ -182,22 +182,12 @@ pub(super) fn render(
                 line("Recent conversations · last activity".into());
             }
             for (i, row) in rows.rows.iter().enumerate() {
-                let field = |key: &str| {
-                    row.get(key)
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                };
-                let when = field("last_active")
-                    .and_then(|at| at.get(..10))
-                    .unwrap_or("undated");
-                let title = field("title").or_else(|| field("id")).unwrap_or("Untitled");
-                let project = field("repo").or_else(|| field("origin")).unwrap_or("");
-                let context = if width >= 55 {
-                    format!("{}  ", cut(&inline(project), 16, true))
-                } else {
-                    String::new()
-                };
-                line(format!("  @{}  {when:<10}  {context}{title}", i + 1));
+                let session = polylogue_render::results::conversation::Conversation::from_row(row);
+                let label = format!("  @{}  ", i + 1);
+                line(format!(
+                    "{label}{}",
+                    session.compact(width.saturating_sub(label.len()))
+                ));
             }
         }
     }

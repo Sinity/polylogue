@@ -79,7 +79,7 @@ class NativePort {
     if (answer.outcome === "error") throw failure(answer.error);
     if (expectedOffset !== null || !["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)
         || (message.type === "finish" && answer.outcome !== "ok")) throw new HostError("host_answer_unreadable");
-    return answer.value;
+    return answer;
   }
 }
 
@@ -112,7 +112,7 @@ class FileUpload {
   }
 
   async finish() {
-    const value = await this.channel.send({ type: "finish", offset: this.offset, checksum: encode(this.checksum) });
+    const { value } = await this.channel.send({ type: "finish", offset: this.offset, checksum: encode(this.checksum) });
     if (value?.length !== this.offset || !value.digest) throw new HostError("host_answer_unreadable");
     return value;
   }
@@ -138,10 +138,17 @@ function post(port, message) {
 export class Host {
   constructor(runtime) { this.runtime = runtime; }
 
-  async message(message) {
+  async answer(message) {
     const channel = new NativePort(this.runtime);
     try { return await channel.send(message); }
     finally { channel.close(); }
+  }
+
+  async message(message) { return (await this.answer(message)).value; }
+
+  // A listing needs the outcome and missing reasons as well as the rows.
+  rows(selection, cursor) {
+    return this.answer({ type: "call", operation: "rows", arguments: { selection }, request_id: crypto.randomUUID(), cursor });
   }
 
   status() { return this.message({ type: "status" }); }

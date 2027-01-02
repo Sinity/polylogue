@@ -50,6 +50,13 @@ continues from there. Running the import again shows how far the job got, and
 `polylogue import_jobs` lists every job;
 `polylogue import chatgpt --cancel` stops it and `--wait 10m` waits for it.
 
+The popup shows running imports first. Expand **older imports** for the
+rest of that page. For imports, approvals and chat actions, **Partial list**
+keeps available results visible and explains gaps. **More** requests only
+the next page of that list. Choose **First page** to resume updates for
+that list. If the daemon disconnects or refuses a listing, the popup
+reports the failure. A successful empty list needs no attention.
+
 ## Chat actions
 
 `polylogue start "TEXT" --in chatgpt` asks the extension to draft a new

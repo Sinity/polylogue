@@ -73,10 +73,26 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
     );
     assert_eq!(saved.messages_before(&Key::message(&last, "tied")), None);
     assert_eq!(saved.messages_before(&Key::start()), None);
-    assert!(ends.process_bound(pk, Some(commit)).unwrap() > &Key::start());
+    assert!(saved.process_bound > Key::start());
+    let prior = |ends: &mut EndStates, commit| {
+        ends.prior(
+            pk,
+            Some(commit),
+            &Key::past_every_row(),
+            &Key::start(),
+            true,
+        )
+    };
     assert!(ends.published(pk, Some(commit + 1)).is_none());
-    assert_eq!(ends.take_timing(pk, Some(commit + 1)).size(), 0);
-    let mut inputs = ends.take_timing(pk, Some(commit));
+    assert_eq!(prior(&mut ends, commit + 1).timing.size(), 0);
+    let restart = prior(&mut ends, commit);
+    assert!(!restart.appended && restart.span.is_none());
+    assert_eq!(restart.rows.last_message, Some(last));
+    assert!(matches!(
+        restart.rows.processes,
+        super::super::PriorProcesses::Replayed
+    ));
+    let mut inputs = restart.timing;
     assert_ne!(inputs.size(), 0);
     assert!(inputs.span().is_none());
     inputs.resume(&Key::past_every_row(), Vec::new());
@@ -110,7 +126,7 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
         begin.elapsed()
     );
 
-    let mut restored = EndStates::restore(&db, &path).take_timing(pk, Some(commit));
+    let mut restored = prior(&mut EndStates::restore(&db, &path), commit).timing;
     let mut edit = again.1;
     edit[17].censored = !edit[17].censored;
     let expected = changed_suffix(&db, pk, edit.clone(), None).unwrap();

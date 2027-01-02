@@ -85,47 +85,13 @@ pub(crate) fn line_stream(
     // journal owns the resolution and every completed effect. Suppress only
     // reports already delivered, and never splice two candidate transfers.
     let mut retry = delivery.reconnect();
-    // A complete event publishes its bytes before the corresponding
-    // steps event. A disconnect in this gap must replay only the report.
-    let mut published = false;
+    let mut progress = Publication::default();
     let result = loop {
         let connection = state.connection.clone();
-        let mut delivered = state.offset;
-        let mut skip_document = published;
-        let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
+        let result = progress.receive(client, delivery, state, &mut io::stdout(), |callback| {
             connection
                 .exchange(delivery.request)
-                .stream(&daemon, |frame| {
-                    if (delivered > 0 || skip_document) && frame.event != "steps" {
-                        if matches!(
-                            frame.event.as_str(),
-                            "begin" | "record" | "blob" | "complete"
-                        ) {
-                            return Ok(false);
-                        }
-                        return Err(invalid("missing replayed step receipts"));
-                    }
-                    if delivered > 0 {
-                        let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
-                        let crate::protocol::line::LineAnswer::Steps(batch) =
-                            super::run_line::decoded(&answer)
-                                .map_err(|error| invalid(error.message))?
-                        else {
-                            return Err(invalid("invalid replayed step receipts"));
-                        };
-                        delivered = delivered
-                            .checked_sub(batch.steps.len())
-                            .ok_or_else(|| invalid("unexpected replayed step count"))?;
-                        return Ok(false);
-                    }
-                    skip_document = false;
-                    let complete = frame.event == "complete";
-                    // An output or decoding failure came from this client,
-                    // including a broken stdout pipe. Never replay it.
-                    let stop = callback(frame).map_err(invalid)?;
-                    published = complete;
-                    Ok(stop)
-                })
+                .stream(&daemon, callback)
         });
         if retry
             && state.local_exit.is_none()
@@ -330,371 +296,496 @@ impl Write for DocumentOutput {
     }
 }
 
-fn write_read_stream(
-    client: &crate::config::Client,
-    delivery: &super::run_line::Delivery<'_>,
-    state: &mut super::run_line::OutputState,
-    json_output: &mut dyn Write,
-    run: impl FnOnce(
-        &mut dyn FnMut(command_surface::SseEvent) -> io::Result<bool>,
-    ) -> io::Result<Option<command_surface::Answer<serde_json::Value>>>,
-) -> Result<u8, Stop> {
-    use super::line::Destination;
-    let json = delivery.json;
-    let mut sink = None;
-    let mut citations = None;
-    let mut code = 0_u8;
-    let mut published_code = None;
+/// Only publication survives a lost connection. A new attempt starts with
+/// fresh staging and replays receipts up to the last acknowledged step.
+#[derive(Default)]
+struct Publication {
+    transfer: Transfer,
+    code: Option<u8>,
+}
 
-    let mut on_frame = |frame: command_surface::SseEvent| {
-        let follow_record =
-            frame.event == "record" && delivery.read(state.offset).is_some_and(|read| read.follow);
-        if frame.event == "candidate" {
-            state
-                .spool
-                .as_mut()
-                .ok_or_else(|| invalid("unexpected picker transfer"))?
-                .append(&frame.data)?;
-            return Ok(false);
-        }
-        if frame.event == "steps" {
-            let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
-            reports(client, delivery, state, json_output, answer, "steps")?;
-            return Ok(false);
-        }
-        if json && frame.event != "record" {
-            let data: serde_json::Value = serde_json::from_str(&frame.data).map_err(invalid)?;
-            json_event(json_output, &frame.event, &data)?;
-        }
-        if follow_record {
-            let read = delivery.read(state.offset).expect("a followed read");
-            super::follow::record(client, &read.options, &frame.data, json)?;
-            return Ok(false);
-        }
-        match frame.event.as_str() {
-            "begin" => {
-                let read = delivery
-                    .read(state.offset)
-                    .ok_or_else(|| io::Error::other("read stream has no declared step"))?;
-                let to = delivery.destination(state.offset);
-                let format = match read.format.as_deref() {
-                    Some(name) => Format::parse(name)
-                        .ok_or_else(|| io::Error::other("unknown read format"))?,
-                    None => default_format(to),
-                };
+#[derive(Default)]
+enum Transfer {
+    #[default]
+    Ready,
+    Published,
+    ReplayingPublication,
+    Candidates,
+    Follow,
+    Reading {
+        sink: Sink,
+        citations: Option<polylogue_render::Citations>,
+        incomplete: bool,
+    },
+}
 
-                citations =
-                    (json && format == Format::Citation).then(polylogue_render::Citations::default);
-                if sink.is_some() {
-                    return Err(invalid("the read repeated its header"));
+impl Transfer {
+    fn published(&self) -> bool {
+        matches!(self, Self::Published | Self::ReplayingPublication)
+    }
+
+    fn begin(
+        &mut self,
+        delivery: &super::run_line::Delivery<'_>,
+        offset: usize,
+        data: &str,
+        json_output: &mut dyn Write,
+    ) -> io::Result<()> {
+        use super::line::Destination;
+        let json = delivery.json;
+        let read = delivery
+            .read(offset)
+            .ok_or_else(|| io::Error::other("read stream has no declared step"))?;
+        let to = delivery.destination(offset);
+        let format = match read.format.as_deref() {
+            Some(name) => {
+                Format::parse(name).ok_or_else(|| io::Error::other("unknown read format"))?
+            }
+            None => default_format(to),
+        };
+
+        let citations =
+            (json && format == Format::Citation).then(polylogue_render::Citations::default);
+        if !matches!(self, Self::Ready) {
+            return Err(invalid("the read repeated its header"));
+        }
+        let mut header: ReadHeader = serde_json::from_str(data).map_err(invalid)?;
+        let (Some(snapshot), Some(options)) = (&header.snapshot, &header.options) else {
+            return Err(invalid(
+                "the read stream's header has no snapshot or options",
+            ));
+        };
+        options.validate().map_err(invalid)?;
+        let incomplete =
+            !snapshot.incomplete.is_empty() || polylogue_model::missing::gaps(&snapshot.missing);
+        let event = json.then(|| event_line("begin", &header, &[]));
+        let sink = if let Some(Destination::Dir(path)) = to {
+            use polylogue_model::bundle::Format as BundleFormat;
+            let package_format = match format {
+                Format::Json => BundleFormat::Json,
+                Format::Jsonl => BundleFormat::Jsonl,
+                Format::Markdown => BundleFormat::Markdown,
+                Format::Html => BundleFormat::Html,
+                Format::Terminal | Format::Csv | Format::Citation => {
+                    return Err(invalid("a bundle needs json, jsonl, markdown or html"));
                 }
-                let mut header: ReadHeader = serde_json::from_str(&frame.data).map_err(invalid)?;
-                let (Some(snapshot), Some(options)) = (&header.snapshot, &header.options) else {
-                    return Err(invalid(
-                        "the read stream's header has no snapshot or options",
-                    ));
-                };
-                options.validate().map_err(invalid)?;
-                code = 0;
-                if !snapshot.incomplete.is_empty()
-                    || polylogue_model::missing::gaps(&snapshot.missing)
-                {
-                    code = 5;
-                }
-                sink = Some(if let Some(Destination::Dir(path)) = to {
-                    use polylogue_model::bundle::Format as BundleFormat;
-                    let package_format = match format {
-                        Format::Json => BundleFormat::Json,
-                        Format::Jsonl => BundleFormat::Jsonl,
-                        Format::Markdown => BundleFormat::Markdown,
-                        Format::Html => BundleFormat::Html,
-                        Format::Terminal | Format::Csv | Format::Citation => {
-                            return Err(invalid("a bundle needs json, jsonl, markdown or html"));
-                        }
-                    };
-                    Sink::Directory(Box::new(
-                        bundle::Bundle::new(path, header, package_format).map_err(invalid)?,
-                    ))
-                } else {
-                    let output = if let Some(Destination::File(path)) = to {
-                        Some(DocumentOutput::File(super::staged_file::StagedFile::new(
-                            path,
-                        )?))
-                    } else if !json
-                        || matches!(to, Some(Destination::Browser | Destination::Clipboard))
+            };
+            Sink::Directory(Box::new(
+                bundle::Bundle::new(path, header, package_format).map_err(invalid)?,
+            ))
+        } else {
+            let output = if let Some(Destination::File(path)) = to {
+                Some(DocumentOutput::File(super::staged_file::StagedFile::new(
+                    path,
+                )?))
+            } else if !json || matches!(to, Some(Destination::Browser | Destination::Clipboard)) {
+                // Document stdout stays silent until the stream is validated.
+                Some(DocumentOutput::Stdout(tempfile::tempfile()?))
+            } else {
+                None
+            };
+            // A fixed selection tells HTML which sessions will have
+            // local headings. Structured documents omit transfer metadata.
+            if format != Format::Html {
+                header.snapshot = None;
+                header.options = None;
+            }
+            let encoder = output
+                .map(|output| {
+                    polylogue_render::Encoder::new(
+                        &header,
+                        format,
+                        polylogue_render::EncodeOptions {
+                            // A written HTML document is a whole page.
+                            standalone_html: true,
+                            commands: Some(crate::commands::declarations()),
+                            ..Default::default()
+                        },
+                        BufWriter::with_capacity(64 * 1024, output),
+                    )
+                })
+                .transpose()?
+                .map(Box::new);
+            Sink::Encoded {
+                encoder,
+                received: Counts::default(),
+            }
+        };
+        *self = Self::Reading {
+            sink,
+            citations,
+            incomplete,
+        };
+        if let Some(line) = event {
+            emit(json_output, &line)?;
+        }
+        Ok(())
+    }
+    fn record(&mut self, data: &str, json: bool, json_output: &mut dyn Write) -> io::Result<()> {
+        let Transfer::Reading {
+            sink, citations, ..
+        } = self
+        else {
+            return Err(invalid("the read omitted its header"));
+        };
+        let mut event = None;
+        let record: ReadRecord = serde_json::from_str(data).map_err(invalid)?;
+        if json {
+            let mut quotes = Vec::new();
+            if let Some(citations) = citations {
+                for part in record.parts() {
+                    if let ReadPart::Item(item) = part
+                        && let Some(quote) = citations.push(item)
                     {
-                        // Document stdout stays silent until the stream is validated.
-                        Some(DocumentOutput::Stdout(tempfile::tempfile()?))
-                    } else {
-                        None
+                        quotes.push(quote);
+                    }
+                }
+            }
+            event = Some(event_line("record", &record, &quotes));
+        }
+        match sink {
+            Sink::Directory(bundle) => bundle.push(record).map_err(invalid)?,
+            Sink::Encoded { encoder, received } => {
+                if let Some(record) = record.record() {
+                    record.validate().map_err(invalid)?;
+                    received.count_output(record).map_err(invalid)?;
+                }
+                if let Some(encoder) = encoder {
+                    for part in record.parts() {
+                        if let ReadPart::Item(item) = part {
+                            encoder.push(item)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(line) = event {
+            emit(json_output, &line)?;
+        }
+        Ok(())
+    }
+    fn complete(
+        &mut self,
+        delivery: &super::run_line::Delivery<'_>,
+        offset: usize,
+        data: &str,
+        json_output: &mut dyn Write,
+    ) -> io::Result<u8> {
+        use super::line::Destination;
+        let json = delivery.json;
+        let Transfer::Reading {
+            sink, incomplete, ..
+        } = std::mem::replace(self, Self::Ready)
+        else {
+            return Err(invalid("the read completed before its header"));
+        };
+        let footer: ReadFooter = serde_json::from_str(data).map_err(invalid)?;
+        let code = if incomplete || footer.coverage.iter().any(|coverage| coverage.omitted > 0) {
+            5
+        } else if footer.shown == 0 && footer.counts.is_empty() {
+            1
+        } else {
+            0
+        };
+        let event = json.then(|| event_line("complete", &footer, &[]));
+        match sink {
+            Sink::Directory(bundle) => {
+                let summary = bundle.finish(footer).map_err(invalid)?;
+                if let Some(line) = event {
+                    emit(json_output, &line)?;
+                    written(
+                        json_output,
+                        serde_json::json!({"written":summary.destination,"counts":summary.counts,"previous":summary.previous}),
+                        code,
+                    )?;
+                }
+                eprintln!("polylogue: wrote {}", summary.destination.display());
+                if let Some(previous) = summary.previous {
+                    eprintln!("polylogue: previous bundle kept at {}", previous.display());
+                }
+            }
+            Sink::Encoded { encoder, received } => {
+                if footer.counts != received {
+                    return Err(invalid("read completion counts disagree with its records"));
+                }
+                if let Some(line) = event {
+                    emit(json_output, &line)?;
+                }
+                if let Some(encoder) = encoder {
+                    let document_footer = ReadFooter {
+                        counts: Default::default(),
+                        ..footer.clone()
                     };
-                    // A fixed selection tells HTML which sessions will have
-                    // local headings. Structured documents omit transfer metadata.
-                    if format != Format::Html {
-                        header.snapshot = None;
-                        header.options = None;
-                    }
-                    let encoder = output
-                        .map(|output| {
-                            polylogue_render::Encoder::new(
-                                &header,
-                                format,
-                                polylogue_render::EncodeOptions {
-                                    // A written HTML document is a whole page.
-                                    standalone_html: true,
-                                    commands: Some(crate::commands::declarations()),
-                                    ..Default::default()
-                                },
-                                BufWriter::with_capacity(64 * 1024, output),
-                            )
-                        })
-                        .transpose()?
-                        .map(Box::new);
-                    Sink::Encoded {
-                        encoder,
-                        received: Counts::default(),
-                    }
-                });
-            }
-            "record" => {
-                let record: ReadRecord = serde_json::from_str(&frame.data).map_err(invalid)?;
-                if json {
-                    let mut quotes = Vec::new();
-                    if let Some(citations) = &mut citations {
-                        for part in record.parts() {
-                            if let ReadPart::Item(item) = part
-                                && let Some(quote) = citations.push(item)
+                    let output = encoder
+                        .finish(&document_footer)?
+                        .into_inner()
+                        .map_err(io::IntoInnerError::into_error)?;
+                    match output {
+                        DocumentOutput::File(output) => {
+                            let path = output.commit()?;
+                            if json {
+                                written(
+                                    json_output,
+                                    serde_json::json!({"written":path,"counts":footer.counts}),
+                                    code,
+                                )?;
+                            }
+                            eprintln!("polylogue: wrote {}", path.display());
+                        }
+                        DocumentOutput::Stdout(mut output) => {
+                            output.rewind()?;
+                            if let Some(to @ (Destination::Browser | Destination::Clipboard)) =
+                                delivery.destination(offset)
                             {
-                                quotes.push(quote);
-                            }
-                        }
-                    }
-                    json_event_with_citations(json_output, "record", &record, &quotes)?;
-                }
-                match sink
-                    .as_mut()
-                    .ok_or_else(|| invalid("the read omitted its header"))?
-                {
-                    Sink::Directory(bundle) => bundle.push(record).map_err(invalid)?,
-                    Sink::Encoded { encoder, received } => {
-                        if let Some(record) = record.record() {
-                            record.validate().map_err(invalid)?;
-                            received.count_output(record).map_err(invalid)?;
-                        }
-                        if let Some(encoder) = encoder {
-                            for part in record.parts() {
-                                if let ReadPart::Item(item) = part {
-                                    encoder.push(item)?;
-                                }
+                                let html = delivery
+                                    .read(offset)
+                                    .and_then(|read| read.format.as_deref())
+                                    .map_or(matches!(to, Destination::Browser), |f| f == "html");
+                                super::destination::preview(
+                                    to,
+                                    output,
+                                    if html { ".html" } else { ".txt" },
+                                )?;
+                            } else {
+                                io::copy(&mut output, &mut io::stdout().lock())?;
                             }
                         }
                     }
                 }
             }
-            "blob" => {
-                let chunk: ReadBlobChunk = serde_json::from_str(&frame.data).map_err(invalid)?;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(chunk.base64)
-                    .map_err(invalid)?;
-                match sink
-                    .as_mut()
-                    .ok_or_else(|| invalid("blob preceded the read header"))?
-                {
-                    Sink::Directory(bundle) => bundle
-                        .blob_chunk(chunk.hash, chunk.offset, &bytes)
-                        .map_err(invalid)?,
-                    Sink::Encoded { .. } => {
-                        return Err(invalid("blob transfer requires directory delivery"));
-                    }
+        }
+        Ok(code)
+    }
+
+    fn directory(&mut self) -> Option<&mut bundle::Bundle> {
+        match self {
+            Self::Reading {
+                sink: Sink::Directory(bundle),
+                ..
+            } => Some(bundle),
+            _ => None,
+        }
+    }
+}
+
+impl Publication {
+    fn receive(
+        &mut self,
+        client: &crate::config::Client,
+        delivery: &super::run_line::Delivery<'_>,
+        state: &mut super::run_line::OutputState,
+        json_output: &mut dyn Write,
+        run: impl FnOnce(
+            &mut dyn FnMut(command_surface::SseEvent) -> io::Result<bool>,
+        ) -> io::Result<Option<command_surface::Answer<serde_json::Value>>>,
+    ) -> Result<u8, Stop> {
+        let json = delivery.json;
+        let transfer = &mut self.transfer;
+        *transfer = if transfer.published() {
+            Transfer::ReplayingPublication
+        } else {
+            Transfer::Ready
+        };
+        let mut replay = state.offset;
+        let mut consume = |frame: command_surface::SseEvent| {
+            if replay > 0 || matches!(transfer, Transfer::ReplayingPublication) {
+                match frame.event.as_str() {
+                    "begin" | "record" | "blob" | "complete" => return Ok(false),
+                    "steps" => {}
+                    _ => return Err(invalid("missing replayed step receipts")),
                 }
             }
-            "complete" => {
-                let footer: ReadFooter = serde_json::from_str(&frame.data).map_err(invalid)?;
-                if footer.coverage.iter().any(|coverage| coverage.omitted > 0) {
-                    code = 5;
+            if frame.event == "steps" {
+                if matches!(transfer, Transfer::Reading { .. }) {
+                    return Err(invalid("step receipts interrupted a read"));
                 }
-                if code == 0 && footer.shown == 0 && footer.counts.is_empty() {
-                    code = 1;
+                let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
+                if replay > 0 {
+                    let crate::protocol::line::LineAnswer::Steps(batch) =
+                        super::run_line::decoded(&answer)
+                            .map_err(|error| invalid(error.message))?
+                    else {
+                        return Err(invalid("invalid replayed step receipts"));
+                    };
+                    replay = replay
+                        .checked_sub(batch.steps.len())
+                        .ok_or_else(|| invalid("unexpected replayed step count"))?;
+                    return Ok(false);
                 }
-                published_code = Some(match (published_code, code) {
-                    (Some(5), _) | (_, 5) => 5,
-                    (Some(0), _) | (_, 0) => 0,
-                    _ => 1,
-                });
-                let finished_sink = sink
-                    .take()
-                    .ok_or_else(|| invalid("the read completed before its header"))?;
-                match finished_sink {
-                    Sink::Directory(bundle) => {
-                        let summary = bundle.finish(footer).map_err(invalid)?;
-                        if json {
-                            written(
-                                json_output,
-                                serde_json::json!({"written":summary.destination,"counts":summary.counts,"previous":summary.previous}),
-                                code,
-                            )?;
-                        }
-                        eprintln!("polylogue: wrote {}", summary.destination.display());
-                        if let Some(previous) = summary.previous {
-                            eprintln!("polylogue: previous bundle kept at {}", previous.display());
-                        }
-                    }
-                    Sink::Encoded { encoder, received } => {
-                        if footer.counts != received {
-                            return Err(invalid(
-                                "read completion counts disagree with its records",
-                            ));
-                        }
-                        if let Some(encoder) = encoder {
-                            let document_footer = ReadFooter {
-                                counts: Default::default(),
-                                ..footer.clone()
-                            };
-                            let output = encoder
-                                .finish(&document_footer)?
-                                .into_inner()
-                                .map_err(io::IntoInnerError::into_error)?;
-                            match output {
-                                DocumentOutput::File(output) => {
-                                    let path = output.commit()?;
-                                    if json {
-                                        written(
-                                            json_output,
-                                            serde_json::json!({"written":path,"counts":footer.counts}),
-                                            code,
-                                        )?;
-                                    }
-                                    eprintln!("polylogue: wrote {}", path.display());
-                                }
-                                DocumentOutput::Stdout(mut output) => {
-                                    output.rewind()?;
-                                    if let Some(
-                                        to @ (Destination::Browser | Destination::Clipboard),
-                                    ) = delivery.destination(state.offset)
-                                    {
-                                        let html = delivery
-                                            .read(state.offset)
-                                            .and_then(|read| read.format.as_deref())
-                                            .map_or(matches!(to, Destination::Browser), |f| {
-                                                f == "html"
-                                            });
-                                        super::destination::preview(
-                                            to,
-                                            output,
-                                            if html { ".html" } else { ".txt" },
-                                        )?;
-                                    } else {
-                                        io::copy(&mut output, &mut io::stdout().lock())?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                reports(
+                    client,
+                    delivery,
+                    state,
+                    json_output,
+                    answer,
+                    "steps",
+                    transfer.published(),
+                )?;
+                *transfer = Transfer::Ready;
                 return Ok(false);
             }
-            _ => {
-                return Err(invalid("unknown read stream event"));
+            if transfer.published() {
+                return Err(invalid("missing step receipts after publication"));
             }
-        }
-        Ok(false)
-    };
-    let result = match run(&mut on_frame) {
-        Ok(Some(mut answer)) => {
-            if delivery.reconnect()
-                && answer
-                    .failure()
-                    .is_some_and(|failure| failure.is(polylogue_model::Code::NotRunning))
+            if frame.event == "candidate"
+                && matches!(transfer, Transfer::Ready | Transfer::Candidates)
             {
-                return Err(Stop::Refused(Box::new(answer)));
+                *transfer = Transfer::Candidates;
+                state
+                    .spool
+                    .as_mut()
+                    .ok_or_else(|| invalid("unexpected picker transfer"))?
+                    .append(&frame.data)?;
+                return Ok(false);
             }
-            if let Some(pending) = sink.as_mut() {
-                if answer.is_error() {
-                    if let Sink::Directory(bundle) = pending {
-                        answer
-                            .envelope
-                            .notes
-                            .push(bundle.error("bundle incomplete").to_string());
+            if let Some(read) = delivery.read(state.offset).filter(|read| read.follow) {
+                if frame.event != "record"
+                    || !matches!(transfer, Transfer::Ready | Transfer::Follow)
+                {
+                    return Err(invalid("unexpected follow event"));
+                }
+                *transfer = Transfer::Follow;
+                super::follow::record(client, &read.options, &frame.data, json)?;
+                return Ok(false);
+            }
+            match frame.event.as_str() {
+                "begin" => {
+                    transfer.begin(delivery, state.offset, &frame.data, json_output)?;
+                }
+                "record" => {
+                    transfer.record(&frame.data, json, json_output)?;
+                }
+                "blob" => {
+                    let chunk: ReadBlobChunk =
+                        serde_json::from_str(&frame.data).map_err(invalid)?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&chunk.base64)
+                        .map_err(invalid)?;
+                    transfer
+                        .directory()
+                        .ok_or_else(|| invalid("blob transfer requires directory delivery"))?
+                        .blob_chunk(chunk.hash, chunk.offset, &bytes)
+                        .map_err(invalid)?;
+                    if json {
+                        json_event(json_output, "blob", &chunk)?;
                     }
-                } else {
-                    return Err("line ended inside a read".into());
+                }
+                "complete" => {
+                    let code =
+                        transfer.complete(delivery, state.offset, &frame.data, json_output)?;
+                    *transfer = Transfer::Published;
+                    self.code = Some(match (self.code, code) {
+                        (Some(5), _) | (_, 5) => 5,
+                        (Some(0), _) | (_, 0) => 0,
+                        _ => 1,
+                    });
+                }
+                _ => {
+                    return Err(invalid("unknown read stream event"));
                 }
             }
-            // Only the complete event publishes a file. A refusal may
-            // still carry earlier receipts and the remaining step reports.
-            drop(sink);
-            reports(
-                client,
-                delivery,
-                state,
-                json_output,
-                answer,
-                crate::protocol::stream::ANSWER_EVENT,
-            )
-            .map_err(|error| error.to_string())?;
-            let exit = state.exit_code();
-            return Ok(match (exit, published_code) {
-                (0 | 1, Some(5)) => 5,
-                (0, Some(1)) if delivery.rows.steps.len() == 1 => 1,
-                _ => exit,
-            });
-        }
-        Ok(None) => return Err("the read stream stopped before validated completion".into()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            // The daemon did not say what it ran. A line that selects by a
-            // query (or a verb's usual rows) may rank its rows, and is not
-            // offered again without a deadline; references and commands are.
-            let failure =
-                crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded);
-            let one_session = delivery
-                .rows
-                .selection
-                .as_deref()
-                .is_some_and(crate::daemon::execution::names_session)
-                || matches!(delivery.rows.references.as_slice(), [name] if crate::daemon::execution::names_session(name));
-            let hint = crate::daemon::execution::timeout_hint(!delivery.may_rank, one_session);
-            let mut answer = command_surface::Answer::error(failure.with_hint(hint));
-            if !delivery.may_rank {
-                let mut lifted = delivery.request.clone();
-                lifted.deadline = command_surface::Deadline::None;
-                answer = answer.with_next("complete without a deadline", lifted);
+            Ok(false)
+        };
+        // Even a broken stdout pipe is a local failure and cannot be retried.
+        let result = match run(&mut |frame| consume(frame).map_err(invalid)) {
+            Ok(Some(mut answer)) => {
+                if delivery.reconnect()
+                    && answer
+                        .failure()
+                        .is_some_and(|failure| failure.is(polylogue_model::Code::NotRunning))
+                {
+                    return Err(Stop::Refused(Box::new(answer)));
+                }
+                if let Transfer::Reading { sink: pending, .. } = transfer {
+                    if answer.is_error() {
+                        if let Sink::Directory(bundle) = pending {
+                            answer
+                                .envelope
+                                .notes
+                                .push(bundle.error("bundle incomplete").to_string());
+                        }
+                    } else {
+                        return Err("line ended inside a read".into());
+                    }
+                }
+                // Only the complete event publishes a file. A refusal may
+                // still carry earlier receipts and the remaining step reports.
+                let published = transfer.published();
+                *transfer = Transfer::Ready;
+                reports(
+                    client,
+                    delivery,
+                    state,
+                    json_output,
+                    answer,
+                    crate::protocol::stream::ANSWER_EVENT,
+                    published,
+                )
+                .map_err(|error| error.to_string())?;
+                let exit = state.exit_code();
+                return Ok(match (exit, self.code) {
+                    (0 | 1, Some(5)) => 5,
+                    (0, Some(1)) if delivery.rows.steps.len() == 1 => 1,
+                    _ => exit,
+                });
             }
-            if let Some(Sink::Directory(bundle)) = sink.as_mut() {
-                answer
-                    .envelope
-                    .notes
-                    .push(bundle.error("read deadline exceeded").to_string());
+            Ok(None) => return Err("the read stream stopped before validated completion".into()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                // The daemon did not say what it ran. A line that selects by a
+                // query (or a verb's usual rows) may rank its rows, and is not
+                // offered again without a deadline; references and commands are.
+                let failure = crate::protocol::store_failure(
+                    &polylogue_store::StoreError::ReadDeadlineExceeded,
+                );
+                let one_session = delivery
+                    .rows
+                    .selection
+                    .as_deref()
+                    .is_some_and(crate::daemon::execution::names_session)
+                    || matches!(delivery.rows.references.as_slice(), [name] if crate::daemon::execution::names_session(name));
+                let hint = crate::daemon::execution::timeout_hint(!delivery.may_rank, one_session);
+                let mut answer = command_surface::Answer::error(failure.with_hint(hint));
+                if !delivery.may_rank {
+                    let mut lifted = delivery.request.clone();
+                    lifted.deadline = command_surface::Deadline::None;
+                    answer = answer.with_next("complete without a deadline", lifted);
+                }
+                if let Some(bundle) = transfer.directory() {
+                    answer
+                        .envelope
+                        .notes
+                        .push(bundle.error("read deadline exceeded").to_string());
+                }
+                Stop::Refused(Box::new(answer))
             }
-            Stop::Refused(Box::new(answer))
-        }
-        Err(error) if delivery.reconnect() && super::run_line::lost_connection(&error) => {
-            Stop::Refused(Box::new(command_surface::Answer::error(
-                crate::protocol::failure(polylogue_model::Code::NotRunning, error.to_string()),
-            )))
-        }
-        Err(error) => Stop::Local(match sink.as_mut() {
-            Some(Sink::Directory(bundle)) => bundle.error(error.to_string()).to_string(),
-            _ => error.to_string(),
-        }),
-    };
-    Err(result)
+            Err(error) if delivery.reconnect() && super::run_line::lost_connection(&error) => {
+                Stop::Refused(Box::new(command_surface::Answer::error(
+                    crate::protocol::failure(polylogue_model::Code::NotRunning, error.to_string()),
+                )))
+            }
+            Err(error) => Stop::Local(match transfer.directory() {
+                Some(bundle) => bundle.error(error.to_string()).to_string(),
+                _ => error.to_string(),
+            }),
+        };
+        Err(result)
+    }
 }
 
 fn json_event(stdout: &mut dyn Write, event: &str, data: &impl serde::Serialize) -> io::Result<()> {
-    json_event_with_citations(stdout, event, data, &[])
+    emit(stdout, &event_line(event, data, &[]))
 }
 
-fn json_event_with_citations(
-    stdout: &mut dyn Write,
+fn event_line(
     event: &str,
     data: &impl serde::Serialize,
     citations: &[polylogue_render::Quotation<'_>],
-) -> io::Result<()> {
+) -> String {
     #[derive(serde::Serialize)]
     struct Event<'a, T> {
         event: &'a str,
@@ -707,11 +798,10 @@ fn json_event_with_citations(
         data,
         citations,
     };
-    writeln!(
-        stdout,
-        "{}",
-        polylogue_render::terminal::json(&frame, false)
-    )?;
+    polylogue_render::terminal::json(&frame, false)
+}
+fn emit(stdout: &mut dyn Write, line: &str) -> io::Result<()> {
+    writeln!(stdout, "{line}")?;
     stdout.flush()
 }
 
@@ -724,9 +814,10 @@ fn reports(
     json_output: &mut dyn Write,
     answer: command_surface::Answer<serde_json::Value>,
     event: &str,
+    published: bool,
 ) -> io::Result<()> {
     use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
-    if event == "steps" && answer.is_error() {
+    if event == "steps" && (answer.is_error() || answer.value().is_none()) {
         return Err(invalid("a steps event must contain completed reports"));
     }
     if answer.value().is_none() {
@@ -742,6 +833,21 @@ fn reports(
     let LineAnswer::Steps(steps) = &line else {
         return Err(invalid("expected step reports"));
     };
+    if event == "steps" && steps.steps.is_empty() {
+        return Err(invalid("empty step receipt"));
+    }
+    if published
+        && !answer.is_error()
+        && !matches!(
+            steps.steps.first().map(|step| &step.outcome),
+            Some(StepOutcome::Done {
+                reply: StepAnswer::Streamed(_),
+                ..
+            })
+        )
+    {
+        return Err(invalid("missing receipt for the published read"));
+    }
     if event == crate::protocol::stream::ANSWER_EVENT
         && !answer.is_error()
         && let Some(spool) = state.spool.as_mut()

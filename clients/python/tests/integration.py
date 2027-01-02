@@ -170,6 +170,32 @@ class ClientTests(unittest.TestCase):
         status = self.direct.call("status", "--request", "{}")
         self.assertIn("version", status.data["value"])
 
+    def test_read_page_is_not_an_event_stream(self):
+        words = ("--", PYTHON_SESSION, "read", "--last", "1")
+        page = self.checked(lambda: self.client.call(*words))
+        self.assertEqual(text_items(read_page(page)["document"]["items"]), [PYTHON_TEXT])
+        with self.assertRaisesRegex(RuntimeError, r"client\.call.*client\.read.*read --to"):
+            next(self.client.stream(*words))
+        self.assertEqual(json.loads(self.capture.read_bytes())["outcome"], "ok")
+
+        with self.assertRaises(Refused) as refused:
+            next(self.client.stream("--", "session:claude-code:missing", "read"))
+        self.assertEqual(refused.exception.kind, "not_found")
+        self.assertEqual(refused.exception.answer.json(), json.loads(self.capture.read_bytes()))
+
+    def test_read_to_stream_reports_the_written_file_before_the_final_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reading.json"
+            events = list(self.direct.stream(
+                "--", PYTHON_SESSION, "read", "--to", str(path), "--format", "json"))
+            self.assertEqual(text_items(json.loads(path.read_bytes())["items"]), [PYTHON_TEXT])
+            names = [event["event"] for event in events]
+            self.assertEqual([name for name in names if name != "record" and name != "steps"],
+                             ["begin", "complete", "written", "answer"])
+            self.assertIn("record", names)
+            self.assertEqual(events[names.index("written")]["data"]["value"]["written"], str(path))
+            self.assertEqual(events[-1]["data"]["outcome"], "ok")
+
     def test_ready_stream_finishes_once(self):
         request = {"operation": "rows", "request_id": "stream-ready",
                    "arguments": {"selection": PYTHON_SESSION,
@@ -199,6 +225,12 @@ class ClientTests(unittest.TestCase):
                 fake.write_text("#!/usr/bin/env python3\n" + "".join(
                     f"print({json.dumps(line)!r})\n" for line in lines) + f"raise SystemExit({code})\n")
                 fake.chmod(0o700)
+            reply(prefix, code=0)
+            with self.assertRaisesRegex(RuntimeError, "before its final answer"):
+                list(client.stream())
+            reply(prefix, preview, code=0)
+            with self.assertRaisesRegex(RuntimeError, "unframed answer"):
+                list(client.stream())
             reply(partial, code=2)
             with self.assertRaises(Refused) as caught:
                 client.follow_read({"operation": "rows"})

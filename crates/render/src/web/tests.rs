@@ -111,6 +111,9 @@ fn typed_page_shares_the_frame_and_says_what_is_missing() {
     assert!(output.contains("3 texts are not in the search index yet"));
     assert!(output.contains("polylogue --corpus CHOOSE read --request"));
     assert!(output.contains("Read view"));
+    for target in ["saved", "results", "annotations", "pages"] {
+        assert!(output.contains(&format!("href=\"/search?q={target}\"")));
+    }
 }
 #[test]
 fn a_page_over_current_data_shows_no_notice() {

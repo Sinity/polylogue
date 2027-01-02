@@ -2745,11 +2745,19 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         cache.lock().unwrap().publish(pk, next.end.unwrap(), 4);
         w.events
             .push(event("claude-code:s", "item_time", 35_000, None));
+        // Keep a surviving row past the completion so its withdrawal
+        // actually visits the cache rather than reading an empty suffix.
+        w.events.push(event("claude-code:s", "later", 45_000, None));
         w.write_from("late", Session::new(sid("s"), SessionKind::Main), vec![]);
         let (late, kept) =
             crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(4), None).unwrap());
-        let (whole, rebuilt) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &from, None, None).unwrap());
+        // An independent reference must not replace the very candidate
+        // whose published clocks the next change needs to invalidate.
+        let cold = OrderedSummaryDriver {
+            conn: &db,
+            end_states: None,
+        };
+        let (whole, rebuilt) = crate::fixture::steps(&db, |_| cold.session(pk, &from).unwrap());
         assert!(late.output.whole_intervals.is_some());
         assert_eq!(late.output.previous_span, next.output.span);
         assert!(whole.output.previous_span.is_none());
@@ -2774,12 +2782,33 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             .unwrap();
         let withdrawal = driver.resume(pk, &dropped, Some(5), None).unwrap();
         assert!(withdrawal.output.whole_intervals.is_some());
-        let oracle = driver.resume(pk, &dropped, None, None).unwrap();
+        assert_eq!(withdrawal.output.previous_span, late.output.span);
+        let oracle = cold.session(pk, &Key::start()).unwrap();
         assert_eq!(
             withdrawal.output.whole_intervals,
             oracle.output.whole_intervals
         );
         assert_eq!(withdrawal.output.span, oracle.output.span);
+        // Reject that candidate. An unchanged input prefix can survive
+        // rejection, but no output of the rejected write is published.
+        cache
+            .lock()
+            .unwrap()
+            .retry(pk, withdrawal.end.unwrap(), 5, 0, false);
+        let retry = driver.resume(pk, &dropped, Some(5), None).unwrap();
+        assert!(retry.output.previous_span.is_none());
+        assert_eq!(retry.output.whole_intervals, oracle.output.whole_intervals);
+        assert_eq!(retry.output.span, oracle.output.span);
+        // Eviction before acknowledgment cannot resurrect the candidate.
+        *cache.lock().unwrap() = Default::default();
+        cache.lock().unwrap().publish(pk, retry.end.unwrap(), 6);
+        let evicted = driver.resume(pk, &dropped, Some(6), None).unwrap();
+        assert!(evicted.output.previous_span.is_none());
+        assert_eq!(
+            evicted.output.whole_intervals,
+            oracle.output.whole_intervals
+        );
+        assert_eq!(evicted.output.span, oracle.output.span);
     }
 }
 

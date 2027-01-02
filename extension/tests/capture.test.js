@@ -704,7 +704,7 @@ describe("the background worker's own messages", () => {
     expect((await extension.pageState(tab)).panel).toBe(true);
   });
 
-  it("shows the running import jobs, the last three ended ones and the actions awaiting approval", async () => {
+  it("keeps all jobs in host order and the actions awaiting approval", async () => {
     const jobs = [
       { id: "e4", state: "finished" }, { id: "e3", state: "cancelled" }, { id: "e2", state: "finished" },
       { id: "r1", state: "running" }, { id: "e1", state: "finished" },
@@ -715,9 +715,35 @@ describe("the background worker's own messages", () => {
     };
     const { extension } = worker({ "rows": ({ selection }) => ({ json: { reply: { rows: rows[selection] } } }) });
     const shown = await extension.popup(null);
-    expect(shown.importJob.map((job) => job.id)).toEqual(["r1", "e4", "e3", "e2"]);
-    expect(shown.approvals).toEqual([{ id: "a1", state: "awaiting_approval" }, { id: "a3", state: "blocked" }]);
+    expect(shown.lists.import_job.rows).toEqual(jobs);
+    expect(shown.lists.approvals.rows).toEqual([{ id: "a1", state: "awaiting_approval" }, { id: "a3", state: "blocked" }]);
     expect(shown.version).toBe("9.9.9");
+  });
+
+  it("keeps partial rows and follows just the selected list with its opaque cursor", async () => {
+    const selection = "deliveries where chat_state:(awaiting_approval|blocked)";
+    const calls = [];
+    const { extension } = worker({ rows: (args, { cursor }) => {
+      calls.push([args.selection, cursor]);
+      if (args.selection !== selection) return { answer: { outcome: "empty", value: { reply: { rows: [] } } } };
+      if (cursor) return { json: { reply: { rows: [{ id: "b", chat: { state: "blocked" } }] } } };
+      return { answer: { outcome: "degraded", missing: ["One source is offline"], value: { reply: {
+        rows: [{ id: "a", chat: { state: "awaiting_approval" } }], incomplete: ["One source is offline", "Index opening"], next: "opaque/+",
+      } } } };
+    } });
+    const { lists } = await extension.popup(null);
+    expect(lists.approvals).toMatchObject({ rows: [{ id: "a", state: "awaiting_approval" }],
+      partial: true, reasons: ["One source is offline", "Index opening"], next: "opaque/+" });
+    expect(lists.import_job).toMatchObject({ rows: [], error: null, partial: false });
+    expect(calls).toHaveLength(3);
+    const more = extension.popupHandlers["polylogue.list"];
+    expect(await more({ id: "approvals", cursor: lists.approvals.next })).toMatchObject({
+      rows: [{ id: "b", state: "blocked" }], next: null, partial: false,
+    });
+    expect(await more({ id: "internal chat answer" })).toMatchObject({ error: "Unknown list." });
+    expect(calls.slice(3)).toEqual([[selection, "opaque/+"]]);
+    expect((await extension.popup(null, ["approvals"])).lists.approvals).toBeUndefined();
+    expect(calls.slice(4).map(([name]) => name)).toEqual(["import_jobs", "deliveries where chat_state:(queued|claimed|drafted|outcome_unknown)"]);
   });
 
   it("says that imports and approvals could not be listed instead of showing none", async () => {
@@ -725,20 +751,20 @@ describe("the background worker's own messages", () => {
       "rows": ({ selection }) => (selection === "import_jobs" ? { status: 503, json: { error: "busy", message: "the index is being built" } }
         : { json: { reply: { rows: [] } } }),
     });
-    expect(await extension.popup(null)).toMatchObject({ importJob: [], importError: "the index is being built", approvals: [], approvalsError: null });
+    expect(await extension.popup(null)).toMatchObject({
+      lists: { import_job: { rows: [], error: "the index is being built" }, approvals: { rows: [], error: null } },
+    });
   });
 
   it("distinguishes an unreadable job or approval list from an empty one", async () => {
     const { extension } = worker({ rows: () => ({ json: { reply: {} } }) });
-    expect(await extension.popup(null)).toMatchObject({
-      importError: "Polylogue returned no list.", approvalsError: "Polylogue returned no list.",
-      actionsError: "Polylogue returned no list.",
-    });
+    const failed = { rows: [], error: "Polylogue returned no list." };
+    expect((await extension.popup(null)).lists).toEqual({ import_job: failed, approvals: failed, actions: failed });
   });
 
   it("keeps the reason when the daemon refuses both jobs and approvals", async () => {
     const { extension } = worker({ rows: () => ({ status: 503, json: { error: "busy", message: "Index opening" } }) });
-    expect(await extension.popup(null)).toMatchObject({ importError: "Index opening", approvalsError: "Index opening" });
+    expect(await extension.popup(null)).toMatchObject({ lists: { import_job: { error: "Index opening" }, approvals: { error: "Index opening" } } });
   });
 
   it("keeps a status refusal with each unavailable list, and recovers on refresh", async () => {
@@ -747,11 +773,11 @@ describe("the background worker's own messages", () => {
     host.operations.set = () => ({ status: 503, json: { error: "busy", message: "Index opening" } });
     expect(await extension.popup(null)).toMatchObject({
       status: { host: "failed", host_reason: "Index opening" },
-      importError: "Index opening", approvalsError: "Index opening", actionsError: "Index opening",
+      lists: { import_job: { error: "Index opening" }, approvals: { error: "Index opening" }, actions: { error: "Index opening" } },
     });
     host.operations.set = setting;
     expect(await extension.popup(null)).toMatchObject({
-      status: { host: "ok" }, importError: null, approvalsError: null, actionsError: null,
+      status: { host: "ok" }, lists: { import_job: { error: null }, approvals: { error: null }, actions: { error: null } },
     });
   });
 
@@ -791,7 +817,7 @@ describe("the background worker's own messages", () => {
   it("takes the popup's requests only from the popup, and a page's only for its own tab", async () => {
     const { chrome, host } = worker();
     const tab = { id: 1, url: "https://chatgpt.com/c/c1" };
-    for (const type of ["polylogue.answer", "polylogue.settings", "polylogue.popup", "polylogue.reader", "polylogue.export-refused"]) {
+    for (const type of ["polylogue.answer", "polylogue.settings", "polylogue.popup", "polylogue.list", "polylogue.reader", "polylogue.export-refused"]) {
       expect(await chrome.runtime.sendMessage({ type, id: "a1", value: "allow" }, { tab, frameId: 0 })).toEqual({ error: "not_allowed" });
     }
     for (const sender of [{ tab, frameId: 3 }, { tab: { id: 2, url: "https://example.test/" }, frameId: 0 }, { tab, frameId: 0, id: "another" }, {}]) {

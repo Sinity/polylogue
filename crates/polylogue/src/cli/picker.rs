@@ -949,8 +949,8 @@ fn draw(
         count
     )];
     for (index, row) in shown.iter().enumerate() {
-        lines.push(format!(
-            "{}{} {} {}  {}  {}",
+        let marker = format!(
+            "{}{} {} ",
             if highlighted == Some(top + index) {
                 "›"
             } else {
@@ -966,14 +966,33 @@ fn draw(
                 " "
             },
             index + 1,
-            safe_line(if row.title.is_empty() {
+        );
+        let label = if row.reference.starts_with("session:") {
+            use polylogue_render::results::conversation::{compact, title};
+            let facts = if row.description.is_empty() {
+                &row.repository
+            } else {
+                &row.description
+            };
+            compact(
+                title(&row.title, &row.first_prompt),
+                facts,
+                width.saturating_sub(marker.chars().count()),
+            )
+        } else {
+            let name = if row.title.is_empty() {
                 &row.reference
             } else {
                 &row.title
-            }),
-            safe_line(&row.repository),
-            safe_line(&row.description)
-        ));
+            };
+            format!(
+                "{}  {}  {}",
+                safe_line(name),
+                safe_line(&row.repository),
+                safe_line(&row.description)
+            )
+        };
+        lines.push(format!("{marker}{label}"));
     }
     while lines.len() < row_lines + 1 {
         lines.push(String::new());

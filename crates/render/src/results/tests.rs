@@ -53,7 +53,7 @@ fn html_escapes_and_marks() {
     assert_eq!(
         html(&a, false),
         "<ol class=\"hits\">\n\
-         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">claude-code:a</span> · <span title=\"cost\">$1.50</span></span></div><p class=\"passage\"><a href=\"/m/test%3Am?around=3\">let's use <mark>chrono</mark>, not time</a></p></li>\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">claude-code:a</span> · <span title=\"cost\">$1.50</span></span></div><p class=\"passage\"><a href=\"/m/test%3Am?around=3#focus=message%3Atest%3Am\">let's use <mark>chrono</mark>, not time</a></p></li>\n\
          <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">&lt;b&gt;</span></span></div></li>\n\
          </ol>\n\
          <p class=\"meta\">2 of 3 rows</p>\n\
@@ -65,11 +65,8 @@ fn html_escapes_and_marks() {
 }
 
 /// A session found by its text is headed by its title, linked to its page.
-/// Its facts are one time to the minute, its reference, then its other
-/// columns, a column asked for beside the defaults among them; a missing
-/// value is left out, and so is what the reference, the order of the list
-/// or the session's page already says (origin, rank, last activity, that
-/// it is a main session).
+/// Activity, project and provider precede the matching passage. Exact
+/// identity, source directory, start time and score remain in details.
 #[test]
 fn a_session_hit_is_headed_by_its_linked_title() {
     let data = json!({
@@ -96,12 +93,28 @@ fn a_session_hit_is_headed_by_its_linked_title() {
         }],
         "count": 1,
     });
-    assert_eq!(
-        html(&data, true),
-        "<ol class=\"hits\">\n\
-         <li class=\"hit\" tabindex=\"-1\" data-row data-reference=\"session:claude-code:s1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18 messages</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
-         </ol>\n"
+    let page = html(&data, true);
+    assert!(
+        page.contains(r#"class="hit-title" href="/s/claude-code%3As1">Date &lt;parsing&gt;</a>"#),
+        "{page}"
     );
+    assert!(page.contains(r#"<a href="/m/claude-code%3Am1?around=3#focus=message%3Aclaude-code%3Am1">use <mark>chrono</mark></a>"#),"{page}");
+    let (main, details) = page.split_once("<details").unwrap();
+    assert!(
+        main.contains("2026-10-02 11:15")
+            && main.contains("morrow · claude-code")
+            && main.contains("18 messages"),
+        "{main}"
+    );
+    assert!(!main.contains("-1.25") && !main.contains("/home/op"));
+    for field in [
+        "session:claude-code:s1",
+        "-1.25",
+        "/home/op/morrow",
+        "2026-10-02T10:00:00+02:00",
+    ] {
+        assert!(details.contains(field), "{details}");
+    }
     assert_eq!(summary(&data), "1 session");
 }
 
@@ -377,14 +390,14 @@ fn html_links_a_hit_to_its_message_and_names_the_session_it_is_in() {
     let list = html(&data, false);
     assert!(
         list.contains(
-            "<p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p>"
+            "<p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3#focus=message%3Aclaude-code%3Am1\">use <mark>chrono</mark></a></p>"
         ),
         "{list}"
     );
     // A hit in a session the row folds in says where it is.
     assert!(
         list.contains(concat!(
-            "<p class=\"passage\"><a href=\"/m/claude-code%3Am2?around=3\">survey crates</a> ",
+            "<p class=\"passage\"><a href=\"/m/claude-code%3Am2?around=3#focus=message%3Aclaude-code%3Am2\">survey crates</a> ",
             "<span class=\"hit-session\">↳ in <a href=\"/s/claude-code%3Achild\">session:claude-code:child</a></span></p>"
         )),
         "{list}"
@@ -419,7 +432,11 @@ fn a_projected_reference_is_a_cell_not_a_row_target() {
         "{hit}"
     );
     assert!(hit.contains(r#"href="/s/test%3Aprojected">test:projected</a>"#));
-    assert!(hit.contains(r#"href="/m/test%3Asource?around=3">excerpt</a>"#));
+    assert!(
+        hit.contains(
+            r#"href="/m/test%3Asource?around=3#focus=message%3Atest%3Asource">excerpt</a>"#
+        )
+    );
     data["references"] = Value::Null;
     data["hits"] = Value::Null;
     let displayed = html(&data, false);
@@ -507,4 +524,74 @@ fn both_table_modes_and_colored_wraps_keep_graphemes_whole() {
     let wrapped = String::from_utf8(out).unwrap();
     assert!(wrapped.contains("\\\n👩‍💻e\u{301}"));
     assert_eq!(wrapped.replace("\\\n", ""), format!("{field}\n"));
+}
+
+#[test]
+fn conversation_summaries_keep_the_original_target_and_wrap_narrow_rows() {
+    let columns = [
+        "id",
+        "origin",
+        "kind",
+        "title",
+        "started",
+        "last_active",
+        "cwd",
+        "repo",
+        "rank",
+    ]
+    .map(|name| json!({"name":name,"kind":"text"}));
+    let data = json!({
+        "unit":"sessions","count":1,"columns":columns,
+        "references":["session:codex:abc"],
+        "hits":{"0":"block:codex:message#2"},
+        "rows":[{"id":"codex:abc","origin":"codex","title":"  ","first_prompt":"Read the calendar",
+            "last_active":"2026-10-07T08:03:00Z","started":"2024-01-01T00:00:00Z",
+            "repo":"morrow","rank":-19.33,
+            "snippet":{"text":"A calendar entry for Wednesday repeated across many narrow columns of the original evidence.","marks":[[2,10]]}}]
+    });
+    for width in [40, 80, 120] {
+        let mut out = vec![];
+        ordered_listing(&data, false, Some(width), &[6], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("@7  Read the calendar") && text.contains("2026-10-07"),
+            "{text}"
+        );
+        assert!(
+            text.lines().all(|line| display_width(line) <= width),
+            "{text}"
+        );
+        assert!(
+            !text.contains("-19.33") && text.contains("evidence."),
+            "{text}"
+        );
+        if width >= 80 {
+            assert!(text.contains("morrow · codex"), "{text}");
+        }
+    }
+    let mut pipe = vec![];
+    listing(&data, false, None, &mut pipe).unwrap();
+    let pipe = String::from_utf8(pipe).unwrap();
+    assert!(
+        pipe.starts_with("session:codex:abc  Read the calendar"),
+        "{pipe}"
+    );
+    let page = html(&data, true);
+    assert!(
+        page.contains("around=3#focus=block%3Acodex%3Amessage%232"),
+        "{page}"
+    );
+    let mut recent = data;
+    recent["rows"][0].as_object_mut().unwrap().remove("snippet");
+    let page = html(&recent, true);
+    assert!(
+        page.contains("data-row") && page.contains("2026-10-07 08:03") && !page.contains("<table"),
+        "{page}"
+    );
+    recent["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"extra","kind":"text"}));
+    assert!(html(&recent, true).contains("<table"));
+    assert_eq!(cell(&json!([1])), "[1 row]");
 }

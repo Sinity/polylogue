@@ -47,6 +47,14 @@ without a second UI framework.
   polylogue_read {"arguments": {"selection": "repo:sinex since:7d", "steps": [{"verb": "read", "view": "dialogue"}]}}
   ```
 
+**Saved work** links to saved searches (run the question again), snapshots
+(the membership kept at a particular run), notes, and Pages. Open a message
+from a hit and expand **Add note** to get a command bound to that message.
+After choosing the archive, run it, type the note and press Ctrl-D on a new
+line. Open the note from the message or **Notes** for its revision history
+and the command to withdraw that exact revision. These controls show local
+commands. Opening them never writes to the archive.
+
 A copied CLI command includes `--corpus CHOOSE`. Replace that pair with
 `--corpus NAME` or `--archive PATH` for the archive you are viewing. The
 placeholder is an invalid corpus name so an unchanged paste stops before

@@ -169,6 +169,9 @@ pub struct PreparedQuery<'read, 'pool> {
     /// Whether the first page is empty: each condition is tried alone for
     /// the one that emptied it.
     empty: bool,
+    /// An empty live queue is a useful answer in itself. Keep the
+    /// structured evidence without proposing removal of its sole condition.
+    quiet_live_queue: bool,
     similarity: Option<std::sync::Arc<polylogue_store::vectors::Similarity>>,
 }
 impl PreparedQuery<'_, '_> {
@@ -196,7 +199,12 @@ impl PreparedQuery<'_, '_> {
                 explain_counts(self.reader, explanations, &mut self.answer)?;
             }
             if self.empty {
-                name_emptying(self.reader, explanations, &mut self.answer)?;
+                name_emptying(
+                    self.reader,
+                    explanations,
+                    &mut self.answer,
+                    self.quiet_live_queue,
+                )?;
             }
             Ok(())
         })
@@ -305,18 +313,21 @@ fn name_emptying(
     reader: &Reader<'_>,
     explanations: &Explanations,
     answer: &mut QueryAnswer,
+    quiet_live_queue: bool,
 ) -> Result<(), Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("emptying conditions");
     let emptied_by = polylogue_store::query::execute::relaxations(reader, explanations)?;
-    for relaxation in &emptied_by {
-        let mut note = format!(
-            "{} emptied the answer: without it {} rows match",
-            relaxation.clause, relaxation.matches
-        );
-        if let Some(nearest) = &relaxation.nearest {
-            note.push_str(&format!("; the nearest bound that matches is {nearest}"));
+    if !quiet_live_queue {
+        for relaxation in &emptied_by {
+            let mut note = format!(
+                "{} emptied the answer: without it {} rows match",
+                relaxation.clause, relaxation.matches
+            );
+            if let Some(nearest) = &relaxation.nearest {
+                note.push_str(&format!("; the nearest bound that matches is {nearest}"));
+            }
+            answer.note(note);
         }
-        answer.note(note);
     }
     if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
         rows.emptied_by = emptied_by;
@@ -684,7 +695,23 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         } else {
             Some(program)
         };
+        // The shipped binding uses the query object's own revision.
+        // Authored overrides carry the annotation's revision instead.
+        let quiet_live_queue = empty
+            && !why
+            && call
+                .and_then(|call| call.invocation.accepted_request())
+                .is_some_and(|request| request.format == command_surface::Format::Text)
+            && plan.saved_source().is_some_and(|name| {
+                matches!(name, "waiting" | "running")
+                    && plan.definitions().iter().any(|definition| {
+                        definition.name == name
+                            && definition.revision == definition.query_id.to_string()
+                            && definition.root == definition.revision
+                    })
+            });
         finish(PreparedQuery {
+            quiet_live_queue,
             reader,
             answer,
             query_id,
