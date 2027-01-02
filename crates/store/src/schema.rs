@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 
 pub mod archive_file;
+pub(crate) mod bundles;
 pub mod groups;
 
 pub use groups::{
@@ -46,6 +47,8 @@ pub const INPUTS: ArchiveFile = ArchiveFile {
     steps: &[
         include_str!("schema/inputs/0001.sql"),
         include_str!("schema/inputs/0002-entries.sql"),
+        include_str!("schema/inputs/0003-long-extents.sql"),
+        include_str!("schema/inputs/0004-bundle-manifest.sql"),
     ],
 };
 /// "PLau".

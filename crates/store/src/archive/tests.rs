@@ -2,36 +2,6 @@ use super::*;
 use crate::source::ArchiveSchema;
 
 #[test]
-fn an_unindexed_archive_reopens_without_a_new_evidence_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("home");
-    let path = crate::paths::HomePaths::of(&root).inputs_db();
-    drop(Archive::open_or_create(&root).unwrap());
-    let state = |conn: &Connection| {
-        (
-            crate::meta_get(conn, "commit_number").unwrap().unwrap(),
-            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-                .unwrap(),
-        )
-    };
-    let conn = Connection::open(&path).unwrap();
-    let before = state(&conn);
-    conn.execute_batch("DROP INDEX extent_long_end").unwrap();
-    drop(conn);
-    let mut steps = Vec::new();
-    drop(
-        Archive::open_with_catalog(&root, polylogue_model::Catalog::builtin_shared(), |step| {
-            steps.push(step)
-        })
-        .unwrap(),
-    );
-    assert!(steps.contains(&"indexing long extents"));
-    let conn = Connection::open(&path).unwrap();
-    assert_eq!(state(&conn), before);
-    conn.execute_batch("DROP INDEX extent_long_end").unwrap();
-}
-
-#[test]
 fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
@@ -43,7 +13,6 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
             })
             .unwrap();
     }
-    assert!(steps.contains(&"indexing long extents"));
     let first_index = [
         "opening and checking the installed index reader",
         "creating an empty index",
@@ -63,7 +32,6 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
             steps.push(step)
         })
         .unwrap();
-    assert!(!steps.contains(&"indexing long extents"));
     let installed = [
         "opening and checking the installed search files",
         "opening the installed index writer",

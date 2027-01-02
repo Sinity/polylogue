@@ -694,3 +694,128 @@ fn later_packs_can_require_a_different_revision_of_an_ordinary_input() {
     assert!(verified.problems.is_empty(), "{:?}", verified.problems);
     assert_eq!(verified.recovery.unwrap().originals, 2);
 }
+
+#[test]
+fn an_upgraded_annotation_bundle_keeps_its_original_across_a_pack() {
+    use crate::fixture::changes::PreparedBatch;
+    use serde_json::json;
+    let identity = "ab".repeat(32);
+    let header = json!({"record":"manifest","data":{
+        "format":"polylogue-bundle","version":2,
+        "query":format!("query:{identity}"),"query_text":"annotations where kind:note",
+        "ran_at":"2026-01-02T03:04:05.678Z",
+        "read_position":{"index_instance":"archive","index":1,"inputs":2,"authored":3,"queries":4},
+        "counts":{"sessions":0,"messages":0,"documents":0,"events":0,"links":0,
+            "authored":0,"runs":0,"annotations":1,"alternates":0,"alternate_parts":0,
+            "text_fragments":0,"blobs":0},
+        "flags":{"format":"jsonl","with_blobs":false,"read":{}},
+        "enabled_alternates":[],"author":"operator"
+    }});
+    let note = json!({"record":"annotation","data":{"ref":"annotation:n@n","annotation":{
+        "id":"n","root":"n","kind":"note","key":null,"value":"Original note",
+        "author":"operator","via":"import","machine":"archive",
+        "created_at":"2025-01-02T03:04:05.678Z","valid_until":null,
+        "links":[{"role":"about","reference":"session:codex:example","seen_hash":null}]
+    }}});
+    let bytes = format!("{header}\n{note}\n");
+    let w = WriterArchive::new();
+    let file = w.archive.prepare_bytes(bytes.as_bytes()).unwrap();
+    let input = file.hash().to_string();
+    let batch = PreparedBatch::new(
+        crate::Batch {
+            input: crate::InputKey {
+                id: input.clone(),
+                format: "polylogue-bundle".into(),
+                route: polylogue_model::Route::Export,
+            },
+            change: crate::Change::First,
+            observation: Some(crate::fixture::writer::seen("test", "/bundle.jsonl", 1)),
+            length: bytes.len() as u64,
+            parse: Vec::new(),
+            release: Default::default(),
+        },
+        vec![file],
+    );
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let path = w.archive.paths().inputs_db();
+    let chain: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT number FROM chain", [], |r| r.get(0))
+        .unwrap();
+    let w = w.reopen_after(|_| {
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE chain DROP COLUMN bundle_manifest; PRAGMA user_version=2;")
+            .unwrap();
+        let id = crate::index::file::ArchiveId(
+            crate::meta_get(&Connection::open(&path).unwrap(), "archive_id")
+                .unwrap()
+                .unwrap(),
+        );
+        let before =
+            crate::schema::archive_file::inspect(&path, &crate::schema::INPUTS, true, &id).unwrap();
+        crate::fault::arm("archive.step", "inputs", crate::fault::Action::Fail, 1, 1);
+        assert!(before.finish(&id).is_err());
+        crate::fault::clear();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    });
+    let check = |archive: &WriterArchive| {
+        let blobs = archive.archive.blobs().unwrap();
+        let original = archive
+            .archive
+            .stored_chain(&input, chain, bytes.len() as u64)
+            .unwrap();
+        assert_eq!(
+            original.read_range(&blobs, 0, original.length).unwrap(),
+            bytes.as_bytes()
+        );
+        let converted = blobs.bundle_manifest(&input, chain).unwrap().unwrap();
+        let manifest = polylogue_sources::polylogue_bundle::manifest(converted.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.selector, "annotations where kind:note");
+        assert_eq!(manifest.counts.annotations, 1);
+        use polylogue_sources::export::{ExportParser as _, ItemOrder};
+        let mut scanned = Vec::new();
+        let mut source = std::io::Cursor::new(bytes.as_bytes());
+        polylogue_sources::polylogue_bundle::with_manifest(converted.clone())
+            .scan(
+                &input,
+                &mut source,
+                &mut |range, _: ItemOrder<'_>, raw: &[u8]| {
+                    scanned.push((range, raw.to_vec()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let start = header.to_string().len() as u64;
+        assert_eq!(
+            scanned,
+            [
+                (0..start, converted),
+                (
+                    start + 1..bytes.len() as u64 - 1,
+                    note.to_string().into_bytes()
+                )
+            ]
+        );
+    };
+    check(&w);
+    let path = export(&w, "annotations.pack", &[]);
+    let target = WriterArchive::new();
+    import_at(&target, &path).unwrap();
+    check(&target);
+    assert_eq!(evidence(&target), evidence(&w));
+    import_at(&target, &path).unwrap();
+    check(&target);
+}

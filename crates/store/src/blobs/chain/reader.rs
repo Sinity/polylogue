@@ -70,6 +70,19 @@ impl Cursor {
         extents: Option<&ExtentList>,
         store: &Blobs,
     ) -> Result<usize> {
+        self.read_with(out, store, |position, end| {
+            extents
+                .or_stored("stored byte range missing")?
+                .select(position, end)
+        })
+    }
+
+    fn read_with(
+        &mut self,
+        out: &mut [u8],
+        store: &Blobs,
+        select: impl FnOnce(u64, u64) -> Result<extents::Extent>,
+    ) -> Result<usize> {
         // A read under a request or a stop request returns at least every
         // 64 KiB to check it.
         let observed = crate::read::limit::ReadLimit::current().is_some()
@@ -79,9 +92,7 @@ impl Cursor {
             return Ok(0);
         }
         if self.left == 0 {
-            let extent = extents
-                .or_stored("stored byte range missing")?
-                .select(self.position, self.end)?;
+            let extent = select(self.position, self.end)?;
             let mut reader =
                 store.read_plain_extent(extent.storage, &extent.hash, extent.size, || Ok(()))?;
             reader.seek(SeekFrom::Start(
@@ -106,5 +117,54 @@ impl Cursor {
         self.left -= count as u64;
         self.position += count as u64;
         Ok(count)
+    }
+}
+
+/// Sequential access to a whole chain inside the transaction establishing
+/// its mapping. A separate read snapshot cannot see those rows yet.
+pub(crate) struct TransactionChain<'a> {
+    rows: rusqlite::Rows<'a>,
+    blobs: &'a Blobs,
+    cursor: Cursor,
+}
+
+impl<'a> TransactionChain<'a> {
+    pub(crate) fn new(rows: rusqlite::Rows<'a>, blobs: &'a Blobs, length: u64) -> Self {
+        Self {
+            rows,
+            blobs,
+            cursor: Cursor::range(0, length),
+        }
+    }
+}
+
+impl Read for TransactionChain<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.cursor
+            .read_with(buf, self.blobs, |position, end| {
+                let row = self.rows.next()?.or_stored("missing stored extent")?;
+                let offset = row.get(0)?;
+                let length = row.get(1)?;
+                let blob_offset: u64 = row.get(3)?;
+                let size = row.get(4)?;
+                if offset != position
+                    || length == 0
+                    || length > end - position
+                    || blob_offset
+                        .checked_add(length)
+                        .is_none_or(|stop| stop > size)
+                {
+                    return Err(StoreError::stored_data("invalid stored extent bounds"));
+                }
+                Ok(extents::Extent {
+                    offset,
+                    length,
+                    hash: hashed_blobs::Hash(row.get(2)?),
+                    blob_offset,
+                    size,
+                    storage: hashed_blobs::Extent::decode(row.get::<_, Vec<u8>>(5)?.as_slice())?,
+                })
+            })
+            .map_err(std::io::Error::other)
     }
 }

@@ -192,23 +192,6 @@ fn followed(conn: &Connection) -> Result<Option<u64>> {
     Ok(Some(crate::index::file::index_position(conn)?.inputs))
 }
 
-/// A parser upgrade may skip a predecessor only if the totals include
-/// every input. An earlier parse can have committed before its chain.
-pub(crate) fn parser_versions_at(
-    conn: &Connection,
-    inputs: u64,
-) -> Result<Option<std::collections::HashSet<String>>> {
-    if followed(conn)? != Some(inputs) {
-        return Ok(None);
-    }
-    Ok(Some(
-        conn.all(&ChainTotal::ALL, [])?
-            .into_iter()
-            .map(|total| total.parser_version)
-            .collect(),
-    ))
-}
-
 /// The commits whose chains a reader adds to the indexed facts: those
 /// after the index's position. `None` while the totals leave more out than
 /// that: the index is taking in the archive's commits from the newest, or

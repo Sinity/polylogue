@@ -17,6 +17,7 @@ mod chain;
 pub(crate) use chain::declared_rows;
 pub use chain::{CHAIN_CACHE_KIB, ChainExtent, ChainRanges, ChainReader, StoredChain};
 
+pub(crate) use chain::TransactionChain;
 mod segments;
 pub use segments::Blobs;
 pub(crate) use segments::{insert_extent, load_extent, record_committed_end};

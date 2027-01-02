@@ -25,16 +25,6 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("code
 /// Codex file interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("codex-rollout", 14);
-/// Version 14 leaves an unconfirmed delivery header unattributed.
-/// Version 13 takes the sender of a delivered prompt from the completed item
-/// after it, and reads the fields of completed items that show it.
-pub(crate) const ROLLOUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
-    part: ROLLOUT_PART,
-    from: &[12, 13],
-    retry_unreadable: false,
-    prompt: Some(names_delivery),
-    fields: &[(ITEM_COMPLETED, &fields::ITEM_COMPLETED)],
-};
 /// The kind completed items are counted under.
 const ITEM_COMPLETED: &str = "event_msg/item_completed";
 

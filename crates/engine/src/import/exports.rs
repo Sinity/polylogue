@@ -216,7 +216,17 @@ impl ExportScan {
             size: due.stored,
             stored_length: chain.length,
         };
-        Self::begin(&source, || chain.reader(Arc::clone(blobs)), parser)
+        let open = || chain.reader(Arc::clone(blobs));
+        if due.origin.name == polylogue_sources::polylogue_bundle::ORIGIN
+            && let Some(header) = blobs.bundle_manifest(source.id, due.chain)?
+        {
+            return Self::begin(
+                &source,
+                open,
+                &mut polylogue_sources::polylogue_bundle::with_manifest(header),
+            );
+        }
+        Self::begin(&source, open, parser)
     }
 
     /// Scans `source` (opened again by `open` for each rewind) into items

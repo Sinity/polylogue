@@ -22,14 +22,6 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 12);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 3);
-pub(crate) const EXPORT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
-    part: EXPORT_PART,
-    from: &[2],
-    retry_unreadable: true,
-    prompt: None,
-    fields: &[],
-};
-
 use crate::fields::ExpectedType as T;
 pub mod assets;
 pub mod library;

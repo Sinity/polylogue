@@ -27,7 +27,7 @@ pub(crate) fn write(tx: &Connection, input_pk: i64, chain: i64, step: &PreparedP
     Ok(())
 }
 
-pub(crate) fn write_unexpected(
+fn write_unexpected(
     tx: &Connection,
     input_pk: i64,
     chain: i64,
@@ -65,12 +65,7 @@ pub(crate) fn write_unexpected(
 
 /// Most appends hold no field their chain has not held before, and write
 /// nothing.
-pub(crate) fn write_held(
-    tx: &Connection,
-    input_pk: i64,
-    chain: i64,
-    fields: &HeldFields,
-) -> Result<()> {
+fn write_held(tx: &Connection, input_pk: i64, chain: i64, fields: &HeldFields) -> Result<()> {
     let table = fields.table.as_deref().unwrap_or_default();
     let hash = blake3::hash(fields.declaration.as_bytes());
     let hash = &hash.as_bytes()[..16];
@@ -112,66 +107,6 @@ pub(crate) fn write_held(
         held
     ])?;
     Ok(())
-}
-
-/// What a chain's own records of one kind held, one entry for each
-/// declaration they were compared with. Rows of a database dump are left out.
-pub(crate) fn held(
-    conn: &Connection,
-    (input_pk, chain): (i64, i64),
-    kind: &str,
-) -> Result<Vec<HeldFields>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT d.fields, h.held FROM held_field h JOIN field_declaration d ON d.hash = h.declaration
-             WHERE h.input_pk = ?1 AND h.chain = ?2 AND h.record_kind = ?3 AND h.source_table = ''",
-        )?
-        .query_map(params![input_pk, chain, kind], |row| {
-            Ok(HeldFields {
-                record_kind: kind.to_owned(),
-                table: None,
-                declaration: row.get(0)?,
-                held: row.get(1)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// The values of a chain's own records of one kind that their declaration
-/// did not expect or that nothing read.
-pub(crate) fn unexpected(
-    conn: &Connection,
-    (input_pk, chain): (i64, i64),
-    kind: &str,
-) -> Result<Vec<UnexpectedField>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT path, json_type, count, unused, unknown_kinds, unknown_table, expected,
-             dynamic_map, known_kinds, last_end
-         FROM unexpected_field
-         WHERE input_pk = ?1 AND chain = ?2 AND record_kind = ?3 AND source_table = ''",
-    )?;
-    let mut rows = statement.query(params![input_pk, chain, kind])?;
-    let mut fields = Vec::new();
-    while let Some(row) = rows.next()? {
-        let json_type: String = row.get(1)?;
-        fields.push(UnexpectedField {
-            record_kind: kind.to_owned(),
-            table: None,
-            path: row.get(0)?,
-            json_type: polylogue_model::JsonType::from_name(&json_type).ok_or_else(|| {
-                crate::StoreError::stored_data(format!("an unknown JSON type {json_type:?}"))
-            })?,
-            count: row.get(2)?,
-            unused: row.get(3)?,
-            unknown_kinds: row.get(4)?,
-            unknown_table: row.get(5)?,
-            expected: serde_json::from_str(&row.get::<_, String>(6)?)?,
-            dynamic_map: row.get(7)?,
-            known_kinds: serde_json::from_str(&row.get::<_, String>(8)?)?,
-            last_end: Some(row.get(9)?),
-        });
-    }
-    Ok(fields)
 }
 
 #[cfg(test)]

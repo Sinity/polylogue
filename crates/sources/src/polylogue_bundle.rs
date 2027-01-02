@@ -12,6 +12,7 @@ use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::parse::Parse;
+pub use archived::migrate_header;
 use polylogue_model::{
     CopyObservation,
     bundle::{Manifest, Record},
@@ -145,9 +146,14 @@ pub fn recognize(_: &Path, head: &crate::document::Head<'_>) -> bool {
     tag && format
 }
 pub fn open(_: &Path) -> Option<Parse> {
-    Some(Parse::Export(Box::new(Bundle)))
+    Some(Parse::Export(Box::new(Bundle(None))))
 }
-struct Bundle;
+struct Bundle(Option<Vec<u8>>);
+
+/// A normalized manifest belongs to the archive, never to an incoming file.
+pub fn with_manifest(header: Vec<u8>) -> impl ExportParser {
+    Bundle(Some(header))
+}
 fn activity_at(raw: &[u8]) -> Option<i64> {
     // Only the time is read; the rest of the record is skipped.
     #[derive(serde::Deserialize)]
@@ -180,29 +186,11 @@ impl ExportParser for Bundle {
         reader: &mut dyn crate::export::Input,
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
-        // An archive can hold a bundle of annotations written before
-        // selections had types. Its header is read as today's.
-        let mut first = true;
-        let mut archived = None;
-        let decode = |bytes: &[u8]| {
-            use serde::de::Error as _;
-            let decoded = serde_json::from_slice(bytes);
-            if std::mem::take(&mut first) {
-                return decoded.or_else(|error| {
-                    let manifest = archived::convert(bytes).ok_or(error)?;
-                    archived = Some(manifest.counts.annotations);
-                    Ok(Record::Manifest(Box::new(manifest)))
-                });
-            }
-            match decoded {
-                Ok(Record::Annotation(_)) | Err(_) => decoded,
-                Ok(_) if archived.is_some() => Err(serde_json::Error::custom(
-                    "expected only archived annotations",
-                )),
-                Ok(_) => decoded,
-            }
-        };
-        let stats = visit_records(reader, decode, |range, record, raw| {
+        let mut header = self.0.as_deref();
+        let decode = |bytes: &[u8]| serde_json::from_slice(header.take().unwrap_or(bytes));
+        let mut staged = self.0.as_deref();
+        visit_records(reader, decode, |range, record, raw| {
+            let raw = staged.take().unwrap_or(raw);
             let mut order = Vec::new();
             if matches!(record, Record::Manifest(_)) {
                 order.push(0);
@@ -222,11 +210,7 @@ impl ExportParser for Bundle {
                 },
                 raw,
             )
-        })?;
-        if archived.is_some_and(|count| stats.elements - 1 != count) {
-            return Err(ScanError::malformed("archived annotation count mismatch"));
-        }
-        Ok(stats)
+        })
     }
     fn item(
         &mut self,
@@ -234,7 +218,7 @@ impl ExportParser for Bundle {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let record = archived::decode(bytes).map_err(|error| error.to_string())?;
+        let record: Record = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {
