@@ -42,7 +42,7 @@ struct Inputs {
 
 #[derive(PartialEq, Eq)]
 struct Pending {
-    version_only: bool,
+    rows_unchanged: bool,
     uses_start: bool,
 }
 
@@ -141,14 +141,14 @@ impl Cache {
             "SELECT dd.session_pk, {}, EXISTS(
                 SELECT 1 FROM work_span w WHERE w.session_pk=dd.session_pk AND w.basis='start')
              FROM summary_pending dd",
-            session_sql::VERSION_ONLY
+            session_sql::ROWS_UNCHANGED
         ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             pending.insert(
                 row.get(0)?,
                 Pending {
-                    version_only: row.get(1)?,
+                    rows_unchanged: row.get(1)?,
                     uses_start: row.get(2)?,
                 },
             );

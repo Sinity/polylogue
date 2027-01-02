@@ -68,14 +68,16 @@ struct Summary {
 #[derive(Clone, Copy)]
 enum Kind {
     /// Computed with each row by the writer, replayed only on a rule change.
-    Row(fn(&Connection, i64, &mut Output) -> Result<()>),
+    Row,
     /// Computed when explicit ancestry changes or the rule moves.
     Lineage(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// An ordered summary ([`ordered`]), resumed from saved state.
     Ordered,
+    /// Derived entirely from message and call rows. Can run without a checkpoint.
+    Messages(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
-    AfterOrdered(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
+    AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
 }
 
 /// Rule versions stay readable; no summary reads the price catalog (costs
@@ -111,6 +113,11 @@ const ALL: &[Summary] = &[
     triage::SUMMARY,
     tokens::SUMMARY,
 ];
+
+pub(crate) fn from_messages(name: &str) -> bool {
+    ALL.iter()
+        .any(|rule| rule.name == name && matches!(rule.kind, Kind::Messages(_)))
+}
 
 /// The stamp in `summary_state` that says whether the session summary
 /// `name` is current: an ordered summary's is the one they share.
@@ -220,7 +227,7 @@ pub(crate) fn mark(
         // The pending row already carries the first change. No fold can
         // ask for marks after a counter smaller than zero. An edit past
         // the last row still needs a witness to distinguish it from a
-        // version-only refresh (session_sql::VERSION_ONLY).
+        // rule or lineage change (session_sql::ROWS_UNCHANGED).
         if marked == 0 && *from != Key::past_every_row() {
             return Ok(0);
         }
@@ -786,167 +793,76 @@ impl<'a> Pass<'a> {
         stopping: &dyn Fn() -> bool,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
-        let (folds, mut second) = self.begin(read, write, batch.sessions, stopping)?;
-        for fold in folds {
+        let mut output = Vec::new();
+        for fold in Self::normalize(read, write, batch.sessions, stopping)? {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
             finish_fold(
                 fold.run(read, self.end_states.as_deref())?,
                 whole,
-                &mut second,
+                &mut output,
             );
         }
-        write_folds(write, second, batch.claims)
+        write_folds(write, output, batch.claims)
     }
 
-    /// Computes what precedes the sessions' folds and publishes the row
-    /// values the folds read. Returns the folds left, and the writes of
-    /// sessions that are gone.
-    fn begin(
-        &self,
+    /// Only changed command values need a commit before reading the session.
+    /// Keep the same reservation through both snapshots. The write moves the
+    /// dirty key to the start, even if the worker stops before the next read.
+    fn normalize(
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Applied>,
-        sessions: Vec<Prepared>,
+        mut sessions: Vec<Prepared>,
         stopping: &dyn Fn() -> bool,
-    ) -> Result<(Vec<Fold>, Vec<SessionWrite>)> {
-        // A rule change can require publishing new row values before folding.
-        let mut taken = Vec::new();
-        let mut first = Vec::new();
-        // Sessions gone since they were marked: their marks are cleared.
-        let mut second = Vec::new();
-        for Prepared {
-            pk,
-            token: estimated,
-            tools_only,
-            ..
-        } in sessions
-        {
+    ) -> Result<Vec<Prepared>> {
+        let name = tool_calls::COMMAND_NORM.name;
+        let mut updates = Vec::new();
+        for job in &mut sessions {
             if stopping() {
-                return Err(crate::StoreError::WriterGone);
+                return Err(StoreError::WriterGone);
+            }
+            if !job.stamps.contains(&name) {
+                continue;
             }
             let tx = read.unchecked_transaction()?;
-            let open = crate::timing::OpenRead::begin();
-            let snapshot = &tx;
-            let Some((token, pending)) = Token::read(snapshot, pk)? else {
-                continue;
-            };
-            if token != estimated {
-                // A different cut can have grown past its reservation.
+            let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
+            if Token::read(&tx, job.pk)?.map(|(token, _)| token) != Some(job.token) {
                 continue;
             }
-            if token.changed.is_none() {
-                second.push(SessionWrite {
-                    pk,
-                    token,
-                    stamps: Vec::new(),
-                    output: Output::default(),
-                    restart: None,
+            let changed = tool_calls::normalize(&tx, job.pk)?;
+            if !changed.is_empty() {
+                job.stamps.retain(|&stamp| stamp != name);
+                updates.push(SessionWrite {
+                    pk: job.pk,
+                    token: job.token,
+                    stamps: vec![name],
+                    output: Output {
+                        command_norm: changed,
+                        ..Output::default()
+                    },
                     folded: None,
                     transcript: None,
                 });
-                continue;
             }
-            let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            if tools_only {
-                // The charge and the stamps were read under this token.
-                // Lend this work just like a fold, keeping the same claim,
-                // memory reservation and check at publication.
-                taken.push(Fold {
-                    pk,
-                    token,
-                    resume_at: token.summary,
-                    stamps: vec![counts::TOOL_COUNTS.name],
-                    marked: pending.from.clone(),
-                    from: pending.from,
-                    lineage: None,
-                    needs_write: false,
-                    tools_only: true,
-                });
-                continue;
-            }
-            let stored = stored_versions(snapshot, pk)?;
-            // The token guards the rows and the last publication. A stamp
-            // records only a rule version, so an ordinary append changes none.
-            let mut output = Output::default();
-            let mut before = Vec::new();
-            let mut stamps = Vec::new();
-            let mut folds_moved = false;
-            for rule in ALL {
-                let moved = stored.get(rule.name) != self.versions.get(rule.name);
-                match rule.kind {
-                    Kind::Row(compute) | Kind::Lineage(compute) => {
-                        if moved || (pending.lineage && matches!(rule.kind, Kind::Lineage(_))) {
-                            compute(snapshot, pk, &mut output)?;
-                        }
-                        if moved {
-                            before.push(rule.name);
-                        }
-                    }
-                    Kind::Ordered | Kind::AfterOrdered(_) if moved => {
-                        folds_moved |= matches!(rule.kind, Kind::Ordered);
-                        stamps.push(rule.name);
-                    }
-                    _ => {}
-                }
-            }
-            let mut from = pending.from.clone();
-            // Fold rules and command normalization can invalidate checkpoints.
-            if folds_moved || !output.command_norm.is_empty() {
-                from = Key::start();
-            }
-            let restart = (from < pending.from).then(|| from.clone());
-            drop(tx);
-            drop(open);
-            drop(doing);
-            // A version stamp or a lineage row is not an input to the fold.
-            // Publish them with its result when there is no earlier row
-            // write to make.
-            let needs_write = !output.command_norm.is_empty();
-            let lineage = if needs_write {
-                first.push(SessionWrite {
-                    pk,
-                    token,
-                    stamps: before,
-                    output,
-                    restart,
-                    folded: None,
-                    transcript: None,
-                });
-                None
-            } else {
-                stamps.extend(before);
-                output.lineage
-            };
-            taken.push(Fold {
-                pk,
-                token,
-                resume_at: token.summary,
-                stamps,
-                marked: pending.from,
-                from,
-                lineage,
-                needs_write,
-                tools_only: false,
-            });
         }
-        if !first.is_empty() {
+        if !updates.is_empty() {
+            let keys: Vec<_> = updates.iter().map(|u| u.pk).collect();
             let applied = write(Write {
-                sessions: first,
+                sessions: updates,
                 claims: Vec::new(),
                 finish: false,
             })?;
-            let mut accepted = applied.accepted.into_iter();
-            taken.retain_mut(|fold| {
-                if !fold.needs_write {
-                    return true;
+            let mut answers = keys.into_iter().zip(applied.accepted).peekable();
+            sessions.retain_mut(|job| {
+                if let Some((_, accepted)) = answers.next_if(|(pk, _)| *pk == job.pk) {
+                    job.token.summary = applied.commit;
+                    return accepted;
                 }
-                // The fold must see exactly the row value write it follows.
-                fold.token.summary = applied.commit;
-                accepted.next().expect("one answer per write")
+                true
             });
         }
-        Ok((taken, second))
+        Ok(sessions)
     }
 }
 
@@ -965,12 +881,15 @@ enum Allowance {
     Shared(u64),
 }
 
-/// The memory charge and the cut it covers.
+/// One snapshot determines both the work and its reservation. Any change
+/// to the rows, marks or published stamps invalidates the plan.
+#[derive(Clone)]
 struct Prepared {
     pk: i64,
     token: Token,
     kib: u64,
-    tools_only: bool,
+    stamps: Vec<&'static str>,
+    ordered: bool,
 }
 
 impl Prepared {
@@ -994,37 +913,46 @@ impl Prepared {
         let Some((token, pending)) = Token::read(snapshot, pk)? else {
             return Ok(None);
         };
-        // A release adding grouped calls needs only the already shown calls.
-        // A real edit can also start past the last row, but has a summary_mark.
-        // A missing transcript or any other moved stamp needs the usual fold.
-        let tools_only = token.summary.is_some()
-            && token.marked == 0
-            && pending.from == Key::past_every_row()
-            && !pending.lineage
-            && snapshot.exists(
+        let mut stamps = Vec::new();
+        let mut needs_fold = false;
+        if token.changed.is_some() {
+            let stored = stored_versions(snapshot, pk)?;
+            for rule in ALL {
+                if stored.get(rule.name) != versions.get(rule.name) {
+                    stamps.push(rule.name);
+                    needs_fold |= !matches!(rule.kind, Kind::Messages(_) | Kind::Lineage(_));
+                }
+            }
+        }
+        // Only a published transcript with no edits can skip the ordered
+        // read. Use the same evidence as readers, including the witness
+        // left by a real edit past the last row.
+        let ordered = needs_fold
+            || token.summary.is_none()
+            || (!pending.lineage && stamps.is_empty())
+            || !snapshot.exists(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM summary_pending dd JOIN transcript_state t
                     ON t.session_pk=dd.session_pk WHERE dd.session_pk=?1 AND {})",
-                    crate::session_sql::VERSION_ONLY
+                    crate::session_sql::ROWS_UNCHANGED
                 ),
                 [pk],
-            )?
-            && {
-                let stored = stored_versions(snapshot, pk)?;
-                versions.iter().all(|(&name, value)| {
-                    (stored.get(name) != Some(value)) == (name == counts::TOOL_COUNTS.name)
-                })
-            };
+            )?;
         let kib = match allowance {
             Allowance::Whole(kib) => kib,
-            Allowance::Shared(kib) if tools_only => owners::calls_kib(snapshot, pk, kib)?.max(1),
+            Allowance::Shared(kib)
+                if !ordered && !pending.lineage && stamps == [counts::TOOL_COUNTS.name] =>
+            {
+                owners::calls_kib(snapshot, pk, kib)?.max(1)
+            }
             Allowance::Shared(kib) => owners::estimate_kib(snapshot, pk, kib)?,
         };
         Ok(Some(Self {
             pk,
             token,
             kib,
-            tools_only,
+            stamps,
+            ordered,
         }))
     }
 }
@@ -1044,122 +972,101 @@ impl Batch {
     }
 }
 
-/// The cut and derivations to carry into a session fold.
-#[derive(Clone)]
-struct Fold {
-    pk: i64,
-    token: Token,
-    /// The published summary the fold started from, before its own row value changes.
-    resume_at: Option<i64>,
-    stamps: Vec<&'static str>,
-    marked: Key,
-    from: Key,
-    lineage: Option<polylogue_model::read::SessionLineage>,
-    needs_write: bool,
-    tools_only: bool,
-}
-
-impl Fold {
+impl Prepared {
     fn run(
         self,
         read: &Connection,
         end_states: Option<&std::sync::Mutex<ordered::EndStates>>,
     ) -> Result<Option<(SessionWrite, u64)>> {
         let tx = read.unchecked_transaction()?;
-        let open = crate::timing::OpenRead::begin();
+        let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
         let snapshot = &tx;
         let Self {
             pk,
             token,
-            resume_at,
             stamps,
-            marked,
-            from,
-            lineage,
-            tools_only,
+            ordered,
             ..
         } = self;
-        if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
-            // Its rows changed since its row values were read: it stays pending.
+        let Some((current, pending)) = Token::read(snapshot, pk)? else {
+            return Ok(None);
+        };
+        if current != token {
             return Ok(None);
         }
-        if tools_only {
-            let output = Output {
-                counts: Some(counts::refresh_tools(snapshot, pk)?),
-                ..Output::default()
+        let mut result = SessionWrite {
+            pk,
+            token,
+            stamps,
+            output: Output::default(),
+            folded: None,
+            transcript: None,
+        };
+        if token.changed.is_none() {
+            return Ok(Some((result, 0)));
+        }
+        let mut from_start = 0;
+        let mut messages = ordered::MessageChange::Replay;
+        if ordered {
+            let marked = pending.from;
+            let from = if result.stamps.contains(&ordered::NAME) {
+                &Key::start()
+            } else {
+                &marked
             };
-            return Ok(Some((
-                SessionWrite {
-                    pk,
-                    token,
-                    stamps,
-                    output,
-                    restart: None,
-                    folded: None,
-                    transcript: None,
-                },
-                0,
-            )));
+            let id = session_id(snapshot, pk)?;
+            let unpublished =
+                lines::state(snapshot, pk)?.is_none() && !unread_fill::running(snapshot)?;
+            let doing = crate::activity::doing_on("folding session summaries", id.clone());
+            let run = ordered::OrderedSummaryDriver {
+                conn: snapshot,
+                end_states,
+            }
+            .resume(pk, from, token.summary, unpublished.then_some(id.as_str()))?;
+            // These outputs belong to the same summary publication as the
+            // replayed intervals. The worker keeps the session claim through
+            // commit. A changed token rejects the write and neither shortcut
+            // is used to publish stale outputs. A rejection may still use the
+            // upper bound on the unchanged process rows.
+            let replace_processes =
+                !run.processes_intact && live::processes_after(snapshot, pk, &run.after)?;
+            drop(doing);
+            from_start = if run.after.is_start() { run.read } else { 0 };
+            if run.read >= ordered::EVERY {
+                crate::log!(
+                    info,
+                    "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows read",
+                    marked.row(),
+                    from.row(),
+                    run.began,
+                    run.read,
+                    run.rows
+                );
+            }
+            result.folded = Some(Folded {
+                replace_processes,
+                after: run.after,
+                kept: run.kept,
+                end: run.end,
+            });
+            result.transcript = run.transcript;
+            result.output = run.output;
+            messages = run.messages;
         }
-        let id = session_id(snapshot, pk)?;
-        let unpublished = lines::state(snapshot, pk)?.is_none() && !unread_fill::running(snapshot)?;
-        let doing = crate::activity::doing_on("folding session summaries", id.clone());
-        let run = ordered::OrderedSummaryDriver {
-            conn: snapshot,
-            end_states,
-        }
-        .resume(pk, &from, resume_at, unpublished.then_some(id.as_str()))?;
-        // These outputs belong to the same summary publication as the
-        // replayed intervals. The worker keeps the session claim through
-        // commit. A changed token rejects the write and neither shortcut
-        // is used to publish stale outputs. A rejection may still use the
-        // upper bound on the unchanged process rows.
-        let replace_processes =
-            !run.processes_intact && live::processes_after(snapshot, pk, &run.after)?;
-        drop(doing);
-        let from_start = if run.after.is_start() { run.read } else { 0 };
-        let mut output = run.output;
-        output.lineage = lineage;
-        for summary in ALL.iter() {
-            if let Kind::AfterOrdered(compute) = summary.kind {
-                let messages = if stamps.contains(&summary.name) {
-                    &ordered::MessageChange::Replay
-                } else {
-                    &run.messages
-                };
-                compute(snapshot, pk, &mut output, messages)?;
+        for rule in ALL {
+            let moved = result.stamps.contains(&rule.name);
+            let out = &mut result.output;
+            match rule.kind {
+                Kind::Messages(compute) if moved => {
+                    compute(snapshot, pk, out, &ordered::MessageChange::Replay)?
+                }
+                Kind::Messages(compute) if ordered => compute(snapshot, pk, out, &messages)?,
+                Kind::AfterOrdered(compute) if ordered => compute(snapshot, pk, out)?,
+                Kind::Lineage(compute) if moved || pending.lineage => compute(snapshot, pk, out)?,
+                _ => {}
             }
         }
-        if run.read >= ordered::EVERY {
-            crate::log!(
-                info,
-                "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows read",
-                marked.row(),
-                from.row(),
-                run.began,
-                run.read,
-                run.rows
-            );
-        }
-        drop(tx);
-        drop(open);
-        Ok(Some((
-            SessionWrite {
-                pk,
-                token,
-                stamps,
-                output,
-                restart: None,
-                folded: Some(Folded {
-                    replace_processes,
-                    after: run.after,
-                    kept: run.kept,
-                    end: run.end,
-                }),
-                transcript: run.transcript,
-            },
-            from_start,
-        )))
+        Ok(Some((result, from_start)))
     }
 }
 
@@ -1308,8 +1215,6 @@ struct SessionWrite {
     /// New or changed rule versions published by this step.
     stamps: Vec<&'static str>,
     output: Output,
-    /// An earlier row reached by the row value changes.
-    restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
     folded: Option<Folded>,
     /// The session's whole transcript, when its rows were composed by a
@@ -1368,9 +1273,6 @@ impl Applied {
                     // pending key no later than every intervening change
                     // (including when keep_before_recent advances it).
                     // A new summary commit ends this proof.
-                    if session.restart.is_some() {
-                        return None;
-                    }
                     // A replay compared this prefix with stored rows.
                     // keep_before_recent may still write streaming rows
                     // or resolve earlier links. Never carry their pages.
@@ -1427,7 +1329,10 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         }
         // The final step removes all marks together with the pending row.
         if !write.finish {
+            // The new command values and the rewind survive interruption together.
             forget_marks(tx, session)?;
+            tx.prepare_cached("UPDATE summary_pending SET from_order = X'' WHERE session_pk = ?1")?
+                .execute([session.pk])?;
         }
         let counter = match commit {
             Some(counter) => counter,
@@ -1449,13 +1354,6 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             activity.insert(session.pk);
             activity.extend(root_before);
             activity.extend(crate::lineage::stored_root(tx, session.pk)?);
-        }
-        if let Some(restart) = &session.restart {
-            // A retry still has to reach these rows once their new values are stored.
-            tx.prepare_cached(
-                "UPDATE summary_pending SET from_order = min(from_order, ?2) WHERE session_pk = ?1",
-            )?
-            .execute(params![session.pk, restart.0])?;
         }
         if let Some(folded) = &session.folded {
             live::apply(
@@ -1515,13 +1413,8 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
 /// them, and leaving the session pending from the earliest such change, lets
 /// the next fold resume there; without them a session appended to faster
 /// than it folds from its first row would fold from its first row for ever.
-/// A fold that a version change sent back to the first row keeps nothing.
 fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
-    let Some(folded) = session
-        .folded
-        .as_ref()
-        .filter(|_| session.restart.is_none())
-    else {
+    let Some(folded) = &session.folded else {
         return Ok(());
     };
     // The earliest key marked after the fold was taken.

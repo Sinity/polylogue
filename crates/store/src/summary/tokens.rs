@@ -14,7 +14,7 @@ use rusqlite::{Connection, params_from_iter};
 pub(super) const SUMMARY: Summary = Summary {
     name: "tokens",
     version: super::Version::Rules(1),
-    kind: Kind::AfterOrdered(compute),
+    kind: Kind::Messages(compute),
 };
 
 /// What one price needs to be the same.

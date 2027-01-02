@@ -326,21 +326,21 @@ pub fn display_title(s: &str) -> String {
     )
 }
 
-/// A mark from [`crate::summary::mark_moved_versions`] alone. The first
-/// row change also starts at marked=0. If it is past the last ordered
-/// row it leaves a summary_mark. Further marks advance the counter. Publishing
-/// changed command normalization moves the restart key to the beginning.
-pub(crate) const VERSION_ONLY: &str = "(dd.from_order=X'FF' AND dd.marked=0 AND dd.lineage=0
+/// A single lineage or rule change leaves message and call inputs intact.
+/// A first edit past the last row also has marked=0, but leaves a summary_mark.
+/// Mixed causes advance the counter. Renormalizing commands resets the key.
+pub(crate) const ROWS_UNCHANGED: &str = "(dd.from_order=X'FF' AND dd.marked=0
       AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";
 
 /// The stamp must match even when no work is pending. Token, tool count and triage
-/// facts depend only on rows, so a replay of another rule leaves them
+/// facts depend only on rows, so ancestry and other rules leave them
 /// usable. Ordered values still wait for publication of the whole fold.
 pub fn current(s: &str, name: &str) -> String {
     let name = crate::summary::publication(name);
-    let cause = match name {
-        "tokens" | "tool_counts" | "triage" => format!(" AND NOT {VERSION_ONLY}"),
-        _ => String::new(),
+    let cause = if crate::summary::from_messages(name) {
+        format!(" AND NOT {ROWS_UNCHANGED}")
+    } else {
+        String::new()
     };
     format!(
         "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk{cause}) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"

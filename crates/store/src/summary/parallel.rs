@@ -200,8 +200,7 @@ impl Finished {
 
 struct Folding {
     ticket: u64,
-    fold: Fold,
-    kib: u64,
+    fold: Prepared,
     claim: Option<owners::Claim>,
 }
 
@@ -418,31 +417,21 @@ impl<'p, 'v> Rolling<'p, 'v> {
         stopping: &dyn Fn() -> bool,
         progress: &mut Progress,
     ) -> Result<()> {
-        let charges: HashMap<i64, u64> = batch.sessions.iter().map(|p| (p.pk, p.kib)).collect();
         let mut claims: HashMap<i64, owners::Claim> = batch
             .claims
             .into_iter()
             .map(|claim| (claim.pk(), claim))
             .collect();
-        let pass = self.pass;
-        let (folds, cleared) = pass.begin(read, write, batch.sessions, stopping)?;
-        for session in cleared {
-            let claim = claims.remove(&session.pk);
-            self.written.sessions.push(session);
-            self.finish(claim, 0);
-        }
-        for fold in folds {
+        for fold in Pass::normalize(read, write, batch.sessions, stopping)? {
             let pk = fold.pk;
             let claim = claims.remove(&pk);
             if let Some(ticket) = self.lend(&fold) {
-                let kib = charges[&pk];
-                self.kib += kib;
+                self.kib += fold.kib;
                 self.folding.insert(
                     pk,
                     Folding {
                         ticket,
                         fold,
-                        kib,
                         claim,
                     },
                 );
@@ -459,7 +448,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
     }
 
     /// The ticket of the fold's job, or none when no worker takes it.
-    fn lend(&mut self, fold: &Fold) -> Option<u64> {
+    fn lend(&mut self, fold: &Prepared) -> Option<u64> {
         let answer = self.answer(fold.pk);
         let ticket = answer.ticket;
         let fold = fold.clone();
@@ -524,9 +513,8 @@ impl<'p, 'v> Rolling<'p, 'v> {
         if let std::collections::hash_map::Entry::Occupied(entry) = self.folding.entry(pk)
             && entry.get().ticket == ticket
         {
-            let Folding {
-                fold, kib, claim, ..
-            } = entry.remove();
+            let Folding { fold, claim, .. } = entry.remove();
+            let kib = fold.kib;
             let result = match done {
                 Done::Folded(result) => (*result)?,
                 _ => fold.run(read, self.pass.end_states.as_deref())?,

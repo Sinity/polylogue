@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
     version: super::Version::Rules(8),
-    kind: Kind::AfterOrdered(|conn, pk, out, _| {
+    kind: Kind::AfterOrdered(|conn, pk, out| {
         out.session = Some(Box::new(facts(
             conn,
             pk,

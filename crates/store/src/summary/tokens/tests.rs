@@ -220,7 +220,7 @@ fn a_pending_session_has_its_whole_cost() {
 /// or a withdrawn suffix all require fresh totals.
 #[test]
 fn events_after_the_messages_do_not_regroup_responses() {
-    use crate::summary::{Fold, Key, Token, ordered::OrderedSummaryDriver};
+    use crate::summary::{Allowance, Key, Prepared, VERSIONS, ordered::OrderedSummaryDriver};
     let mut w = WriterArchive::new();
     w.events.push(crate::fixture::writer::event(
         "claude-code:s",
@@ -251,30 +251,25 @@ fn events_after_the_messages_do_not_regroup_responses() {
         )
         .unwrap();
     crate::summary::mark(&db, pk, &event, None).unwrap();
-    let token = Token::read(&db, pk).unwrap().unwrap().0;
-    let fold = Fold {
-        pk,
-        token,
-        resume_at: token.summary,
-        stamps: vec![],
-        marked: event.clone(),
-        from: event,
-        lineage: None,
-        needs_write: false,
-        tools_only: false,
+    let prepare = || {
+        Prepared::at(&db, pk, Allowance::Whole(16), &VERSIONS)
+            .unwrap()
+            .unwrap()
     };
-    let measure = |fold: Fold, publish: bool| {
+    let fold = prepare();
+    let commit = fold.token.summary.unwrap();
+    let measure = |fold: Prepared, published: Option<i64>| {
         let cache = std::sync::Mutex::default();
         let driver = OrderedSummaryDriver {
             conn: &db,
             end_states: Some(&cache),
         };
         let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
-        if publish {
+        if let Some(version) = published {
             cache
                 .lock()
                 .unwrap()
-                .publish(pk, seeded.end.unwrap(), token.summary.unwrap());
+                .publish(pk, seeded.end.unwrap(), version);
         }
         crate::fixture::steps(&db, |_| {
             fold.run(&db, Some(&cache))
@@ -285,17 +280,17 @@ fn events_after_the_messages_do_not_regroup_responses() {
                 .tokens
         })
     };
-    let (fresh, full) = measure(fold.clone(), false);
+    let (fresh, full) = measure(fold.clone(), None);
     assert!(fresh.is_some());
-    let (retained, fast) = measure(fold.clone(), true);
+    let (retained, fast) = measure(fold.clone(), Some(commit));
     assert!(retained.is_none());
     eprintln!("event-only token fold {full} -> {fast} VM steps");
     assert!(fast * 2 < full);
     let mut upgraded = fold.clone();
     upgraded.stamps.push(super::SUMMARY.name);
-    assert_eq!(measure(upgraded, true).0, fresh);
-    let mut edit = fold.clone();
-    edit.from = db
+    assert_eq!(measure(upgraded, Some(commit)).0, fresh);
+    assert_eq!(measure(fold, Some(commit + 1)).0, fresh);
+    let edit = db
         .query_row(
             "SELECT session_order,id FROM message WHERE session_pk=?1
          ORDER BY session_order DESC LIMIT 1",
@@ -308,10 +303,8 @@ fn events_after_the_messages_do_not_regroup_responses() {
             },
         )
         .unwrap();
-    assert_eq!(measure(edit, true).0, fresh);
-    let mut stale = fold;
-    stale.resume_at = None;
-    assert_eq!(measure(stale, true).0, fresh);
+    crate::summary::mark(&db, pk, &edit, None).unwrap();
+    assert_eq!(measure(prepare(), Some(commit)).0, fresh);
 }
 
 #[test]
