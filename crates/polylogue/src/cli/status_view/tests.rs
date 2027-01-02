@@ -1298,6 +1298,25 @@ fn terminal_home_keeps_actions_and_problem_states_distinct() {
             cwd: None,
         }],
     });
+    let fault = format!("/{}: permission denied", "資料/".repeat(34));
+    status.headline = crate::daemon::service::headline_of(&status, [fault], NOW);
+    for width in [40, 80, 120] {
+        let home = render(&status, Err("deadline"), width, NOW);
+        assert_eq!(
+            home.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .matches("permission denied")
+                .count(),
+            1,
+            "{home}"
+        );
+        assert!(
+            home.lines()
+                .all(|l| polylogue_render::cut(l, width, false) == l),
+            "{home}"
+        );
+    }
     let home = render(&status, Err("deadline"), 80, NOW);
     for text in [
         "Source unavailable · /broken",
