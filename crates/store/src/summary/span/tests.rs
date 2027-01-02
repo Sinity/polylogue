@@ -563,17 +563,14 @@ fn a_timing_edit_reuses_only_pages_whose_calls_and_results_precede_it() {
     assert!(saved.messages.after.is_none());
 }
 
-/// At the first possible cut both tools still own the next wait. Each
-/// wait gives its odd millisecond to the first tool, even after a resume.
-#[test]
-fn background_calls_crossing_a_checkpoint_keep_each_waits_remainder() {
+fn overlapping_calls(clocks: &[Option<i64>], end: i64) -> Vec<MessageRow> {
     let mut data = vec![
         Generated {
             author: 1,
             back: Some(0),
             calls: vec![]
         };
-        UNSETTLED_TAIL + 2
+        clocks.len() + UNSETTLED_TAIL
     ];
     data[0].calls = vec![
         GeneratedCall {
@@ -587,18 +584,45 @@ fn background_calls_crossing_a_checkpoint_keep_each_waits_remainder() {
     ];
     let mut data = rows(&data);
     for (i, row) in data.iter_mut().enumerate() {
-        row.at = Some(match i {
-            0 => 0,
-            1 => 1,
-            _ => 4,
-        });
+        row.at = clocks.get(i).copied().unwrap_or(Some(end));
     }
     for call in &mut data[0].calls {
         call.at = Some(0);
         call.background = true;
         call.paired = true;
-        call.result_at = Some(4);
+        call.result_at = Some(end);
     }
+    data
+}
+
+#[test]
+fn untimed_neighbors_do_not_create_a_new_remainder_boundary() {
+    // No wait ends at 1. Cutting there would give the first call both ms.
+    let data = overlapping_calls(&[Some(0), None, Some(1), None], 2);
+    let ((_, parties), _) = fold(&data, &[data.len() - 1]);
+    let shares: Vec<_> = parties
+        .iter()
+        .filter(|p| p.party == crate::measure::time::Party::Tool)
+        .map(|p| p.ms)
+        .collect();
+    assert_eq!(shares, [1, 1]);
+}
+
+#[test]
+fn background_calls_crossing_a_checkpoint_keep_each_waits_remainder() {
+    let data = overlapping_calls(&[Some(0), Some(1)], 4);
+    let mut state = State::default();
+    for row in &data {
+        assert!(add(&mut state, row));
+    }
+    state.with_code.settle();
+    let packed = crate::encoding::pack_json(&state).unwrap();
+    let resumed: State = crate::encoding::unpack_json(&packed).unwrap();
+    assert!(
+        matches!(resumed.with_code.pending.first(), Some(super::UnsettledRow::Running(rest)) if rest.len() == 2)
+    );
+    assert_eq!(resumed.with_code.pending.len(), UNSETTLED_TAIL + 1);
+    assert_eq!(resumed.with_code.whole().finish(), fold(&data, &[]).0);
     let fresh = fold(&data, &[]).0;
     let ((span, parties), restarts) = fold(&data, &[data.len() - 1]);
     assert_eq!(restarts, 0);
@@ -611,4 +635,22 @@ fn background_calls_crossing_a_checkpoint_keep_each_waits_remainder() {
         .collect();
     assert_eq!(shares, [3, 1]);
     assert_eq!((span, parties), fresh);
+}
+
+#[test]
+fn repeated_checkpoints_remember_only_the_remaining_intervals() {
+    let clocks: Vec<_> = (0..2048).map(Some).collect();
+    let data = overlapping_calls(&clocks, 3000);
+    let mut state = State::default();
+    for (n, row) in data.iter().enumerate() {
+        assert!(add(&mut state, row));
+        if n > UNSETTLED_TAIL && n % 64 == 0 {
+            state.with_code.settle();
+            assert!(state.with_code.pending.len() <= UNSETTLED_TAIL + 1);
+            let packed = crate::encoding::pack_json(&state).unwrap();
+            state = crate::encoding::unpack_json(&packed).unwrap();
+        }
+    }
+    assert!(!state.can_resume(1));
+    assert_eq!(state.with_code.whole().finish(), fold(&data, &[]).0);
 }

@@ -1,8 +1,8 @@
 //! A session's clocks, tool unions and time per party
 //! ([`crate::measure::time`]), folded over its own messages.
 //!
-//! The calculation adds across a settled message, one no interval crosses,
-//! so the fold holds the clocks after its last settled message and settles
+//! At a settled message only unfinished tool coverage crosses the cut.
+//! The fold holds the clocks after its last settled message and settles
 //! them when its state is kept, leaving the latest [`UNSETTLED_TAIL`] rows
 //! unsettled. Consecutive rows with no start clock contribute counts and
 //! ordering constraints. If a message or call starts before the settled
@@ -15,7 +15,9 @@
 use super::Output;
 use super::ordered::{CallRow, Context, Key, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use crate::measure::time::{Message, OrderKey, Prefix, TimeRow, Tool, UntimedRows, tool_time_key};
+use crate::measure::time::{
+    Message, OrderKey, Prefix, TimeRow, Tool, ToolSpan, UntimedRows, tool_time_key,
+};
 use polylogue_model::derived::CLUSTER_GAP_MS;
 use serde::{Deserialize, Serialize};
 
@@ -434,6 +436,8 @@ struct SpanCalculation {
 
 #[derive(Serialize, Deserialize)]
 enum UnsettledRow {
+    /// Always first, so remainder milliseconds still go to the earlier calls.
+    Running(Vec<ToolSpan>),
     Clocked {
         key: OrderKey,
         earliest_start: i64,
@@ -451,8 +455,7 @@ enum UnsettledRow {
 #[derive(Default, Serialize, Deserialize)]
 struct CallPlacement {
     furthest_result: Option<OrderKey>,
-    /// The latest end time of these calls: a background call can end after
-    /// later messages, so no message before that time is settled.
+    /// If no call crosses a clock we can settle even without a wait there.
     latest_end: Option<i64>,
     /// An unpaired call in or after the latest model message of these rows.
     waiting: bool,
@@ -483,6 +486,7 @@ impl CallPlacement {
 impl UnsettledRow {
     fn calculation(&self) -> TimeRow<'_> {
         match self {
+            Self::Running(rest) => TimeRow::Running(rest),
             Self::Clocked { message, tools, .. } => TimeRow::Message(message, tools),
             Self::Untimed { rows, .. } => TimeRow::Untimed(rows),
         }
@@ -490,21 +494,16 @@ impl UnsettledRow {
 
     fn model(&self) -> bool {
         match self {
+            Self::Running(_) => false,
             Self::Clocked { message, .. } => message.author == "model",
             Self::Untimed { rows, .. } => rows.model,
-        }
-    }
-
-    fn placement(&self) -> &CallPlacement {
-        match self {
-            Self::Clocked { placement, .. } | Self::Untimed { placement, .. } => placement,
         }
     }
 
     fn earliest_start(&self) -> Option<i64> {
         match self {
             Self::Clocked { earliest_start, .. } => Some(*earliest_start),
-            Self::Untimed { .. } => None,
+            Self::Running(_) | Self::Untimed { .. } => None,
         }
     }
 }
@@ -638,8 +637,8 @@ impl SpanCalculation {
         ResumeCheck::Continue
     }
 
-    /// The last message before row `before` whose intervals can be summed
-    /// independently. No later row reaches back before its clock. Calls up
+    /// The last message before row `before` that can be settled.
+    /// No later row reaches back before its clock. Calls up
     /// to it have their results up to it, or a later model message has
     /// passed them.
     fn settled(&self, before: usize) -> Option<usize> {
@@ -670,7 +669,14 @@ impl SpanCalculation {
             .enumerate()
             .take(before)
         {
-            let placement = row.placement();
+            let placement = match row {
+                UnsettledRow::Running(rest) => {
+                    ends = rest.iter().map(|(_, b, _)| *b).max();
+                    continue;
+                }
+                UnsettledRow::Clocked { placement, .. }
+                | UnsettledRow::Untimed { placement, .. } => placement,
+            };
             if i >= last_model && placement.waiting {
                 break;
             }
@@ -680,10 +686,16 @@ impl SpanCalculation {
                 && let Some(at) = message.at
             {
                 latest = latest.max(Some(at));
+                // Splitting an uninterrupted interval changes which tool
+                // gets a remainder millisecond. A positive wait already
+                // ends a segment in the attribution sweep.
+                let wait_ends = matches!(self.pending[..i].last(),
+                    Some(UnsettledRow::Clocked { message: prev, .. })
+                        if prev.at.is_some_and(|p| p < at));
                 if latest == Some(at)
                     && later.is_none_or(|start| start >= at)
                     && furthest.is_none_or(|result| result <= key)
-                    && ends.is_none_or(|end| end <= at)
+                    && (wait_ends || ends.is_none_or(|end| end <= at))
                 {
                     found = Some(i);
                 }
@@ -701,12 +713,18 @@ impl SpanCalculation {
         let UnsettledRow::Clocked { key, message, .. } = &self.pending[c] else {
             unreachable!("a settled message has a clock");
         };
-        self.prefix.end = Some((key.clone(), message.at.expect("a settled message is timed")));
-        self.prefix.extend(
+        let at = message.at.expect("a settled message is timed");
+        self.prefix.end = Some((key.clone(), at));
+        let running = self.prefix.extend(
             self.pending[..=c].iter().map(UnsettledRow::calculation),
             CLUSTER_GAP_MS,
+            None,
+            Some(at),
         );
-        drop(self.pending.drain(..=c));
+        self.pending.splice(
+            ..=c,
+            (!running.is_empty()).then_some(UnsettledRow::Running(running)),
+        );
     }
 
     fn whole(&self) -> Prefix {
@@ -714,6 +732,8 @@ impl SpanCalculation {
         whole.extend(
             self.pending.iter().map(UnsettledRow::calculation),
             CLUSTER_GAP_MS,
+            None,
+            None,
         );
         whole
     }
