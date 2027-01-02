@@ -337,7 +337,7 @@ fn help_and_explain_keep_the_same_short_reading_on_pipe_and_tty() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     for args in [
         ["read", "--help"],
         ["help", "query"],
