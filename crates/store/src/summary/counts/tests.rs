@@ -26,7 +26,7 @@ fn text(text: &str) -> Block {
 /// Check the published counts against independent SQL recounts.
 fn check_stored(conn: &rusqlite::Connection, pk: i64) -> Value {
     let c = compute(conn, pk).unwrap();
-    let stored = read(conn, pk, true).unwrap();
+    let stored = stored(conn, pk).unwrap();
     assert_eq!(
         serde_json::to_value(&c).unwrap(),
         serde_json::to_value(stored).unwrap()
@@ -247,7 +247,7 @@ fn stored_and_recomputed(w: &crate::fixture::writer::WriterArchive, session: &st
             |r| r.get(0),
         )
         .unwrap();
-    let stored = serde_json::to_value(read(conn, pk, true).unwrap()).unwrap();
+    let stored = serde_json::to_value(stored(conn, pk).unwrap()).unwrap();
     let recomputed = serde_json::to_value(compute(conn, pk).unwrap()).unwrap();
     (stored, recomputed)
 }

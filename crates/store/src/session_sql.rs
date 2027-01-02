@@ -332,6 +332,8 @@ pub fn display_title(s: &str) -> String {
 pub fn current(s: &str, name: &str) -> String {
     let cause = if name == "lineage" {
         " AND dd.lineage=1"
+    } else if crate::summary::messages_only(name) {
+        " AND dd.message_from IS NOT NULL"
     } else {
         " AND dd.rows_changed=1"
     };

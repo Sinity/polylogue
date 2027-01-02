@@ -449,7 +449,13 @@ fn triage_rejects_an_old_rule_and_a_row_mark_past_the_last_message() {
             let pk = conn
                 .query_row("SELECT pk FROM session", [], |r| r.get(0))
                 .unwrap();
-            crate::summary::mark(&conn, pk, &crate::summary::Key::past_every_row(), None).unwrap();
+            crate::summary::mark(
+                &conn,
+                pk,
+                &crate::summary::Impact::messages(crate::summary::Key::past_every_row()),
+                None,
+            )
+            .unwrap();
         }
         let found = rows(&f, "sessions where triage_score > 0", &["id"]);
         assert_eq!(found.len(), 1);

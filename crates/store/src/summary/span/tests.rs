@@ -369,12 +369,13 @@ fn compare_call_groups(
     groups: crate::summary::counts::CallGroups,
 ) {
     use crate::summary::{Kind, Output, counts, ordered::MessageChange};
-    let (expected, full) = crate::fixture::steps(db, |_| counts::refresh_tools(db, pk).unwrap());
-    let mut projection = counts::refresh_tools(db, pk).unwrap();
-    counts::replayed_calls(&mut projection, groups).unwrap();
+    let (expected, full) = crate::fixture::steps(db, |_| {
+        counts::group_calls(db, pk, &MessageChange::Replay).unwrap()
+    });
+    let projection = counts::replayed_calls(groups).unwrap();
     assert_eq!(projection, expected);
     let mut output = Output {
-        counts: Some(projection),
+        tools: Some(projection),
         ..Output::default()
     };
     let Kind::Messages(compute) = counts::TOOL_COUNTS.kind else {
@@ -383,7 +384,7 @@ fn compare_call_groups(
     let (_, reused) = crate::fixture::steps(db, |_| {
         compute(db, pk, &mut output, &MessageChange::Replay).unwrap()
     });
-    assert_eq!(output.counts, Some(expected));
+    assert_eq!(output.tools, Some(expected));
     assert_eq!(
         reused, 0,
         "grouping the same calls again cost {reused} of {full} steps"

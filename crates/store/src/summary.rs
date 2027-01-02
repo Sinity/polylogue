@@ -76,7 +76,7 @@ enum Kind {
     /// Derived entirely from message and call rows. Can run without a checkpoint.
     Messages(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
     /// Stateless evidence from the first changed message or event, inclusive.
-    Suffix(fn(&Connection, i64, &mut Output, Key) -> Result<()>),
+    Suffix(fn(&Connection, i64, &mut Output, Impact) -> Result<()>),
 }
 
 fn rules() -> impl Iterator<Item = &'static Summary> {
@@ -91,13 +91,26 @@ fn rules() -> impl Iterator<Item = &'static Summary> {
     OTHER.iter().chain(ordered::DECLARED)
 }
 
+pub(crate) fn messages_only(name: &str) -> bool {
+    rules().any(|rule| {
+        rule.name == name
+            && matches!(
+                rule.kind,
+                Kind::Messages(_)
+                    | Kind::Ordered(ordered::Source::Messages | ordered::Source::FirstPrompt)
+            )
+    })
+}
+
 /// What one session's summaries computed in one step: the rows the writer
 /// writes for them, and only those.
 #[derive(Default)]
 pub(crate) struct Output {
     pub lineage: Option<polylogue_model::read::SessionLineage>,
     pub command_norm: Vec<(i64, Option<String>)>,
-    pub counts: Option<counts::Projection>,
+    pub counts: Option<counts::Value>,
+    pub compactions: Option<i64>,
+    pub tools: Option<counts::Tools>,
     #[cfg(test)]
     pub inputs: Option<session::Spans>,
     /// The intervals the span fold emitted, from this ordinal on.
@@ -112,7 +125,7 @@ pub(crate) struct Output {
     pub previous_span: Option<std::sync::Arc<crate::measure::time::Timing>>,
     pub values: Option<values::Value>,
     pub title: Option<Option<String>>,
-    pub links: Option<(Key, links::CallLinks)>,
+    pub links: Option<(Impact, links::CallLinks)>,
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
     pub work: Option<work::Found>,
@@ -147,6 +160,45 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
         .unwrap_or(false))
 }
 
+/// The ordered walk covers both streams. Only edits that reach a message
+/// invalidate published message aggregates, including a call whose result
+/// changed in a different session.
+pub(crate) struct Impact {
+    pub(crate) from: Key,
+    pub(crate) message_from: Option<Key>,
+}
+
+impl Default for Impact {
+    fn default() -> Self {
+        Self {
+            from: Key::past_every_row(),
+            message_from: None,
+        }
+    }
+}
+
+impl Impact {
+    pub(crate) fn messages(from: Key) -> Self {
+        Self {
+            message_from: Some(from.clone()),
+            from,
+        }
+    }
+
+    pub(crate) fn row(&mut self, key: Key) {
+        if key < self.from {
+            self.from = key;
+        }
+    }
+
+    pub(crate) fn message(&mut self, key: Key) {
+        self.row(key.clone());
+        if self.message_from.as_ref().is_none_or(|old| key < *old) {
+            self.message_from = Some(key);
+        }
+    }
+}
+
 /// Marks `session_pk` pending from `from`, the earliest row key a change
 /// reached ([`Key::past_every_row`] when none did), at `observed_at`, the
 /// activity time of the newest chain whose change marked it: a mark already
@@ -155,19 +207,23 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
 pub(crate) fn mark(
     conn: &Connection,
     session_pk: i64,
-    from: &Key,
+    impact: &Impact,
     observed_at: Option<i64>,
 ) -> Result<()> {
+    let from = &impact.from;
     conn.prepare_cached(
-        "INSERT INTO summary_pending(session_pk, from_order, observed_at) VALUES (?1, ?2, ?3)
+        "INSERT INTO summary_pending(session_pk, from_order, observed_at, message_from) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(session_pk) DO UPDATE SET rows_changed=1, from_order = min(from_order, excluded.from_order),
+           message_from = CASE WHEN message_from IS NULL THEN excluded.message_from
+                               WHEN excluded.message_from IS NULL THEN message_from
+                               ELSE min(message_from, excluded.message_from) END,
            observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
                               WHEN observed_at IS NULL THEN excluded.observed_at
                               ELSE max(observed_at, excluded.observed_at) END,
            marked = marked + 1
          RETURNING marked",
     )?
-    .query_row(params![session_pk, from.0, observed_at], |r| r.get::<_, i64>(0))
+    .query_row(params![session_pk, from.0, observed_at, impact.message_from.as_ref().map(|k| &k.0)], |r| r.get::<_, i64>(0))
     .and_then(|marked| {
         // A writer can only have taken an earlier mark after the first.
         if marked == 0 {
@@ -260,20 +316,22 @@ pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
 pub(crate) fn publish_transcript(
     tx: &Connection,
     pk: i64,
-    mut from: Key,
+    impact: &mut Impact,
     check_duplicates: bool,
     path: Option<PathChange>,
     projected: &mut lines::ProjectedEntries,
     mut lower_fold: impl FnMut(i64, Key),
 ) -> Result<()> {
-    let duplicates = if check_duplicates || from.is_start() {
+    let duplicates = if check_duplicates || impact.from.is_start() {
         let (marks, moved) = mark_repeats(tx, pk)?;
-        from = moved.into_iter().fold(from, Ord::min);
+        for key in moved {
+            impact.message(key);
+        }
         marks
     } else {
         Vec::new()
     };
-    let active_path = if from.is_start() {
+    let active_path = if impact.from.is_start() {
         active_path::publish(tx, pk)?
     } else if let Some(change) = path {
         change.publish(tx, pk)?
@@ -303,10 +361,10 @@ pub(crate) fn publish_transcript(
                 .query_row([message], |r| <Keys>::try_from(r))
                 .optional()?
             {
-                from = from.min(Key::message(&order, &id));
+                impact.message(Key::message(&order, &id));
                 // A repeated reply changes whether its parent is a branch point.
                 if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
-                    from = from.min(Key::message(&order, &id));
+                    impact.message(Key::message(&order, &id));
                 }
                 // A copied call can read a result in its origin session, even
                 // when the origin itself is being published from the start.
@@ -317,9 +375,7 @@ pub(crate) fn publish_transcript(
             }
         }
     }
-    lines::publish(tx, pk, &from, projected)?;
-    lower_fold(pk, from);
-    Ok(())
+    lines::publish(tx, pk, &impact.from, projected)
 }
 
 /// Computes the marks a session's transcript and folds read
@@ -352,7 +408,7 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<u64> {
     let marked = conn.execute(
         "INSERT INTO summary_pending(session_pk, from_order, observed_at)
          SELECT pk, X'', last_active_at FROM session WHERE true
-         ON CONFLICT(session_pk) DO UPDATE SET rows_changed=1, from_order=X'', marked=marked+1",
+         ON CONFLICT(session_pk) DO UPDATE SET rows_changed=1, message_from=X'', from_order=X'', marked=marked+1",
         [],
     )?;
     Ok(marked as u64)
@@ -435,8 +491,8 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         )?;
         let queued = tx.execute(
             &format!(
-                "INSERT INTO summary_pending(session_pk, from_order, observed_at, rows_changed)
-                 SELECT s.pk, X'FF', s.last_active_at, 0 FROM session s WHERE {}
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at, rows_changed, message_from)
+                 SELECT s.pk, X'FF', s.last_active_at, 0, NULL FROM session s WHERE {}
                  ON CONFLICT(session_pk) DO NOTHING",
                 behind("s.pk")
             ),
@@ -949,12 +1005,24 @@ impl Prepared {
             let id = session_id(snapshot, pk)?;
             let unpublished =
                 lines::state(snapshot, pk)?.is_none() && !unread_fill::running(snapshot)?;
+            let message_from =
+                if token.summary.is_none() || unpublished || ordered::moved(&result.stamps) {
+                    Some(&Key::start())
+                } else {
+                    pending.message_from.as_ref()
+                };
             let doing = crate::activity::doing_on("folding session summaries", id.clone());
             let run = ordered::OrderedSummaryDriver {
                 conn: snapshot,
                 end_states,
             }
-            .resume(pk, from, token.summary, unpublished.then_some(id.as_str()))?;
+            .resume(
+                pk,
+                from,
+                message_from,
+                token.summary,
+                unpublished.then_some(id.as_str()),
+            )?;
             // These outputs belong to the same summary publication as the
             // replayed intervals. The worker keeps the session claim through
             // commit. A changed token rejects the write and neither shortcut
@@ -996,11 +1064,18 @@ impl Prepared {
                 }
                 Kind::Messages(compute) if ordered => compute(snapshot, pk, out, &messages)?,
                 // A rewind for a stateful fold does not invalidate earlier evidence.
-                Kind::Suffix(compute) if moved || pending.from < Key::past_every_row() => {
+                Kind::Suffix(compute)
+                    if moved
+                        || pending.from < Key::past_every_row()
+                        || pending.message_from.is_some() =>
+                {
                     let from = if moved {
-                        Key::start()
+                        Impact::messages(Key::start())
                     } else {
-                        pending.from.clone()
+                        Impact {
+                            from: pending.from.clone(),
+                            message_from: pending.message_from.clone(),
+                        }
                     };
                     compute(snapshot, pk, out, from)?;
                 }
@@ -1073,6 +1148,7 @@ struct SummaryPending {
     from: Key,
     lineage: bool,
     rows_changed: bool,
+    message_from: Option<Key>,
 }
 
 /// What a session's summaries were computed from: the change counter of
@@ -1093,14 +1169,14 @@ impl Token {
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, SummaryPending)>> {
         let pending = conn
             .prepare_cached(
-                "SELECT marked, from_order, lineage, rows_changed FROM summary_pending WHERE session_pk = ?1",
+                "SELECT marked, from_order, lineage, rows_changed, message_from FROM summary_pending WHERE session_pk = ?1",
             )?
             .query_row([pk], |r| {
                 Ok((
                     r.get(0)?,
                     SummaryPending {
                         from: Key(r.get(1)?),
-                        lineage: r.get(2)?, rows_changed: r.get(3)?,
+                        lineage: r.get(2)?, rows_changed: r.get(3)?, message_from: r.get::<_,Option<_>>(4)?.map(Key),
                     },
                 ))
             })
@@ -1288,7 +1364,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             // The new command values and the rewind survive interruption together.
             forget_marks(tx, session)?;
             tx.prepare_cached(
-                "UPDATE summary_pending SET rows_changed=1, from_order = X'' WHERE session_pk = ?1",
+                "UPDATE summary_pending SET rows_changed=1, message_from=X'', from_order = X'' WHERE session_pk = ?1",
             )?
             .execute([session.pk])?;
         }
@@ -1500,9 +1576,7 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
         lineage::apply(tx, pk, value)?;
     }
     tool_calls::apply_command_norm(tx, &output.command_norm)?;
-    if let Some(value) = &output.counts {
-        counts::apply(tx, pk, value)?;
-    }
+    counts::apply(tx, pk, output)?;
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, span, output.previous_span.as_deref())?;
         let (first, intervals, links) = match &output.whole_intervals {

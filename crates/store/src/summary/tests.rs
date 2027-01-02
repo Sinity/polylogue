@@ -57,7 +57,13 @@ fn one_write_refreshes_both_families_once_and_only_for_accepted_children() {
     for i in 0..33 {
         let pk = key(&format!("child{i}"));
         super::lineage::apply(&db, pk, &lineage("old")).unwrap();
-        super::mark(&db, pk, &super::Key::start(), None).unwrap();
+        super::mark(
+            &db,
+            pk,
+            &crate::summary::Impact::messages(super::Key::start()),
+            None,
+        )
+        .unwrap();
         write.sessions.push(super::SessionWrite {
             pk,
             token: super::Token::read(&db, pk).unwrap().unwrap().0,
@@ -71,7 +77,13 @@ fn one_write_refreshes_both_families_once_and_only_for_accepted_children() {
         });
     }
     let stale = key("child0");
-    super::mark(&db, stale, &super::Key::start(), None).unwrap();
+    super::mark(
+        &db,
+        stale,
+        &crate::summary::Impact::messages(super::Key::start()),
+        None,
+    )
+    .unwrap();
     db.execute_batch(
         "CREATE TEMP TABLE refreshed(pk INTEGER PRIMARY KEY);
         CREATE TEMP TRIGGER count_refresh AFTER UPDATE OF logical_active_at ON session BEGIN
@@ -709,7 +721,13 @@ fn ancestry_alone_needs_no_transcript_but_a_concurrent_edit_does() {
     );
     // A real mark without a row key can be mixed with a lineage change.
     crate::lineage::mark_pending(&db, "claude-code:a").unwrap();
-    super::mark(&db, 1, &super::Key::past_every_row(), None).unwrap();
+    super::mark(
+        &db,
+        1,
+        &crate::summary::Impact::messages(super::Key::past_every_row()),
+        None,
+    )
+    .unwrap();
     assert_eq!(super::run(&mut db).unwrap(), 1);
     assert_eq!(super::rows_summarized(), before + 1);
 }
@@ -752,7 +770,13 @@ fn a_tool_counts_refresh_loses_to_a_concurrent_change() {
         super::is_current(reader.conn().unwrap(), "tool_counts", 1).unwrap()
     };
     assert!(!current());
-    super::mark(&index, 1, &super::Key::start(), None).unwrap();
+    super::mark(
+        &index,
+        1,
+        &crate::summary::Impact::messages(super::Key::start()),
+        None,
+    )
+    .unwrap();
     let stale = super::apply(&index, &pending.unwrap(), &versions).unwrap();
     assert_eq!(stale.accepted, [false]);
     assert!(!current());
@@ -762,7 +786,13 @@ fn a_tool_counts_refresh_loses_to_a_concurrent_change() {
     index
         .execute("DELETE FROM summary_state WHERE name='tool_counts'", [])
         .unwrap();
-    super::mark(&index, 1, &super::Key::past_every_row(), None).unwrap();
+    super::mark(
+        &index,
+        1,
+        &crate::summary::Impact::messages(super::Key::past_every_row()),
+        None,
+    )
+    .unwrap();
     let prepared = super::Prepared::at(&index, 1, super::Allowance::Shared(16), &versions)
         .unwrap()
         .unwrap();
@@ -970,7 +1000,13 @@ fn summary_steps(sessions: i64) -> u64 {
         .unwrap();
     crate::summary::mark_every_session(&index).unwrap();
     super::run(&mut index).unwrap();
-    crate::summary::mark(&index, 1, &super::Key::start(), None).unwrap();
+    crate::summary::mark(
+        &index,
+        1,
+        &crate::summary::Impact::messages(super::Key::start()),
+        None,
+    )
+    .unwrap();
     // Statements the first pass cached are prepared again after a schema
     // change, a number of times that depends on that pass's history; the
     // measured pass starts with none cached.
@@ -1114,7 +1150,13 @@ fn steps_to_summarize_from_start(w: &WriterArchive, name: &str) -> u64 {
     index
         .execute("DELETE FROM summary_state WHERE session_pk = ?1", [pk])
         .unwrap();
-    crate::summary::mark(&index, pk, &super::Key::start(), None).unwrap();
+    crate::summary::mark(
+        &index,
+        pk,
+        &crate::summary::Impact::messages(super::Key::start()),
+        None,
+    )
+    .unwrap();
     let (summarized, steps) = crate::fixture::steps(&mut index, |index| super::run(index).unwrap());
     assert_eq!(summarized, 1);
     steps
@@ -1601,7 +1643,13 @@ fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
                 |r| r.get(0),
             )
             .unwrap();
-        super::mark(&index, pk, &super::Key::start(), None).unwrap();
+        super::mark(
+            &index,
+            pk,
+            &crate::summary::Impact::messages(super::Key::start()),
+            None,
+        )
+        .unwrap();
         let marks = || {
             index
                 .query_row(
@@ -1613,7 +1661,13 @@ fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
         };
         assert_eq!(marks(), 0);
         // A later mark can be needed to salvage a fold taken at zero.
-        super::mark(&index, pk, &super::Key::past_every_row(), None).unwrap();
+        super::mark(
+            &index,
+            pk,
+            &crate::summary::Impact::messages(super::Key::past_every_row()),
+            None,
+        )
+        .unwrap();
         assert_eq!(marks(), 1);
     }
     let pause = w.writer.sender().pause_summary_for_test();
@@ -2366,7 +2420,7 @@ fn first_transcript_counts_each_input_that_states_a_message() {
     };
     let start = super::Key::start();
     let first = driver
-        .resume(pk, &start, None, Some("claude-code:s"))
+        .resume(pk, &start, Some(&start), None, Some("claude-code:s"))
         .unwrap();
     let rebuilt = driver.session(pk, &start).unwrap();
     assert_eq!(first.output.inputs, rebuilt.output.inputs);
@@ -2396,7 +2450,13 @@ fn a_fold_alone_reserves_the_batch_without_reading_the_old_events() {
     let pk = w.session_pk("claude-code:s");
     let other = w.session_pk("claude-code:other");
     for id in [pk, other] {
-        super::mark(&index, id, &super::Key::past_every_row(), None).unwrap();
+        super::mark(
+            &index,
+            id,
+            &crate::summary::Impact::messages(super::Key::past_every_row()),
+            None,
+        )
+        .unwrap();
     }
     let budget = 32_768;
     let pass = super::Pass::new(&super::VERSIONS).with_work_kib(budget);
@@ -2550,8 +2610,20 @@ fn an_old_fold_cannot_consume_the_next_publications_marks() {
     crate::sql_functions::register(&db).unwrap();
     let versions = super::builtin_versions();
     let dirty = || {
-        super::mark(&db, pk, &super::Key::start(), None).unwrap();
-        super::mark(&db, pk, &super::Key::past_every_row(), None).unwrap();
+        super::mark(
+            &db,
+            pk,
+            &crate::summary::Impact::messages(super::Key::start()),
+            None,
+        )
+        .unwrap();
+        super::mark(
+            &db,
+            pk,
+            &crate::summary::Impact::messages(super::Key::past_every_row()),
+            None,
+        )
+        .unwrap();
     };
     dirty();
     let mut last = None;
@@ -2671,7 +2743,7 @@ fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
         conn: &db,
         end_states: Some(&cache),
     };
-    let mut run = driver.resume(pk, &Key::start(), None, None).unwrap();
+    let mut run = driver.session(pk, &Key::start()).unwrap();
     assert_eq!(run.read, 65);
     assert!(!run.processes_intact);
     let from = db
@@ -2689,12 +2761,16 @@ fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
     assert!(from.is_unplaced());
     for commit in 1..=3 {
         cache.lock().unwrap().publish(pk, run.end.unwrap(), commit);
-        run = driver.resume(pk, &from, Some(commit), None).unwrap();
+        run = driver
+            .resume(pk, &from, Some(&from), Some(commit), None)
+            .unwrap();
         assert_eq!(run.read, 1, "after publication {commit}");
         assert!(run.processes_intact);
     }
     cache.lock().unwrap().publish(pk, run.end.unwrap(), 4);
-    let stale = driver.resume(pk, &from, Some(3), None).unwrap();
+    let stale = driver
+        .resume(pk, &from, Some(&from), Some(3), None)
+        .unwrap();
     assert_eq!(stale.read, 65);
     assert!(!stale.processes_intact);
 }
@@ -2719,7 +2795,7 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             conn: &db,
             end_states: Some(&cache),
         };
-        let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let seed = driver.session(pk, &Key::start()).unwrap();
         let prior = serde_json::to_value(seed.output.span.as_deref()).unwrap();
         assert!(seed.output.whole_intervals.is_some());
         let key = |kind: &str| {
@@ -2772,7 +2848,9 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         w.write_from("side", Session::new(sid("s"), SessionKind::Main), vec![]);
         let from = key("queue");
         let (append, short) = crate::fixture::steps(&db, |_| {
-            driver.resume(pk, &from, Some(published), None).unwrap()
+            driver
+                .resume(pk, &from, Some(&from), Some(published), None)
+                .unwrap()
         });
         assert_eq!(append.read, 1);
         if messages == 0 {
@@ -2792,13 +2870,19 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             .push(event("claude-code:s", "notice", 25_000, None));
         w.write_from("notice", Session::new(sid("s"), SessionKind::Main), vec![]);
         let notice = key("notice");
-        let (rewound, revisited) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &notice, Some(2), None).unwrap());
+        let (rewound, revisited) = crate::fixture::steps(&db, |_| {
+            driver
+                .resume(pk, &notice, Some(&notice), Some(2), None)
+                .unwrap()
+        });
         assert!(rewound.read >= 2);
         assert!(rewound.output.span.is_none() && rewound.output.whole_intervals.is_none());
         cache.lock().unwrap().publish(pk, rewound.end.unwrap(), 2);
-        let (stale, full) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &notice, Some(1), None).unwrap());
+        let (stale, full) = crate::fixture::steps(&db, |_| {
+            driver
+                .resume(pk, &notice, Some(&notice), Some(1), None)
+                .unwrap()
+        });
         assert_eq!(
             serde_json::to_value(stale.output.span.as_deref()).unwrap(),
             prior
@@ -2812,7 +2896,13 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             .push(event("claude-code:s", "task_complete", 40_000, None));
         w.write_from("clock", Session::new(sid("s"), SessionKind::Main), vec![]);
         let next = driver
-            .resume(pk, &key("task_complete"), Some(3), None)
+            .resume(
+                pk,
+                &key("task_complete"),
+                Some(&key("task_complete")),
+                Some(3),
+                None,
+            )
             .unwrap();
         assert!(next.output.whole_intervals.is_some());
         assert_eq!(next.output.previous_span, stale.output.span);
@@ -2826,8 +2916,11 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
         // actually visits the cache rather than reading an empty suffix.
         w.events.push(event("claude-code:s", "later", 45_000, None));
         w.write_from("late", Session::new(sid("s"), SessionKind::Main), vec![]);
-        let (late, kept) =
-            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(4), None).unwrap());
+        let (late, kept) = crate::fixture::steps(&db, |_| {
+            driver
+                .resume(pk, &from, Some(&from), Some(4), None)
+                .unwrap()
+        });
         // An independent reference must not replace the very candidate
         // whose published clocks the next change needs to invalidate.
         let cold = OrderedSummaryDriver {
@@ -2857,7 +2950,9 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
                 [pk],
             )
             .unwrap();
-        let withdrawal = driver.resume(pk, &dropped, Some(5), None).unwrap();
+        let withdrawal = driver
+            .resume(pk, &dropped, Some(&dropped), Some(5), None)
+            .unwrap();
         assert!(withdrawal.output.whole_intervals.is_some());
         assert_eq!(withdrawal.output.previous_span, late.output.span);
         let oracle = cold.session(pk, &Key::start()).unwrap();
@@ -2877,14 +2972,18 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
                 processes_intact: false,
             },
         );
-        let retry = driver.resume(pk, &dropped, Some(5), None).unwrap();
+        let retry = driver
+            .resume(pk, &dropped, Some(&dropped), Some(5), None)
+            .unwrap();
         assert!(retry.output.previous_span.is_none());
         assert_eq!(retry.output.whole_intervals, oracle.output.whole_intervals);
         assert_eq!(retry.output.span, oracle.output.span);
         // Eviction before acknowledgment cannot resurrect the candidate.
         *cache.lock().unwrap() = Default::default();
         cache.lock().unwrap().publish(pk, retry.end.unwrap(), 6);
-        let evicted = driver.resume(pk, &dropped, Some(6), None).unwrap();
+        let evicted = driver
+            .resume(pk, &dropped, Some(&dropped), Some(6), None)
+            .unwrap();
         assert!(evicted.output.previous_span.is_none());
         assert_eq!(
             evicted.output.whole_intervals,
@@ -2925,7 +3024,7 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
         conn: &db,
         end_states: Some(&cache),
     };
-    let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+    let seed = driver.session(pk, &Key::start()).unwrap();
     cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
     let mut compaction = event("claude-code:s", "compaction", 30_000, None);
     compaction.data = serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap();
@@ -2943,7 +3042,7 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
             },
         )
         .unwrap();
-    let run = driver.resume(pk, &from, Some(1), None).unwrap();
+    let run = driver.resume(pk, &from, None, Some(1), None).unwrap();
     assert!(matches!(run.messages, MessageChange::Unchanged));
     let tx = db.unchecked_transaction().unwrap();
     tx.execute("UPDATE session SET compaction_count=0 WHERE pk=?1", [pk])
@@ -2957,7 +3056,7 @@ fn compaction_after_published_messages_keeps_call_counts_and_triage() {
                 };
                 compute(&db, pk, out, messages).unwrap();
             }
-            counts::apply(&tx, pk, out.counts.as_ref().unwrap()).unwrap();
+            counts::apply(&tx, pk, out).unwrap();
         })
         .1
     };
@@ -3027,7 +3126,7 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
             conn: &db,
             end_states: Some(&cache),
         };
-        let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+        let seeded = driver.session(pk, &Key::start()).unwrap();
         let commit = db
             .query_row(
                 "SELECT summary_commit_number FROM session WHERE pk=?1",
@@ -3044,11 +3143,17 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
         pause.wait().unwrap();
         let (token, pending) = super::Token::read(&db, pk).unwrap().unwrap();
         let next = driver
-            .resume(pk, &pending.from, token.summary, None)
+            .resume(
+                pk,
+                &pending.from,
+                pending.message_from.as_ref(),
+                token.summary,
+                None,
+            )
             .unwrap();
         assert!(matches!(next.messages, MessageChange::Appended { .. }));
         let measure = |change| {
-            let mut out = driver.resume(pk, &Key::start(), None, None).unwrap().output;
+            let mut out = driver.session(pk, &Key::start()).unwrap().output;
             let steps = |rule: super::Summary, out: &mut super::Output| {
                 let Kind::Messages(compute) = rule.kind else {
                     unreachable!()
@@ -3057,7 +3162,7 @@ fn appended_calls_merge_the_published_groups_without_reading_old_blocks() {
             };
             let groups = steps(counts::TOOL_COUNTS, &mut out);
             let triage = steps(super::triage::SUMMARY, &mut out);
-            ((out.counts.unwrap(), out.triage.unwrap().0), groups, triage)
+            ((out.tools.unwrap(), out.triage.unwrap().0), groups, triage)
         };
         let (merged, fast, triage) = measure(next.messages);
         let (expected, full, replay) = measure(MessageChange::Replay);
@@ -3114,16 +3219,20 @@ fn a_rewind_past_published_processes_only_writes_changed_lines() {
     };
     let opening = key("process_started");
     let late = key("queue");
-    let seed = driver.resume(pk, &Key::start(), None, None).unwrap();
+    let seed = driver.session(pk, &Key::start()).unwrap();
     assert_eq!(seed.output.live.first_row(), Some(&opening));
     cache.lock().unwrap().publish(pk, seed.end.unwrap(), 1);
-    let unchanged = driver.resume(pk, &late, Some(1), None).unwrap();
+    let unchanged = driver
+        .resume(pk, &late, Some(&late), Some(1), None)
+        .unwrap();
     assert!(unchanged.after < opening);
     assert!(unchanged.processes_intact);
     assert!(unchanged.output.live.first_row().is_none());
     cache.lock().unwrap().publish(pk, unchanged.end.unwrap(), 2);
     for (from, commit) in [(&opening, 2), (&late, 1)] {
-        let replay = driver.resume(pk, from, Some(commit), None).unwrap();
+        let replay = driver
+            .resume(pk, from, Some(from), Some(commit), None)
+            .unwrap();
         assert!(!replay.processes_intact);
         assert_eq!(replay.output.live.first_row(), Some(&opening));
     }

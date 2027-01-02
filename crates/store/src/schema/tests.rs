@@ -968,6 +968,14 @@ fn splitting_link_publication_is_atomic_and_preserves_pending_edits() {
         )
         .unwrap();
     assert_eq!(evidence, (2, 1, "04".into(), "3-04".into()));
+    assert!(
+        conn.query_row(
+            "SELECT message_from=X'' FROM summary_pending WHERE session_pk=2",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     let before = conn.total_changes();
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(conn.total_changes(), before);

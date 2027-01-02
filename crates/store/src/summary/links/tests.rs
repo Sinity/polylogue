@@ -338,7 +338,13 @@ fn age_links(conn: &rusqlite::Connection) {
 
 fn from_start(tx: &rusqlite::Transaction<'_>, pk: i64) {
     let mut output = crate::summary::Output::default();
-    super::compute(tx, pk, &mut output, super::Key::start()).unwrap();
+    super::compute(
+        tx,
+        pk,
+        &mut output,
+        super::Impact::messages(super::Key::start()),
+    )
+    .unwrap();
     let (from, found) = output.links.unwrap();
     super::apply(tx, pk, &from, &found).unwrap();
 }
@@ -404,8 +410,9 @@ fn replay_writes_only_the_links_whose_evidence_changed() {
         .insert("https://example.org/page".into(), later.clone());
     let write = |from: &Key, links: &CallLinks| {
         let before = tx.total_changes();
-        let (_, steps) =
-            crate::fixture::steps(&*tx, |_| super::apply(&tx, session, from, links).unwrap());
+        let (_, steps) = crate::fixture::steps(&*tx, |_| {
+            super::apply(&tx, session, &super::Impact::messages(from.clone()), links).unwrap()
+        });
         let changes = tx.total_changes() - before;
         eprintln!("link replay: {changes} writes in {steps} steps");
         changes
@@ -613,7 +620,7 @@ fn the_link_suffix_seeks_to_the_changed_call() {
     let read = |from| {
         let mut out = crate::summary::Output::default();
         let (_, steps) = crate::fixture::steps(&db, |conn| {
-            super::compute(conn, pk, &mut out, from).unwrap()
+            super::compute(conn, pk, &mut out, super::Impact::messages(from)).unwrap()
         });
         (out.links.unwrap().1.commits, steps)
     };

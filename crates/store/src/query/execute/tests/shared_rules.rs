@@ -1316,6 +1316,35 @@ fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work(
     let first_result = named[1].id.clone();
     f.write("b", named);
     compare(&f, 2);
+    // A hook before the call changes the ordered walk, not its outcome.
+    // The later message must survive both the hook and a rejected fold.
+    let pk = f.session_pk("claude-code:b");
+    let db = f.archive.open_index_read().unwrap();
+    let current = |name| crate::summary::is_current(&db, name, pk).unwrap();
+    let paused = f.writer.sender().pause_summary_for_test();
+    f.events
+        .push(hook("claude-code:b", "pre_tool_use", 500, json!({})));
+    f.write_underived("b", vec![]);
+    paused.wait().unwrap();
+    for name in ["tool_counts", "values", "tokens", "triage", "work", "title"] {
+        assert!(current(name), "{name}");
+    }
+    assert!(!current("live"));
+    compare(&f, 2);
+    f.write_underived(
+        "b",
+        crate::fixture::writer::prose("b", 30, 3000, "another turn"),
+    );
+    assert!(!current("tool_counts"));
+    f.events
+        .push(hook("claude-code:b", "stop", 3500, json!({})));
+    f.write_underived("b", vec![]);
+    assert!(!current("tool_counts"));
+    compare(&f, 2);
+    paused.release();
+    f.writer.summarize().unwrap();
+    assert!(current("tool_counts"));
+    compare(&f, 2);
     let hidden = f.note("hidden", None, None, "session:claude-code:b");
     compare(&f, 1);
     f.user(UserWrite::WithdrawAnnotations {

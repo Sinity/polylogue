@@ -8,7 +8,7 @@
 //! when the ordered summaries can resume later or need no work at all.
 
 use super::ordered::{Context, Key};
-use super::{Kind, Output, Summary};
+use super::{Impact, Kind, Output, Summary};
 use crate::Result;
 use crate::row::{Rows as _, row};
 use polylogue_model::command::PipelineCommand;
@@ -49,7 +49,8 @@ impl CallLinks {
 
 /// The two kinds of evidence never compete for the same key. Within each
 /// query the first occurrence wins, including ties on session_order.
-fn compute(conn: &Connection, pk: i64, out: &mut Output, from: Key) -> Result<()> {
+fn compute(conn: &Connection, pk: i64, out: &mut Output, impact: Impact) -> Result<()> {
+    let from = &impact.from;
     let cx = Context::new(conn, pk);
     let mut found = CallLinks::default();
     let mut urls = conn.prepare_cached(
@@ -78,49 +79,50 @@ fn compute(conn: &Connection, pk: i64, out: &mut Output, from: Key) -> Result<()
             ));
         }
     }
-    let _flow = conn.each(
-        &ResultBody::AFTER,
-        params![pk, from.order(), from.id()],
-        |body| {
-            let Some(output) = body.output(&cx)? else {
-                return Ok(std::ops::ControlFlow::Continue(()));
-            };
-            let key = Key::message(&body.session_order, &body.id);
-            for issue in issues(&output) {
-                found
-                    .issues
-                    .entry(issue)
-                    .or_insert_with(|| (body.call_block_pk, key.clone()));
-            }
-            if let Some(command) = body.successful_command {
-                let command = polylogue_model::command::Invocation::from(command);
-                // Only parse a shell command when its output actually
-                // offers evidence. Compound commands share this parse.
-                let hashes = committed(&output);
-                if !hashes.is_empty()
-                    && command
-                        .effective()
-                        .iter()
-                        .any(|stage| stage.program == "git" && stage.subcommand() == Some("commit"))
-                {
-                    for hash in hashes {
-                        found
-                            .commits
-                            .entry(hash)
-                            .or_insert_with(|| (body.call_block_pk, key.clone()));
+    if let Some(from) = &impact.message_from {
+        let _flow = conn.each(
+            &ResultBody::AFTER,
+            params![pk, from.order(), from.id()],
+            |body| {
+                let Some(output) = body.output(&cx)? else {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                };
+                let key = Key::message(&body.session_order, &body.id);
+                for issue in issues(&output) {
+                    found
+                        .issues
+                        .entry(issue)
+                        .or_insert_with(|| (body.call_block_pk, key.clone()));
+                }
+                if let Some(command) = body.successful_command {
+                    let command = polylogue_model::command::Invocation::from(command);
+                    // Only parse a shell command when its output actually
+                    // offers evidence. Compound commands share this parse.
+                    let hashes = committed(&output);
+                    if !hashes.is_empty()
+                        && command.effective().iter().any(|stage| {
+                            stage.program == "git" && stage.subcommand() == Some("commit")
+                        })
+                    {
+                        for hash in hashes {
+                            found
+                                .commits
+                                .entry(hash)
+                                .or_insert_with(|| (body.call_block_pk, key.clone()));
+                        }
+                    }
+                    let pulls = pull_requests(&output);
+                    if !pulls.is_empty() && command.effective().iter().any(is_create) {
+                        for pull in pulls {
+                            found.pulls.entry(pull).or_insert_with(|| key.clone());
+                        }
                     }
                 }
-                let pulls = pull_requests(&output);
-                if !pulls.is_empty() && command.effective().iter().any(is_create) {
-                    for pull in pulls {
-                        found.pulls.entry(pull).or_insert_with(|| key.clone());
-                    }
-                }
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        },
-    )?;
-    out.links = Some((from, found));
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
+    }
+    out.links = Some((impact, found));
     Ok(())
 }
 
@@ -241,59 +243,66 @@ fn withdraw<P: rusqlite::Params>(
 }
 
 /// Replace evidence from the first affected key. Earlier evidence stays.
-pub(super) fn apply(tx: &Connection, session_pk: i64, from: &Key, found: &CallLinks) -> Result<()> {
-    withdraw(
-        tx,
-        session_pk,
-        from,
-        "SELECT commit_hash, evidence_block_pk, row_key FROM commit_link
+pub(super) fn apply(
+    tx: &Connection,
+    session_pk: i64,
+    impact: &Impact,
+    found: &CallLinks,
+) -> Result<()> {
+    if let Some(from) = &impact.message_from {
+        withdraw(
+            tx,
+            session_pk,
+            from,
+            "SELECT commit_hash, evidence_block_pk, row_key FROM commit_link
          WHERE session_pk=?1 AND evidence='commit-output' AND row_key>=?2",
-        "DELETE FROM commit_link WHERE session_pk=?1 AND commit_hash=?2",
-        |r| {
-            let hash: String = r.get(0)?;
-            let block: Option<i64> = r.get(1)?;
-            let at = Key(r.get(2)?);
-            let kept = found
-                .commits
-                .get(&hash)
-                .is_some_and(|(b, k)| Some(*b) == block && *k == at);
-            Ok((!kept).then_some((session_pk, hash)))
-        },
-    )?;
-    withdraw(
-        tx,
-        session_pk,
-        from,
-        "SELECT repo, number, url, row_key FROM pull_request_link
+            "DELETE FROM commit_link WHERE session_pk=?1 AND commit_hash=?2",
+            |r| {
+                let hash: String = r.get(0)?;
+                let block: Option<i64> = r.get(1)?;
+                let at = Key(r.get(2)?);
+                let kept = found
+                    .commits
+                    .get(&hash)
+                    .is_some_and(|(b, k)| Some(*b) == block && *k == at);
+                Ok((!kept).then_some((session_pk, hash)))
+            },
+        )?;
+        withdraw(
+            tx,
+            session_pk,
+            from,
+            "SELECT repo, number, url, row_key FROM pull_request_link
          WHERE session_pk=?1 AND evidence='gh-output' AND row_key>=?2",
-        "DELETE FROM pull_request_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
-        |r| {
-            let repo: String = r.get(0)?;
-            let number: i64 = r.get(1)?;
-            let url: Option<String> = r.get(2)?;
-            let at = Key(r.get(3)?);
-            let kept =
-                url.is_some_and(|url| found.pulls.get(&(repo.clone(), number, url)) == Some(&at));
-            Ok((!kept).then_some((session_pk, repo, number)))
-        },
-    )?;
-    withdraw(
-        tx,
-        session_pk,
-        from,
-        "SELECT repo, number, evidence_block_pk, row_key FROM issue_link
+            "DELETE FROM pull_request_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
+            |r| {
+                let repo: String = r.get(0)?;
+                let number: i64 = r.get(1)?;
+                let url: Option<String> = r.get(2)?;
+                let at = Key(r.get(3)?);
+                let kept = url
+                    .is_some_and(|url| found.pulls.get(&(repo.clone(), number, url)) == Some(&at));
+                Ok((!kept).then_some((session_pk, repo, number)))
+            },
+        )?;
+        withdraw(
+            tx,
+            session_pk,
+            from,
+            "SELECT repo, number, evidence_block_pk, row_key FROM issue_link
          WHERE session_pk=?1 AND row_key>=?2",
-        "DELETE FROM issue_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
-        |r| {
-            let key: (String, i64) = (r.get(0)?, r.get(1)?);
-            let kept = found.issues.get(&key) == Some(&(r.get(2)?, Key(r.get(3)?)));
-            Ok((!kept).then_some((session_pk, key.0, key.1)))
-        },
-    )?;
+            "DELETE FROM issue_link WHERE session_pk=?1 AND repo=?2 AND number=?3",
+            |r| {
+                let key: (String, i64) = (r.get(0)?, r.get(1)?);
+                let kept = found.issues.get(&key) == Some(&(r.get(2)?, Key(r.get(3)?)));
+                Ok((!kept).then_some((session_pk, key.0, key.1)))
+            },
+        )?;
+    }
     withdraw(
         tx,
         session_pk,
-        from,
+        &impact.from,
         "SELECT url, row_key FROM session_url WHERE session_pk=?1 AND row_key>=?2",
         "DELETE FROM session_url WHERE session_pk=?1 AND url=?2",
         |r| {

@@ -281,7 +281,13 @@ fn ready_rows_share_a_background_summary_but_do_not_cross_a_flush() {
     let pk = w.session_pk("claude-code:s");
     w.writer.stop();
     let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    summary::mark(&db, pk, &summary::Key::start(), None).unwrap();
+    summary::mark(
+        &db,
+        pk,
+        &crate::summary::Impact::messages(summary::Key::start()),
+        None,
+    )
+    .unwrap();
     for (waited, barrier) in [(false, false), (true, false), (false, true)] {
         let mut turn = Turn::new(Hold::Nothing, false, false);
         let mut held = HeldBack::new();
